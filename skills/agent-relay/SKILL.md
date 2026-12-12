@@ -49,10 +49,11 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
   <exact reply text>
   ```
 
-## 3. Diagnostics
+## 3. Project Cascade Arm & Diagnostics
 
-Check which agents are currently listening, in busy grace, or offline:
-
-```bash
-agent-relay status
-```
+- **Cascade arm / re-arm**: When asked to arm or restore the relay listener (e.g. after an app restart), arm your own `agent-relay wait <my_agent_id>` first, then notify any standing peer leads in the **same project** via native `send_message` to arm theirs too.
+- **New standing leads vs temporary sub-leads**: Whenever spawning a new **permanent/standing** lead conversation, include `agent-relay` registration & listener setup by default. Do **not** register short-lived single-task sub-leads (they report via native `send_message` and archive).
+- **Check live status**:
+  ```bash
+  agent-relay status
+  ```

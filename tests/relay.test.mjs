@@ -9,6 +9,7 @@ import { createEnvelope, formatInboundBatch } from '../src/core/envelope.mjs';
 import { authorizeHumanSender, authorizePeerSend, shouldAcceptChannelMessage } from '../src/core/policy.mjs';
 import { resolveSecret } from '../src/core/secrets.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
+import { ListenerDropWatchdog } from '../src/core/watchdog.mjs';
 
 test('same-sender burst merges while multi-sender batch stays separated', () => {
   const e1 = createEnvelope({
@@ -169,5 +170,54 @@ test('plain message chunking and cross-platform secret resolution', () => {
     assert.equal(resolveSecret(`file:${tmpFile}`), 'file-token-456');
   } finally {
     fs.unlinkSync(tmpFile);
+  }
+});
+
+test('watchdog alerts once after offline_grace_ms and resets on recovery', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-wd-'));
+  try {
+    const store = new RelayStateStore({ stateDir: tmp, attachmentDir: path.join(tmp, 'att') });
+    const config = {
+      agents: { a: { name: 'A' }, b: { name: 'B' } },
+      watchdog: { enabled: true, offline_grace_ms: 120_000 },
+    };
+    const alerts = [];
+    const wd = new ListenerDropWatchdog({
+      config,
+      store,
+      onAlert: async (ids) => alerts.push(ids),
+    });
+
+    // Mark 'a' online (current process pid), leave 'b' never-armed
+    store.writeListenerState('a', { pid: process.pid, armed_at: 1000, busy_until: 0 });
+    await wd.tick(1000);
+    assert.equal(alerts.length, 0);
+
+    // 'a' goes offline at t=10_000
+    store.writeListenerState('a', { pid: 0, busy_until: 0 });
+    await wd.tick(10_000);
+    assert.equal(alerts.length, 0);
+
+    // Still under 120s grace at t=100_000
+    await wd.tick(100_000);
+    assert.equal(alerts.length, 0);
+
+    // Past 120s grace at t=135_000 -> fires ONCE for 'a' (NOT 'b' which was never armed)
+    await wd.tick(135_000);
+    assert.deepEqual(alerts, [['a']]);
+
+    // No duplicate alert on subsequent ticks
+    await wd.tick(200_000);
+    assert.equal(alerts.length, 1);
+
+    // Recovery resets alert state cleanly
+    store.writeListenerState('a', { pid: process.pid, armed_at: 210_000, busy_until: 0 });
+    await wd.tick(210_000);
+    store.writeListenerState('a', { pid: 0, busy_until: 0 });
+    await wd.tick(220_000);
+    await wd.tick(350_000);
+    assert.equal(alerts.length, 2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

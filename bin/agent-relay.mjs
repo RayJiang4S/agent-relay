@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_CONFIG_PATH, loadConfig, resolveConfigPath } from '../src/core/config.mjs';
 import { formatInboundBatch } from '../src/core/envelope.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
+import { ListenerDropWatchdog } from '../src/core/watchdog.mjs';
 import { DiscordChannelAdapter } from '../src/adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import { getRuntimeAdapter } from '../src/adapters/runtime/registry.mjs';
@@ -114,6 +115,37 @@ async function cmdDaemon(flags) {
   store.log(`Starting agent-relay daemon config=${config.configPath} state=${config.state_dir}`);
   const discord = new DiscordChannelAdapter();
   await discord.start({ config, store, deliver });
+
+  if (config.watchdog?.enabled) {
+    const checkMs = Number(config.watchdog.check_interval_ms ?? 60_000);
+    const watchdog = new ListenerDropWatchdog({
+      config,
+      store,
+      onAlert: async (droppedAgents) => {
+        const notifyAgent = config.watchdog.notify_agent || droppedAgents[0];
+        const names = droppedAgents.map((id) => {
+          const nm = config.agents?.[id]?.name;
+          return nm ? `${nm} (\`${id}\`)` : `\`${id}\``;
+        });
+        const body =
+          `检测到以下常驻会话监听已离线（可能因桌面应用更新或主机重启）：\n` +
+          names.map((n) => `- ${n}`).join('\n') +
+          `\n\n重启期间的消息均已安全暂存本地队列。请在对应项目任意 1 个常驻会话里说一句「恢复总线监听」，即可联动同项目同伴一键恢复。`;
+        if ((config.watchdog.notify_channel || 'discord') === 'discord') {
+          await discord.send({
+            config,
+            agent: notifyAgent,
+            plain: false,
+            title: '⚠️ Agent Relay 监听掉线汇总',
+            body,
+          });
+        }
+      },
+    });
+    watchdog.tick().catch(() => {});
+    setInterval(() => watchdog.tick().catch(() => {}), checkMs);
+    store.log(`Watchdog enabled interval=${checkMs}ms offline_grace=${watchdog.offlineGraceMs}ms notify_agent=${config.watchdog.notify_agent || '-'}`);
+  }
   return 0;
 }
 

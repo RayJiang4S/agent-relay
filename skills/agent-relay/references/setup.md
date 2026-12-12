@@ -1,0 +1,47 @@
+# Agent Relay — Setup & Onboarding Guide
+
+Load this file ONLY when installing `agent-relay`, adding a new agent/user, or configuring an external IM channel (such as Discord).
+
+## 1. Prerequisites
+
+- Node.js `>= 22.0.0` (uses native `WebSocket` and `fetch` — zero npm packages required).
+- Optional: macOS Keychain (`security`), or `0600` secret files / environment variables on Linux and Windows.
+
+## 2. Install CLI & Initialize Config
+
+```bash
+git clone <repo-url> ~/Repositories/agent-relay
+ln -sf ~/Repositories/agent-relay/bin/agent-relay.mjs ~/.local/bin/agent-relay
+chmod +x ~/Repositories/agent-relay/bin/agent-relay.mjs
+
+agent-relay init
+```
+
+Edit `~/.config/agent-relay/config.json`:
+1. Declare every standing agent under `agents` (e.g. `chief`, `ops`, `research`).
+2. Local cross-project peer messaging (`agent-relay send` + `agent-relay wait`) works immediately with **zero daemon and zero IM configuration**.
+
+## 3. Optional: Enable Discord Channel Adapter
+
+1. Create a private Discord Server and one or more Private Bots in the Discord Developer Portal:
+   - Turn **Public Bot** OFF, **User Install** OFF.
+   - Turn **Message Content Intent** ON.
+   - Invite each Bot to its dedicated private channel with `View Channel`, `Send Messages`, `Embed Links`, `Attach Files`, `Read Message History`, `Add Reactions`.
+2. Store each Bot token securely (never commit plaintext tokens to Git):
+   - macOS Keychain: `security add-generic-password -U -a <agent> -s agent-relay-discord -w '<TOKEN>'` → reference as `"keychain:agent-relay-discord/<agent>"`
+   - Cross-platform secret file (`chmod 600`): `"file:~/.config/agent-relay/secrets/<agent>.token"`
+   - Environment variable: `"env:DISCORD_CHIEF_BOT_TOKEN"`
+3. Add your Discord User ID under `users` and set `channels.discord.enabled = true` with your `bindings`.
+   - Set `"require_mention": false` for private 1:1 channels.
+   - Set `"require_mention": true` for shared multi-person channels so the bot only responds when `@mentioned` or directly replied to.
+4. Run `agent-relay daemon` persistently via macOS LaunchAgent (`~/Library/LaunchAgents/com.agent-relay.daemon.plist`) or Linux `systemd --user`.
+
+## 4. Arm Standing Conversations
+
+In each standing Antigravity (or other supported) conversation, run once:
+
+```bash
+agent-relay wait <agent_id>
+```
+
+Verify live status anytime with `agent-relay status`.

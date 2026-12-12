@@ -1,0 +1,28 @@
+{
+  "name": "agent-relay",
+  "version": "0.1.0",
+  "description": "Zero-dependency, zero-CDP live-session relay bus bridging IM channels and cross-project/cross-tool AI agents (Antigravity, Codex, Grok, Claude).",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "agent-relay": "./bin/agent-relay.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "keywords": [
+    "ai-agent",
+    "antigravity",
+    "codex",
+    "grok",
+    "claude-code",
+    "discord",
+    "relay",
+    "multi-agent",
+    "mcp",
+    "skills"
+  ]
+}

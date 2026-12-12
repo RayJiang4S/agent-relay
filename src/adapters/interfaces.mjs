@@ -1,0 +1,46 @@
+/**
+ * Adapter contracts for agent-relay.
+ *
+ * Adding a new external IM platform (Telegram, Slack, Feishu, WeCom, iMessage, Webhook)
+ * ONLY requires implementing a ChannelAdapter under src/adapters/channel/<name>.mjs.
+ *
+ * Adding a new AI agent runtime (Codex `codex queue`, Grok Build `grok -p -c`,
+ * Antigravity CLI `agy -p --conversation`, Claude Code `claude -p --resume`, or future
+ * official Antigravity SendMessage RPC) ONLY requires implementing a RuntimeAdapter
+ * under src/adapters/runtime/<name>.mjs.
+ */
+
+export class ChannelAdapter {
+  constructor(name) {
+    this.name = name;
+  }
+
+  /**
+   * Start listening for external events and push normalized Envelope v1 objects via ctx.deliver(envelope).
+   * @param {{ config: object, store: object, deliver: (env: object) => Promise<object> }} _ctx
+   */
+  async start(_ctx) {
+    throw new Error(`ChannelAdapter(${this.name}).start() not implemented`);
+  }
+
+  /**
+   * Send an outbound message/reply/reaction to this channel.
+   */
+  async send(_opts) {
+    throw new Error(`ChannelAdapter(${this.name}).send() not implemented`);
+  }
+}
+
+export class RuntimeAdapter {
+  constructor(name) {
+    this.name = name;
+  }
+
+  /**
+   * Deliver an Envelope v1 into the target agent's live session.
+   * @returns {Promise<{ delivered: string, status: object }>}
+   */
+  async deliver(_agentId, _agentCfg, _envelope, _store) {
+    throw new Error(`RuntimeAdapter(${this.name}).deliver() not implemented`);
+  }
+}

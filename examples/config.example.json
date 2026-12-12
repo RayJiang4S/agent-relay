@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "state_dir": "~/.local/share/agent-relay/state",
+  "attachment_dir": "/tmp/agent-relay-attachments",
+  "defaults": {
+    "debounce_ms": 1500,
+    "max_debounce_ms": 4500,
+    "busy_grace_ms": 300000,
+    "max_hops": 3,
+    "attachment_retention_days": 7,
+    "peer_mesh": true
+  },
+  "agents": {
+    "chief": {
+      "name": "Chief of Staff",
+      "runtime": "wait-queue"
+    },
+    "ops": {
+      "name": "Ops Lead",
+      "runtime": "wait-queue"
+    },
+    "research": {
+      "name": "Research Lead",
+      "runtime": "wait-queue"
+    }
+  },
+  "users": {
+    "YOUR_DISCORD_USER_ID": {
+      "name": "Owner",
+      "role": "owner",
+      "allowed_agents": ["*"]
+    }
+  },
+  "channels": {
+    "discord": {
+      "enabled": false,
+      "bindings": [
+        {
+          "agent": "chief",
+          "channel_id": "YOUR_DISCORD_CHANNEL_ID",
+          "label": "discord:#chief",
+          "bot_token_ref": "env:DISCORD_CHIEF_BOT_TOKEN",
+          "require_mention": false,
+          "enabled": true
+        }
+      ]
+    }
+  }
+}

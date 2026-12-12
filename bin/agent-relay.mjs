@@ -1,0 +1,238 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_CONFIG_PATH, loadConfig, resolveConfigPath } from '../src/core/config.mjs';
+import { formatInboundBatch } from '../src/core/envelope.mjs';
+import { RelayStateStore } from '../src/core/state.mjs';
+import { DiscordChannelAdapter } from '../src/adapters/channel/discord.mjs';
+import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
+import { getRuntimeAdapter } from '../src/adapters/runtime/registry.mjs';
+import { runWaitLoop } from '../src/adapters/runtime/wait-queue.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+function parseFlags(argv) {
+  const flags = {};
+  const positionals = [];
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (tok.startsWith('--')) {
+      const key = tok.slice(2);
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        flags[key] = true;
+      } else {
+        if (flags[key] !== undefined) {
+          flags[key] = Array.isArray(flags[key]) ? [...flags[key], next] : [flags[key], next];
+        } else {
+          flags[key] = next;
+        }
+        i++;
+      }
+    } else {
+      positionals.push(tok);
+    }
+  }
+  return { flags, positionals };
+}
+
+function usage() {
+  console.log(`agent-relay — Zero-dependency live-session relay bus
+
+Usage:
+  agent-relay init [--config <path>]
+  agent-relay status [--config <path>]
+  agent-relay daemon [--config <path>]
+  agent-relay wait <agent_id> [--config <path>]
+  agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
+  agent-relay reply --channel discord --agent <agent> --body "<text>" [--reply-to <msg_id>] [--react <emoji>] [--embed] [--title "<t>"]
+  agent-relay format-stdin
+`);
+}
+
+async function cmdInit(flags) {
+  const dest = resolveConfigPath(flags.config);
+  if (fs.existsSync(dest) && !flags.force) {
+    console.log(`Config already exists: ${dest} (pass --force to overwrite)`);
+    return 0;
+  }
+  const example = path.join(REPO_ROOT, 'examples/config.example.json');
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(example, dest);
+  fs.chmodSync(dest, 0o600);
+  console.log(`Created starter config: ${dest}`);
+  console.log('Edit agents, users, and optional channel bindings, then run `agent-relay status`.');
+  return 0;
+}
+
+function makeStore(config) {
+  return new RelayStateStore({
+    stateDir: config.state_dir,
+    attachmentDir: config.attachment_dir,
+    attachmentRetentionDays: config.defaults.attachment_retention_days,
+  });
+}
+
+async function cmdStatus(flags) {
+  const config = loadConfig(flags.config);
+  const store = makeStore(config);
+  console.log(`Config: ${config.configPath}`);
+  console.log(`State:  ${config.state_dir}`);
+  console.log('');
+  console.log(`${'AGENT'.padEnd(18)} ${'RUNTIME'.padEnd(12)} ${'LISTENER'.padEnd(16)} ${'QUEUED'.padEnd(8)} NAME`);
+  console.log('-'.repeat(72));
+  for (const [id, agent] of Object.entries(config.agents)) {
+    const st = store.getListenerStatus(id);
+    const queued = store.peekCount(id);
+    const label = st.mode === 'listening' ? `listening(${st.pid})` : st.mode;
+    console.log(
+      `${id.padEnd(18)} ${(agent.runtime || 'wait-queue').padEnd(12)} ${label.padEnd(16)} ${String(queued).padEnd(8)} ${agent.name || id}`
+    );
+  }
+  const discordBindings = config.channels?.discord?.bindings || [];
+  if (discordBindings.length) {
+    const enabledCount = discordBindings.filter((b) => b.enabled !== false).length;
+    console.log(`\nDiscord adapter: enabled=${Boolean(config.channels?.discord?.enabled)} bindings=${enabledCount}/${discordBindings.length}`);
+  }
+  return 0;
+}
+
+async function cmdDaemon(flags) {
+  const config = loadConfig(flags.config);
+  const store = makeStore(config);
+  store.pruneOldAttachments();
+  setInterval(() => store.pruneOldAttachments(), 12 * 60 * 60 * 1000);
+
+  const deliver = async (envelope, liveCfg = config) => {
+    const targetCfg = liveCfg.agents?.[envelope.target] || { runtime: 'wait-queue' };
+    const runtime = getRuntimeAdapter(targetCfg.runtime || 'wait-queue');
+    return runtime.deliver(envelope.target, targetCfg, envelope, store);
+  };
+
+  store.log(`Starting agent-relay daemon config=${config.configPath} state=${config.state_dir}`);
+  const discord = new DiscordChannelAdapter();
+  await discord.start({ config, store, deliver });
+  return 0;
+}
+
+async function cmdWait(positionals, flags) {
+  const agentId = positionals[0];
+  if (!agentId) {
+    console.error('usage: agent-relay wait <agent_id>');
+    return 2;
+  }
+  const config = loadConfig(flags.config);
+  if (!config.agents[agentId]) {
+    console.error(`unknown agent_id in config: ${agentId}`);
+    return 2;
+  }
+  const store = makeStore(config);
+  runWaitLoop({ agentId, config, store });
+  return 0;
+}
+
+async function cmdSend(flags) {
+  const config = loadConfig(flags.config);
+  const store = makeStore(config);
+  const fromAgent = flags.from;
+  const toAgent = flags.to;
+  const body = flags['body-file']
+    ? fs.readFileSync(flags['body-file'], 'utf8')
+    : String(flags.body || '');
+
+  if (!fromAgent || !toAgent || !body.trim()) {
+    console.error('usage: agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>]');
+    return 2;
+  }
+  const attachments = flags.attach
+    ? (Array.isArray(flags.attach) ? flags.attach : [flags.attach])
+    : [];
+  const res = await sendPeerMessage({
+    config,
+    store,
+    fromAgent,
+    toAgent,
+    kind: flags.kind || 'request',
+    body,
+    threadId: flags.thread || '',
+    hop: Number(flags.hop || 0),
+    maxHops: Number(flags['max-hops'] || 0),
+    attachments,
+  });
+  if (!res.ok) {
+    console.error(`agent-relay send rejected: ${res.error}`);
+    return 1;
+  }
+  console.log(
+    `sent_peer from=${fromAgent} to=${toAgent} id=${res.id} thread=${res.thread_id} hop=${res.hop}/${res.max_hops} delivered=${res.delivered}`
+  );
+  return 0;
+}
+
+async function cmdReply(flags) {
+  const config = loadConfig(flags.config);
+  const channel = flags.channel || 'discord';
+  const agent = flags.agent;
+  const body = flags['body-file']
+    ? fs.readFileSync(flags['body-file'], 'utf8')
+    : String(flags.body || '');
+  if (!agent || !body.trim()) {
+    console.error('usage: agent-relay reply --channel discord --agent <agent> --body "<text>" [--reply-to <msg_id>] [--react <emoji>]');
+    return 2;
+  }
+  if (channel !== 'discord') {
+    console.error(`unsupported reply channel: ${channel}`);
+    return 2;
+  }
+  const adapter = new DiscordChannelAdapter();
+  const res = await adapter.send({
+    config,
+    agent,
+    body,
+    replyTo: flags['reply-to'] || '',
+    react: flags.react || '',
+    plain: !flags.embed,
+    title: flags.title || '',
+  });
+  console.log(
+    `replied channel=${channel} agent=${agent} msg_id=${res.msg_ids[0] || ''} chunks=${res.msg_ids.length}${res.reacted ? ` reacted=${res.reacted}` : ''}`
+  );
+  return 0;
+}
+
+async function main() {
+  const [sub, ...rest] = process.argv.slice(2);
+  if (!sub || sub === '-h' || sub === '--help') {
+    usage();
+    return 0;
+  }
+  const { flags, positionals } = parseFlags(rest);
+
+  if (sub === 'format-stdin') {
+    const raw = fs.readFileSync(0, 'utf8');
+    const items = raw.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+    console.log(formatInboundBatch(items));
+    return 0;
+  }
+  if (sub === 'init') return cmdInit(flags);
+  if (sub === 'status') return cmdStatus(flags);
+  if (sub === 'daemon') return cmdDaemon(flags);
+  if (sub === 'wait') return cmdWait(positionals, flags);
+  if (sub === 'send') return cmdSend(flags);
+  if (sub === 'reply') return cmdReply(flags);
+
+  console.error(`unknown subcommand: ${sub}`);
+  usage();
+  return 2;
+}
+
+main()
+  .then((code) => {
+    if (typeof code === 'number' && code !== 0) process.exit(code);
+  })
+  .catch((err) => {
+    console.error(`agent-relay error: ${err.message}`);
+    process.exit(1);
+  });

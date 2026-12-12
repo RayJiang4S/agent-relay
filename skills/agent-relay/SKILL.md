@@ -1,0 +1,58 @@
+---
+name: agent-relay
+description: "Receive and route live messages across projects, AI tools, and IM channels (Discord, local peer bus) using agent-relay. Use to arm/re-arm a standing session listener, message a peer agent in another project, or reply to an inbound IM user."
+---
+
+# Agent Relay (Runtime Protocol)
+
+`agent-relay` connects standing AI conversations across projects and external IM channels without CDP/DOM injection.
+
+> For first-time installation, Discord Bot setup, or adding new channels/users, read `references/setup.md` on demand (never load it during ordinary turns).
+
+## 1. Arming & Mid-Turn Steering (Zero Idle Token Burn)
+
+Arm this session's background listener once (0% CPU, 0 tokens while idle):
+
+```bash
+agent-relay wait <my_agent_id>
+```
+
+Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/heartbeat timer).
+
+**When a message arrives:**
+1. **Re-arm immediately at the start of the turn** (in parallel with your first action) so follow-up messages from the same user can steer you mid-turn.
+2. **Check the envelope header**:
+   - `[INBOUND | channel=discord:... | from=<name> (<role>, uid=...) | msg_id=... | reply_to=...]` → human message from IM.
+   - `[INBOUND_PEER | channel=peer:... | from=<name> (agent:<id>) | kind=request|reply|notify | thread=... | hop=n/m]` → peer agent message.
+   - `[MULTI_SENDER_BATCH | count=N]` → multiple distinct senders arrived together; handle and reply to **each block independently** via its own `msg_id` / `sender`.
+
+## 2. Replying & Main-Chat Mirroring
+
+- **Reply to IM (Discord)**:
+  ```bash
+  agent-relay reply --channel discord --agent <my_agent_id> --reply-to <msg_id> --react "✅" --body "<reply>"
+  ```
+- **Reply / message a peer agent across projects**:
+  ```bash
+  agent-relay send --from <my_agent_id> --to <target_agent_id> --kind request --body "<context + concrete question>"
+  # When answering a peer request (use the thread & hop+1 shown in the envelope):
+  agent-relay send --from <my_agent_id> --to <sender_agent_id> --kind reply --thread <thread_id> --hop <hop+1> --body "<concise result>"
+  ```
+- **Anti-loop rule (strict)**:
+  - Reply ONLY when `kind=request` and `hop < max_hops`.
+  - When receiving `kind=reply` or `kind=notify`, **never send a courtesy "thanks/got it" reply back**!
+- **Main-chat mirror (keep the desktop conversation as the single source of truth)**:
+  After sending your external reply, echo one compact quote + your exact reply in the visible conversation:
+  ```markdown
+  > **[<channel>｜<sender>]** <original message>
+
+  <exact reply text>
+  ```
+
+## 3. Diagnostics
+
+Check which agents are currently listening, in busy grace, or offline:
+
+```bash
+agent-relay status
+```

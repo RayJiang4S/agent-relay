@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { splitPlainChunks } from '../src/adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import { createEnvelope, formatInboundBatch } from '../src/core/envelope.mjs';
@@ -217,6 +219,37 @@ test('watchdog alerts once after offline_grace_ms and resets on recovery', async
     await wd.tick(220_000);
     await wd.tick(350_000);
     assert.equal(alerts.length, 2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI register + directory supports cross-project discovery by alias/scope', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-cli-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    execFileSync(process.execPath, [cli, 'init', '--config', cfgPath], { encoding: 'utf8' });
+    execFileSync(
+      process.execPath,
+      [
+        cli, 'register', '--config', cfgPath,
+        '--id', 'travel',
+        '--name', 'Travel Planner',
+        '--project', 'personal',
+        '--scope', 'Flights, visas, and trip itineraries',
+        '--aliases', 'trips,flights',
+      ],
+      { encoding: 'utf8' }
+    );
+    const out = execFileSync(process.execPath, [cli, 'directory', 'visas', '--config', cfgPath], { encoding: 'utf8' });
+    assert.match(out, /travel \(Travel Planner\)/);
+    assert.match(out, /aliases=\[trips, flights\]/);
+    const jsonOut = JSON.parse(
+      execFileSync(process.execPath, [cli, 'directory', 'flights', '--json', '--config', cfgPath], { encoding: 'utf8' })
+    );
+    assert.equal(jsonOut.agents.length, 1);
+    assert.equal(jsonOut.agents[0].id, 'travel');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

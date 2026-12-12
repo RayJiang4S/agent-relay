@@ -13,15 +13,24 @@
   "agents": {
     "chief": {
       "name": "Chief of Staff",
-      "runtime": "wait-queue"
+      "runtime": "wait-queue",
+      "project": "global",
+      "scope": "Cross-project coordination, calendar/email, host operations",
+      "aliases": ["coordinator", "cos"]
     },
     "ops": {
       "name": "Ops Lead",
-      "runtime": "wait-queue"
+      "runtime": "wait-queue",
+      "project": "infra",
+      "scope": "Servers, networking, deployments, and incident triage",
+      "aliases": ["infra", "sre"]
     },
     "research": {
       "name": "Research Lead",
-      "runtime": "wait-queue"
+      "runtime": "wait-queue",
+      "project": "research",
+      "scope": "Deep research, competitive analysis, and documentation",
+      "aliases": ["analyst"]
     }
   },
   "users": {

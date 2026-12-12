@@ -45,6 +45,8 @@ function usage() {
 Usage:
   agent-relay init [--config <path>]
   agent-relay status [--config <path>]
+  agent-relay directory [query] [--config <path>]
+  agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue]
   agent-relay daemon [--config <path>]
   agent-relay wait <agent_id> [--config <path>]
   agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
@@ -74,6 +76,77 @@ function makeStore(config) {
     attachmentDir: config.attachment_dir,
     attachmentRetentionDays: config.defaults.attachment_retention_days,
   });
+}
+
+async function cmdDirectory(positionals, flags) {
+  const config = loadConfig(flags.config);
+  const store = makeStore(config);
+  const query = (positionals[0] || '').trim().toLowerCase();
+
+  const rows = Object.entries(config.agents).map(([id, agent]) => {
+    const st = store.getListenerStatus(id);
+    const aliases = Array.isArray(agent.aliases) ? agent.aliases : [];
+    return {
+      id,
+      name: agent.name || id,
+      project: agent.project || '-',
+      scope: agent.scope || '-',
+      aliases,
+      status: st.mode,
+      runtime: agent.runtime || 'wait-queue',
+    };
+  }).filter((row) => {
+    if (!query) return true;
+    const hay = [row.id, row.name, row.project, row.scope, ...row.aliases].join(' ').toLowerCase();
+    return hay.includes(query);
+  });
+
+  if (flags.json) {
+    console.log(JSON.stringify({ agents: rows }, null, 2));
+    return 0;
+  }
+  if (rows.length === 0) {
+    console.log(query ? `No agents matching "${query}".` : 'No agents registered.');
+    return 0;
+  }
+  for (const r of rows) {
+    const aliasStr = r.aliases.length ? ` | aliases=[${r.aliases.join(', ')}]` : '';
+    console.log(`- ${r.id} (${r.name}) [${r.status}] | project=${r.project} | scope=${r.scope}${aliasStr}`);
+  }
+  return 0;
+}
+
+async function cmdRegister(flags) {
+  const cfgPath = resolveConfigPath(flags.config);
+  if (!fs.existsSync(cfgPath)) {
+    throw new Error(`config not found: ${cfgPath} (run 'agent-relay init' first)`);
+  }
+  const id = String(flags.id || '').trim();
+  if (!id || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) {
+    console.error('error: --id must be lowercase alphanumeric/hyphen/underscore (1-32 chars)');
+    return 2;
+  }
+  const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  raw.agents = raw.agents || {};
+  const existing = raw.agents[id] || {};
+  const aliases = flags.aliases
+    ? String(flags.aliases).split(',').map((s) => s.trim()).filter(Boolean)
+    : (Array.isArray(existing.aliases) ? existing.aliases : []);
+
+  raw.agents[id] = {
+    ...existing,
+    name: flags.name ? String(flags.name).trim() : (existing.name || id),
+    runtime: flags.runtime ? String(flags.runtime).trim() : (existing.runtime || 'wait-queue'),
+    ...(flags.project || existing.project ? { project: String(flags.project || existing.project).trim() } : {}),
+    ...(flags.scope || existing.scope ? { scope: String(flags.scope || existing.scope).trim() } : {}),
+    ...(aliases.length ? { aliases } : {}),
+  };
+
+  const tmp = `${cfgPath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, cfgPath);
+  console.log(`registered agent=${id} name=${raw.agents[id].name} project=${raw.agents[id].project || '-'}`);
+  return 0;
 }
 
 async function cmdStatus(flags) {
@@ -250,6 +323,8 @@ async function main() {
   }
   if (sub === 'init') return cmdInit(flags);
   if (sub === 'status') return cmdStatus(flags);
+  if (sub === 'directory' || sub === 'who' || sub === 'ls') return cmdDirectory(positionals, flags);
+  if (sub === 'register') return cmdRegister(flags);
   if (sub === 'daemon') return cmdDaemon(flags);
   if (sub === 'wait') return cmdWait(positionals, flags);
   if (sub === 'send') return cmdSend(flags);

@@ -254,3 +254,40 @@ test('CLI register + directory supports cross-project discovery by alias/scope',
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('watchdog hot-reloads newly registered agents from config.json without daemon restart', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-wd-hot-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      state_dir: stateDir,
+      agents: { a: { name: 'A' } },
+      watchdog: { enabled: true, offline_grace_ms: 60_000 },
+    }));
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const alerts = [];
+    const wd = new ListenerDropWatchdog({
+      config: { configPath: cfgPath, agents: { a: { name: 'A' } }, watchdog: { enabled: true, offline_grace_ms: 60_000 } },
+      store,
+      onAlert: async (ids) => alerts.push(ids),
+    });
+
+    // Dynamically add agent 'dynamic-lead' to config.json after watchdog startup
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      state_dir: stateDir,
+      agents: { a: { name: 'A' }, 'dynamic-lead': { name: 'Dynamic Lead' } },
+      watchdog: { enabled: true, offline_grace_ms: 60_000 },
+    }));
+    store.writeListenerState('dynamic-lead', { pid: process.pid, armed_at: 1000, busy_until: 0 });
+    await wd.tick(1000);
+
+    // Dynamic lead drops offline and exceeds grace
+    store.writeListenerState('dynamic-lead', { pid: 0, busy_until: 0 });
+    await wd.tick(2000);
+    await wd.tick(65_000);
+    assert.deepEqual(alerts, [['dynamic-lead']]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

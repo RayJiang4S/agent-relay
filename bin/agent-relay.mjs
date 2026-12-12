@@ -194,19 +194,19 @@ async function cmdDaemon(flags) {
     const watchdog = new ListenerDropWatchdog({
       config,
       store,
-      onAlert: async (droppedAgents) => {
-        const notifyAgent = config.watchdog.notify_agent || droppedAgents[0];
+      onAlert: async (droppedAgents, liveCfg = config) => {
+        const notifyAgent = liveCfg.watchdog?.notify_agent || droppedAgents[0];
         const names = droppedAgents.map((id) => {
-          const nm = config.agents?.[id]?.name;
+          const nm = liveCfg.agents?.[id]?.name;
           return nm ? `${nm} (\`${id}\`)` : `\`${id}\``;
         });
         const body =
           `检测到以下常驻会话监听已离线（可能因桌面应用更新或主机重启）：\n` +
           names.map((n) => `- ${n}`).join('\n') +
           `\n\n重启期间的消息均已安全暂存本地队列。请在对应项目任意 1 个常驻会话里说一句「恢复总线监听」，即可联动同项目同伴一键恢复。`;
-        if ((config.watchdog.notify_channel || 'discord') === 'discord') {
+        if ((liveCfg.watchdog?.notify_channel || 'discord') === 'discord') {
           await discord.send({
-            config,
+            config: liveCfg,
             agent: notifyAgent,
             plain: false,
             title: '⚠️ Agent Relay 监听掉线汇总',

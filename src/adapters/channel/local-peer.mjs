@@ -32,6 +32,7 @@ export async function sendPeerMessage({
       id: fromAgent,
       name: auth.fromCfg.name || fromAgent,
       role: 'agent',
+      ...(auth.fromCfg.project ? { project: auth.fromCfg.project } : {}),
     },
     target: toAgent,
     kind,

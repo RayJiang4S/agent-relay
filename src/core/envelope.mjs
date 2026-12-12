@@ -39,6 +39,9 @@ export function createEnvelope({
   if (sender && sender.soft_hint) {
     safeSender.soft_hint = String(sender.soft_hint);
   }
+  if (sender && sender.project) {
+    safeSender.project = String(sender.project);
+  }
   const id = msg_id ? String(msg_id) : `rel_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const resolvedThread = thread_id ? String(thread_id) : id;
 
@@ -131,8 +134,9 @@ export function formatInboundBatch(rawItems) {
         last.kind === 'request' && last.hop < last.max_hops
           ? ` | reply_cmd=agent-relay send --from ${last.target} --to ${last.sender.id} --kind reply --thread ${last.thread_id} --hop ${last.hop + 1}`
           : ' | no_reply_needed';
+      const projTag = last.sender.project ? `, project=${last.sender.project}` : '';
       header =
-        `[INBOUND_PEER | channel=${last.channel} | from=${last.sender.name} (agent:${last.sender.id}) | kind=${last.kind} | thread=${last.thread_id} | hop=${last.hop}/${last.max_hops}${mergedTag}${replyGuidance}]`;
+        `[INBOUND_PEER | channel=${last.channel} | from=${last.sender.name} (agent:${last.sender.id}${projTag}) | kind=${last.kind} | thread=${last.thread_id} | hop=${last.hop}/${last.max_hops}${mergedTag}${replyGuidance}]`;
     } else {
       header =
         `[INBOUND | channel=${last.channel} | from=${last.sender.name} (${last.sender.role}, uid=${last.sender.id}) | msg_id=${last.id} | reply_to=${replyTo}${mergedTag}${hintTag}]`;

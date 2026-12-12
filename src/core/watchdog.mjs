@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { loadConfig } from './config.mjs';
 
 /**
  * ListenerDropWatchdog: detects previously-active standing agents that unexpectedly
@@ -9,11 +10,21 @@ import path from 'node:path';
 export class ListenerDropWatchdog {
   constructor({ config, store, onAlert }) {
     this.config = config;
+    this.configPath = config.configPath || null;
     this.store = store;
     this.onAlert = onAlert;
     this.stateFile = path.join(store.stateDir, 'watchdog-seen.json');
     this.offlineGraceMs = Number(config.watchdog?.offline_grace_ms ?? 120_000);
     this.state = this._loadState();
+  }
+
+  _liveConfig() {
+    if (this.configPath) {
+      try {
+        return loadConfig(this.configPath);
+      } catch {}
+    }
+    return this.config;
   }
 
   _loadState() {
@@ -42,8 +53,10 @@ export class ListenerDropWatchdog {
   }
 
   async tick(now = Date.now()) {
+    const liveCfg = this._liveConfig();
+    const graceMs = Number(liveCfg.watchdog?.offline_grace_ms ?? this.offlineGraceMs);
     const newlyAlertable = [];
-    for (const agentId of Object.keys(this.config.agents || {})) {
+    for (const agentId of Object.keys(liveCfg.agents || {})) {
       const st = this.store.getListenerStatus(agentId);
       if (st.alive) {
         this.state.ever_online[agentId] = now;
@@ -58,7 +71,7 @@ export class ListenerDropWatchdog {
         this.state.dropped_since[agentId] = now;
       }
       const downMs = now - this.state.dropped_since[agentId];
-      if (downMs >= this.offlineGraceMs && !this.state.alerted[agentId]) {
+      if (downMs >= graceMs && !this.state.alerted[agentId]) {
         newlyAlertable.push(agentId);
       }
     }
@@ -66,7 +79,7 @@ export class ListenerDropWatchdog {
     if (newlyAlertable.length > 0) {
       let delivered = false;
       try {
-        await this.onAlert(newlyAlertable);
+        await this.onAlert(newlyAlertable, liveCfg);
         delivered = true;
       } catch (err) {
         this.store.log(`WATCHDOG_ALERT_ERR agents=[${newlyAlertable.join(',')}] ${err?.message || err}`);

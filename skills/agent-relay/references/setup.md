@@ -44,4 +44,10 @@ In each standing Antigravity (or other supported) conversation, run once:
 agent-relay wait <agent_id>
 ```
 
+When handing the activation prompt to the user to paste into another project, **always wrap it in a fenced `text` code block** so the chat UI renders a one-click Copy button:
+
+```text
+Please follow the global `agent-relay` skill to arm your own background `agent-relay wait` listener (processing any queued messages if present), and notify all other standing leads in this project via native `send_message` to arm theirs too.
+```
+
 Verify live status anytime with `agent-relay status`.

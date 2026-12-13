@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -337,12 +338,29 @@ async function cmdReply(flags) {
   return 0;
 }
 
+const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply']);
+
+function ensureEnvProxyForNetwork(sub) {
+  if (!NETWORK_SUBCOMMANDS.has(sub)) return;
+  if (process.env.NODE_USE_ENV_PROXY === '1' || process.execArgv.includes('--use-env-proxy')) return;
+  const hasProxy = Boolean(
+    process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy
+  );
+  if (!hasProxy) return;
+  const res = spawnSync(process.execPath, process.argv.slice(1), {
+    stdio: 'inherit',
+    env: { ...process.env, NODE_USE_ENV_PROXY: '1' },
+  });
+  process.exit(res.status ?? 1);
+}
+
 async function main() {
   const [sub, ...rest] = process.argv.slice(2);
   if (!sub || sub === '-h' || sub === '--help') {
     usage();
     return 0;
   }
+  ensureEnvProxyForNetwork(sub);
   const { flags, positionals } = parseFlags(rest);
 
   if (sub === 'format-stdin') {
@@ -370,6 +388,7 @@ main()
     if (typeof code === 'number' && code !== 0) process.exit(code);
   })
   .catch((err) => {
-    console.error(`agent-relay error: ${err.message}`);
+    const cause = err?.cause ? ` (${err.cause.code || err.cause.message || err.cause})` : '';
+    console.error(`agent-relay error: ${err.message}${cause}`);
     process.exit(1);
   });

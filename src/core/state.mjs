@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -9,6 +10,8 @@ export class RelayStateStore {
     this.stateDir = stateDir;
     this.queueDir = path.join(stateDir, 'queues');
     this.listenerDir = path.join(stateDir, 'listeners');
+    this.outboxDir = path.join(stateDir, 'outbox');
+    this.daemonFile = path.join(stateDir, 'daemon.json');
     this.logFile = path.join(stateDir, 'relay.log');
     this.attachmentDir = attachmentDir;
     this.attachmentRetentionMs = attachmentRetentionDays * 24 * 60 * 60 * 1000;
@@ -18,6 +21,57 @@ export class RelayStateStore {
   ensureDirs() {
     fs.mkdirSync(this.queueDir, { recursive: true });
     fs.mkdirSync(this.listenerDir, { recursive: true });
+    fs.mkdirSync(this.outboxDir, { recursive: true });
+  }
+
+  writeDaemonState(stateObj) {
+    this.ensureDirs();
+    const tmp = `${this.daemonFile}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(stateObj) + '\n', 'utf8');
+    fs.renameSync(tmp, this.daemonFile);
+  }
+
+  getDaemonStatus() {
+    if (!fs.existsSync(this.daemonFile)) return { alive: false, pid: 0 };
+    try {
+      const st = JSON.parse(fs.readFileSync(this.daemonFile, 'utf8'));
+      if (Number.isInteger(st.pid) && st.pid > 1) {
+        process.kill(st.pid, 0);
+        return { alive: true, pid: st.pid, started_at: st.started_at || 0 };
+      }
+    } catch {}
+    return { alive: false, pid: 0 };
+  }
+
+  enqueueOutbox(job) {
+    this.ensureDirs();
+    const id = `out_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const dest = path.join(this.outboxDir, `${id}.json`);
+    const tmp = `${dest}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify({ id, created_at: Date.now(), ...job }) + '\n', 'utf8');
+    fs.renameSync(tmp, dest);
+    return id;
+  }
+
+  claimOutboxJobs() {
+    this.ensureDirs();
+    const files = fs
+      .readdirSync(this.outboxDir)
+      .filter((f) => f.endsWith('.json') && !f.includes('.tmp.'))
+      .sort();
+    const claimed = [];
+    for (const name of files) {
+      const src = path.join(this.outboxDir, name);
+      const dst = path.join(this.outboxDir, `${name}.processing.${process.pid}`);
+      try {
+        fs.renameSync(src, dst);
+        const job = JSON.parse(fs.readFileSync(dst, 'utf8'));
+        claimed.push({ file: dst, job });
+      } catch {
+        try { fs.unlinkSync(dst); } catch {}
+      }
+    }
+    return claimed;
   }
 
   queuePath(agentId) {

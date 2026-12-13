@@ -479,3 +479,24 @@ test('audio-utils transcodes PCM/WAV into Discord Opus OGG with duration and 256
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('RelayStateStore daemon outbox enqueues and atomically claims jobs once', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-outbox-'));
+  try {
+    const store = new RelayStateStore({ stateDir: tmp, attachmentDir: path.join(tmp, 'att') });
+    assert.equal(store.getDaemonStatus().alive, false);
+    store.writeDaemonState({ pid: process.pid, started_at: Date.now() });
+    assert.equal(store.getDaemonStatus().alive, true);
+
+    const id = store.enqueueOutbox({ channel: 'discord', agent: 'chief', body: 'hi', voice: true });
+    assert.match(id, /^out_/);
+    const firstClaim = store.claimOutboxJobs();
+    assert.equal(firstClaim.length, 1);
+    assert.equal(firstClaim[0].job.id, id);
+    // Second claim must see 0 jobs (atomic rename prevented duplicate delivery)
+    assert.equal(store.claimOutboxJobs().length, 0);
+    fs.unlinkSync(firstClaim[0].file);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -167,10 +167,12 @@ async function cmdStatus(flags) {
       `${id.padEnd(18)} ${(agent.runtime || 'wait-queue').padEnd(12)} ${label.padEnd(16)} ${String(queued).padEnd(8)} ${agent.name || id}`
     );
   }
+  const daemonSt = store.getDaemonStatus();
+  console.log(`\nDaemon: ${daemonSt.alive ? `running(${daemonSt.pid})` : 'offline'}`);
   const discordBindings = config.channels?.discord?.bindings || [];
   if (discordBindings.length) {
     const enabledCount = discordBindings.filter((b) => b.enabled !== false).length;
-    console.log(`\nDiscord adapter: enabled=${Boolean(config.channels?.discord?.enabled)} bindings=${enabledCount}/${discordBindings.length}`);
+    console.log(`Discord adapter: enabled=${Boolean(config.channels?.discord?.enabled)} bindings=${enabledCount}/${discordBindings.length}`);
   }
   if (config.voice && Object.keys(config.voice).length > 0) {
     const eff = resolveEffectiveVoiceConfig(config, '');
@@ -194,9 +196,82 @@ async function cmdDaemon(flags) {
     return runtime.deliver(envelope.target, targetCfg, envelope, store);
   };
 
+  store.writeDaemonState({ pid: process.pid, started_at: Date.now() });
   store.log(`Starting agent-relay daemon config=${config.configPath} state=${config.state_dir}`);
   const discord = new DiscordChannelAdapter();
   await discord.start({ config, store, deliver });
+
+  // Outbox worker: executes async replies (especially slow TTS uploads) inside the daemon's permanent host network.
+  const processOutbox = async () => {
+    const claimed = store.claimOutboxJobs();
+    for (const { file, job } of claimed) {
+      let liveCfg = config;
+      try { liveCfg = loadConfig(config.configPath); } catch {}
+      try {
+        if (job.channel !== 'discord') {
+          throw new Error(`unsupported outbox channel: ${job.channel}`);
+        }
+        if (job.voice) {
+          const res = await discord.sendVoice({
+            config: liveCfg,
+            store,
+            agent: job.agent,
+            channelId: job.channelId || '',
+            body: job.body,
+            replyTo: job.replyTo || '',
+            react: job.react || '',
+            voiceMode: job.voiceMode || '',
+            voiceModel: job.voiceModel || '',
+            voiceName: job.voiceName || '',
+            voiceStyle: job.voiceStyle,
+            withText: Boolean(job.withText),
+            fallbackToText: true,
+          });
+          const v = res.voice;
+          store.log(
+            `OUTBOX_OK id=${job.id} agent=${job.agent} msg_id=${res.msg_ids[0] || ''} tier=${v.tier} provider=${v.provider}${v.model ? ` model=${v.model}` : ''} voice=${v.voice} dur=${v.duration_secs}s chars=${v.spoken_chars}${v.fallback_reason ? ` fallback=${v.fallback_reason}` : ''}${res.reacted ? ` reacted=${res.reacted}` : ''}`
+          );
+        } else {
+          const res = await discord.send({
+            config: liveCfg,
+            agent: job.agent,
+            channelId: job.channelId || '',
+            body: job.body,
+            replyTo: job.replyTo || '',
+            react: job.react || '',
+            plain: !job.embed,
+            title: job.title || '',
+          });
+          store.log(
+            `OUTBOX_OK id=${job.id} agent=${job.agent} msg_id=${res.msg_ids[0] || ''} chunks=${res.msg_ids.length}${res.reacted ? ` reacted=${res.reacted}` : ''}`
+          );
+        }
+      } catch (err) {
+        const cause = err?.cause ? ` (${err.cause.code || err.cause.message || err.cause})` : '';
+        store.log(`OUTBOX_ERROR id=${job.id} agent=${job.agent} ${err.message}${cause}`);
+      } finally {
+        try { fs.unlinkSync(file); } catch {}
+      }
+    }
+  };
+  let outboxBusy = false;
+  const triggerOutbox = () => {
+    if (outboxBusy) return;
+    outboxBusy = true;
+    processOutbox()
+      .catch(() => {})
+      .finally(() => {
+        outboxBusy = false;
+        if (fs.existsSync(store.outboxDir) && fs.readdirSync(store.outboxDir).some((f) => f.endsWith('.json') && !f.includes('.tmp.'))) {
+          setImmediate(triggerOutbox);
+        }
+      });
+  };
+  try {
+    fs.watch(store.outboxDir, () => triggerOutbox());
+  } catch {}
+  setInterval(triggerOutbox, 5000);
+  triggerOutbox();
 
   if (config.watchdog?.enabled) {
     const checkMs = Number(config.watchdog.check_interval_ms ?? 60_000);
@@ -302,95 +377,76 @@ async function cmdReply(flags) {
     return 2;
   }
 
-  // Detached background dispatch so slow TTS synthesis/upload never forces a 2nd LLM turn.
-  if (flags.async && !flags['_async-worker']) {
-    const childArgs = [
-      process.argv[1],
-      'reply',
-      '--_async-worker',
-      '--channel', String(channel),
-      '--agent', String(agent),
-      '--body', body,
-    ];
-    if (flags.config) childArgs.push('--config', String(flags.config));
-    if (flags['channel-id']) childArgs.push('--channel-id', String(flags['channel-id']));
-    if (flags['reply-to']) childArgs.push('--reply-to', String(flags['reply-to']));
-    if (flags.react) childArgs.push('--react', String(flags.react));
-    if (flags.embed) childArgs.push('--embed');
-    if (flags.title) childArgs.push('--title', String(flags.title));
-    if (flags.voice) childArgs.push('--voice');
-    if (flags['voice-mode']) childArgs.push('--voice-mode', String(flags['voice-mode']));
-    if (flags['voice-model']) childArgs.push('--voice-model', String(flags['voice-model']));
-    if (flags['voice-name']) childArgs.push('--voice-name', String(flags['voice-name']));
-    if (flags['voice-style'] !== undefined) childArgs.push('--voice-style', String(flags['voice-style']));
-    if (flags['with-text']) childArgs.push('--with-text');
-
-    const childEnv = { ...process.env };
-    if (childEnv.HTTPS_PROXY || childEnv.HTTP_PROXY || childEnv.https_proxy || childEnv.http_proxy) {
-      childEnv.NODE_USE_ENV_PROXY = '1';
-    }
-    const child = spawn(process.execPath, childArgs, {
-      detached: true,
-      stdio: 'ignore',
-      env: childEnv,
-    });
-    child.unref();
-    console.log(`queued_async pid=${child.pid} channel=${channel} agent=${agent} voice=${Boolean(flags.voice)}`);
-    return 0;
-  }
-
-  const isAsyncWorker = Boolean(flags['_async-worker']);
-  const adapter = new DiscordChannelAdapter();
-  try {
-    if (flags.voice) {
-      const res = await adapter.sendVoice({
-        config,
-        store,
+  // Queue into the persistent daemon outbox so slow TTS/uploads never block a 2nd LLM turn
+  // and never depend on an ephemeral sandbox/command proxy.
+  if (flags.async) {
+    const daemonSt = store.getDaemonStatus();
+    if (daemonSt.alive) {
+      const jobId = store.enqueueOutbox({
+        channel,
         agent,
         channelId: flags['channel-id'] || '',
         body,
         replyTo: flags['reply-to'] || '',
         react: flags.react || '',
+        embed: Boolean(flags.embed),
+        title: flags.title || '',
+        voice: Boolean(flags.voice),
         voiceMode: flags['voice-mode'] || '',
         voiceModel: flags['voice-model'] || '',
         voiceName: flags['voice-name'] || '',
         voiceStyle: flags['voice-style'],
         withText: Boolean(flags['with-text']),
-        fallbackToText: isAsyncWorker,
       });
-      const v = res.voice;
-      const line = `replied_voice channel=${channel} agent=${agent} msg_id=${res.msg_ids[0] || ''} tier=${v.tier} provider=${v.provider}${v.model ? ` model=${v.model}` : ''} voice=${v.voice} dur=${v.duration_secs}s chars=${v.spoken_chars}${v.fallback_reason ? ` fallback=${v.fallback_reason}` : ''}${res.reacted ? ` reacted=${res.reacted}` : ''}`;
-      if (isAsyncWorker) store.log(`ASYNC_OK ${line}`);
-      console.log(line);
+      console.log(`queued_async job=${jobId} via=daemon-outbox(pid=${daemonSt.pid}) channel=${channel} agent=${agent} voice=${Boolean(flags.voice)}`);
       return 0;
     }
-    const res = await adapter.send({
+  }
+
+  const adapter = new DiscordChannelAdapter();
+  if (flags.voice) {
+    const res = await adapter.sendVoice({
       config,
+      store,
       agent,
       channelId: flags['channel-id'] || '',
       body,
       replyTo: flags['reply-to'] || '',
       react: flags.react || '',
-      plain: !flags.embed,
-      title: flags.title || '',
+      voiceMode: flags['voice-mode'] || '',
+      voiceModel: flags['voice-model'] || '',
+      voiceName: flags['voice-name'] || '',
+      voiceStyle: flags['voice-style'],
+      withText: Boolean(flags['with-text']),
+      fallbackToText: Boolean(flags.async),
     });
-    const line = `replied channel=${channel} agent=${agent} msg_id=${res.msg_ids[0] || ''} chunks=${res.msg_ids.length}${res.reacted ? ` reacted=${res.reacted}` : ''}`;
-    if (isAsyncWorker) store.log(`ASYNC_OK ${line}`);
-    console.log(line);
+    const v = res.voice;
+    console.log(
+      `replied_voice channel=${channel} agent=${agent} msg_id=${res.msg_ids[0] || ''} tier=${v.tier} provider=${v.provider}${v.model ? ` model=${v.model}` : ''} voice=${v.voice} dur=${v.duration_secs}s chars=${v.spoken_chars}${v.fallback_reason ? ` fallback=${v.fallback_reason}` : ''}${res.reacted ? ` reacted=${res.reacted}` : ''}`
+    );
     return 0;
-  } catch (err) {
-    if (isAsyncWorker) {
-      const cause = err?.cause ? ` (${err.cause.code || err.cause.message || err.cause})` : '';
-      store.log(`ASYNC_ERROR channel=${channel} agent=${agent} ${err.message}${cause}`);
-    }
-    throw err;
   }
+  const res = await adapter.send({
+    config,
+    agent,
+    channelId: flags['channel-id'] || '',
+    body,
+    replyTo: flags['reply-to'] || '',
+    react: flags.react || '',
+    plain: !flags.embed,
+    title: flags.title || '',
+  });
+  console.log(
+    `replied channel=${channel} agent=${agent} msg_id=${res.msg_ids[0] || ''} chunks=${res.msg_ids.length}${res.reacted ? ` reacted=${res.reacted}` : ''}`
+  );
+  return 0;
 }
 
 const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply']);
 
-function ensureEnvProxyForNetwork(sub) {
+function ensureEnvProxyForNetwork(sub, argv) {
   if (!NETWORK_SUBCOMMANDS.has(sub)) return;
+  if (sub === 'reply' && argv.includes('--async')) return;
   if (process.env.NODE_USE_ENV_PROXY === '1' || process.execArgv.includes('--use-env-proxy')) return;
   const hasProxy = Boolean(
     process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy
@@ -409,7 +465,7 @@ async function main() {
     usage();
     return 0;
   }
-  ensureEnvProxyForNetwork(sub);
+  ensureEnvProxyForNetwork(sub, rest);
   const { flags, positionals } = parseFlags(rest);
 
   if (sub === 'format-stdin') {

@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isPidAlive } from './proc.mjs';
 
 export const DEFAULT_CONFIG_PATH = path.join(os.homedir(), '.config/agent-relay/config.json');
 export const DEFAULT_STATE_DIR = path.join(os.homedir(), '.local/share/agent-relay/state');
@@ -51,4 +53,64 @@ export function loadConfig(explicitPath) {
     voice: parsed.voice || {},
     watchdog: parsed.watchdog || { enabled: false },
   };
+}
+
+/**
+ * Atomically mutate a JSON config file under an exclusive lockfile so concurrent
+ * `register` / `unregister` invocations never overwrite each other.
+ */
+export async function updateConfigFile(cfgPath, mutator, { timeoutMs = 5000, staleMs = 10_000 } = {}) {
+  if (!fs.existsSync(cfgPath)) {
+    throw new Error(`config not found: ${cfgPath} (run 'agent-relay init' first)`);
+  }
+  const lockPath = `${cfgPath}.lock`;
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+
+  while (!acquired) {
+    let fd = null;
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeFileSync(fd, `${process.pid}\n`, 'utf8');
+      fs.closeSync(fd);
+      fd = null;
+      acquired = true;
+    } catch (err) {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
+      if (!err || err.code !== 'EEXIST') throw err;
+      let stale = false;
+      try {
+        const stat = fs.statSync(lockPath);
+        const ownerPid = Number.parseInt(fs.readFileSync(lockPath, 'utf8').trim(), 10);
+        if ((Number.isInteger(ownerPid) && ownerPid > 1 && !isPidAlive(ownerPid)) || Date.now() - stat.mtimeMs > staleMs) {
+          stale = true;
+        }
+      } catch (statErr) {
+        if (statErr && statErr.code === 'ENOENT') continue;
+      }
+      if (stale) {
+        try { fs.unlinkSync(lockPath); } catch {}
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`timed out waiting for config lock: ${lockPath}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+  }
+
+  try {
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const result = await mutator(raw);
+    if (result !== false) {
+      const tmp = `${cfgPath}.tmp.${process.pid}.${crypto.randomBytes(2).toString('hex')}`;
+      fs.writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, cfgPath);
+    }
+    return result;
+  } finally {
+    try { fs.unlinkSync(lockPath); } catch {}
+  }
 }

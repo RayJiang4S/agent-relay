@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_CONFIG_PATH, expandPath, loadConfig, resolveConfigPath } from '../src/core/config.mjs';
+import { DEFAULT_CONFIG_PATH, expandPath, loadConfig, resolveConfigPath, updateConfigFile } from '../src/core/config.mjs';
 import { formatInboundBatch } from '../src/core/envelope.mjs';
 import { isAgentRelayProcess, terminateAndWait } from '../src/core/proc.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
@@ -246,63 +246,63 @@ async function cmdDirectory(positionals, flags) {
 
 async function cmdRegister(flags) {
   const cfgPath = resolveConfigPath(flags.config);
-  if (!fs.existsSync(cfgPath)) {
-    throw new Error(`config not found: ${cfgPath} (run 'agent-relay init' first)`);
-  }
   const id = String(flags.id || '').trim();
   if (!id || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) {
     console.error('error: --id must be lowercase alphanumeric/hyphen/underscore (1-32 chars)');
     return 2;
   }
-  const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-  raw.agents = raw.agents || {};
-  const existing = raw.agents[id] || {};
-  const aliases = flags.aliases
-    ? String(flags.aliases).split(',').map((s) => s.trim()).filter(Boolean)
-    : (Array.isArray(existing.aliases) ? existing.aliases : []);
-
-  const runtime = flags.runtime ? String(flags.runtime).trim() : (existing.runtime || 'wait-queue');
-  const availableRuntimes = listRuntimeAdapters();
-  if (!availableRuntimes.includes(runtime)) {
-    console.error(`error: unsupported runtime "${runtime}" (available: ${availableRuntimes.join(', ')})`);
-    return 2;
+  if (flags.runtime) {
+    const requestedRuntime = String(flags.runtime).trim();
+    const availableRuntimes = listRuntimeAdapters();
+    if (!availableRuntimes.includes(requestedRuntime)) {
+      console.error(`error: unsupported runtime "${requestedRuntime}" (available: ${availableRuntimes.join(', ')})`);
+      return 2;
+    }
   }
 
-  raw.agents[id] = {
-    ...existing,
-    name: flags.name ? String(flags.name).trim() : (existing.name || id),
-    runtime,
-    ...(flags.project || existing.project ? { project: String(flags.project || existing.project).trim() } : {}),
-    ...(flags.scope || existing.scope ? { scope: String(flags.scope || existing.scope).trim() } : {}),
-    ...(aliases.length ? { aliases } : {}),
-  };
+  const saved = await updateConfigFile(cfgPath, (raw) => {
+    raw.agents = raw.agents || {};
+    const existing = raw.agents[id] || {};
+    const aliases = flags.aliases
+      ? String(flags.aliases).split(',').map((s) => s.trim()).filter(Boolean)
+      : (Array.isArray(existing.aliases) ? existing.aliases : []);
+    const runtime = flags.runtime ? String(flags.runtime).trim() : (existing.runtime || 'wait-queue');
 
-  const tmp = `${cfgPath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, cfgPath);
-  console.log(`registered agent=${id} name=${raw.agents[id].name} project=${raw.agents[id].project || '-'}`);
+    raw.agents[id] = {
+      ...existing,
+      name: flags.name ? String(flags.name).trim() : (existing.name || id),
+      runtime,
+      ...(flags.project || existing.project ? { project: String(flags.project || existing.project).trim() } : {}),
+      ...(flags.scope || existing.scope ? { scope: String(flags.scope || existing.scope).trim() } : {}),
+      ...(aliases.length ? { aliases } : {}),
+    };
+    return raw.agents[id];
+  });
+
+  console.log(`registered agent=${id} name=${saved.name} project=${saved.project || '-'}`);
   return 0;
 }
 
 async function cmdUnregister(flags) {
   const cfgPath = resolveConfigPath(flags.config);
-  if (!fs.existsSync(cfgPath)) {
-    throw new Error(`config not found: ${cfgPath} (run 'agent-relay init' first)`);
-  }
   const id = String(flags.id || '').trim();
   if (!id) {
     console.error('usage: agent-relay unregister --id <agent_id> [--config <path>]');
     return 2;
   }
-  const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-  if (!raw.agents || !raw.agents[id]) {
+  let found = true;
+  await updateConfigFile(cfgPath, (raw) => {
+    if (!raw.agents || !raw.agents[id]) {
+      found = false;
+      return false;
+    }
+    delete raw.agents[id];
+    return true;
+  });
+  if (!found) {
     console.error(`agent not found in config: ${id}`);
     return 1;
   }
-  delete raw.agents[id];
-  const tmp = `${cfgPath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, cfgPath);
   console.log(`unregistered agent=${id}`);
   return 0;
 }

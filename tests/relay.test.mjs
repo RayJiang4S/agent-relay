@@ -1021,3 +1021,36 @@ test('config loader sanitizes non-finite numeric defaults', () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('CLI register and unregister serialize concurrent updates via lockfile without losing entries', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-reg-lock-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    execFileSync(process.execPath, [cli, 'init', '--empty', '--config', cfgPath], { encoding: 'utf8' });
+    const ids = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'];
+    const runReg = (id) => new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [cli, 'register', '--config', cfgPath, '--id', id, '--name', `Agent ${id}`, '--project', 'mesh'],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let stderr = '';
+      child.stderr.on('data', (c) => { stderr += String(c); });
+      child.once('error', reject);
+      child.once('exit', (code) => resolve({ id, code, stderr }));
+    });
+    const results = await Promise.all(ids.map(runReg));
+    for (const r of results) {
+      assert.equal(r.code, 0, `register ${r.id} failed: ${r.stderr}`);
+    }
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    for (const id of ids) {
+      assert.ok(parsed.agents[id], `missing agent ${id} after concurrent register`);
+    }
+    const leftovers = fs.readdirSync(tmp).filter((f) => f.includes('.lock') || f.includes('.tmp.'));
+    assert.equal(leftovers.length, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

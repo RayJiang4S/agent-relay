@@ -706,3 +706,164 @@ test('watchdog runNotifyCommand dispatches dropped-agent JSON via stdin and env 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('CLI parseFlags preserves --body starting with "--", handles boolean flags before positionals, and rejects missing flag values', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-flags-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      agents: {
+        chief: { name: 'Chief', runtime: 'wait-queue' },
+        ops: { name: 'Ops', runtime: 'wait-queue' },
+        alpha: { name: 'Alpha', runtime: 'wait-queue' },
+      },
+    }));
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+    const r1 = spawnSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'ops', '--body', '---\nStatus update'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(r1.status, 0);
+
+    const r2 = spawnSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'ops', '--body=--leading-flag'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(r2.status, 0);
+
+    const items = store.drain('ops');
+    assert.equal(items.length, 2);
+    assert.equal(items[0].content, '---\nStatus update');
+    assert.equal(items[1].content, '--leading-flag');
+
+    // Boolean flag before positional argument does not swallow the positional query
+    const dir = JSON.parse(
+      execFileSync(process.execPath, [cli, 'directory', '--json', 'alpha', '--config', cfgPath], { encoding: 'utf8' })
+    );
+    assert.equal(dir.agents.length, 1);
+    assert.equal(dir.agents[0].id, 'alpha');
+
+    // Value flag with no following argument exits cleanly with code 2
+    const missing = spawnSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'ops', '--body'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(missing.status, 2);
+    assert.match(missing.stderr, /missing value for --body/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('wait-queue flushes large piped batches (>128KB) completely without stdout truncation', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-pipe-flush-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    state_dir: stateDir,
+    attachment_dir: path.join(tmp, 'att'),
+    defaults: { debounce_ms: 25, max_debounce_ms: 50 },
+    agents: { alpha: { name: 'Alpha', runtime: 'wait-queue' } },
+  }));
+  const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+  const bigBody = `START_MARKER\n${'A'.repeat(160 * 1024)}\nEND_MARKER`;
+  store.enqueue('alpha', createEnvelope({
+    channel: 'peer:chief->alpha',
+    source_type: 'agent',
+    sender: { id: 'chief', name: 'Chief', role: 'agent' },
+    target: 'alpha',
+    content: bigBody,
+  }));
+
+  let child = null;
+  try {
+    child = spawn(process.execPath, [cli, 'wait', 'alpha', '--config', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks = [];
+    child.stdout.on('data', (c) => chunks.push(c));
+    const exitCode = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out waiting for large flush')), 5000);
+      child.once('error', (err) => { clearTimeout(timer); reject(err); });
+      child.once('close', (code) => { clearTimeout(timer); resolve(code); });
+    });
+    assert.equal(exitCode, 0);
+    const out = Buffer.concat(chunks).toString('utf8');
+    assert.ok(out.length > 160 * 1024, `expected >160KB output, got ${out.length}`);
+    assert.match(out, /START_MARKER/);
+    assert.match(out, /END_MARKER/);
+  } finally {
+    if (child && child.exitCode === null) {
+      try { child.kill('SIGKILL'); } catch {}
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('daemon enforces single-instance guard, supersedes with --replace, and clears daemon.json on SIGTERM', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-daemon-guard-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    state_dir: stateDir,
+    attachment_dir: path.join(tmp, 'att'),
+    agents: { alpha: { name: 'Alpha', runtime: 'wait-queue' } },
+    channels: { discord: { enabled: false, bindings: [] } },
+    watchdog: { enabled: false },
+  }));
+  const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+  const waitUntil = async (fn, timeoutMs = 4000) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (fn()) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('timed out waiting for daemon condition');
+  };
+
+  let d1 = null;
+  let d2 = null;
+  const childEnv = { ...process.env, NODE_USE_ENV_PROXY: '1' };
+  try {
+    d1 = spawn(process.execPath, [cli, 'daemon', '--config', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], env: childEnv });
+    await waitUntil(() => store.getDaemonStatus().alive);
+    const pid1 = store.getDaemonStatus().pid;
+    assert.equal(pid1, d1.pid);
+
+    // Duplicate daemon without --replace fails fast
+    const dup = spawnSync(process.execPath, [cli, 'daemon', '--config', cfgPath], { encoding: 'utf8', timeout: 4000, env: childEnv });
+    assert.notEqual(dup.status, 0);
+    assert.match(dup.stderr, /already running/);
+    assert.equal(store.getDaemonStatus().pid, pid1);
+
+    // --replace terminates original daemon and takes over
+    let d1Exited = false;
+    d1.once('exit', () => { d1Exited = true; });
+    d2 = spawn(process.execPath, [cli, 'daemon', '--replace', '--config', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], env: childEnv });
+    await waitUntil(() => d1Exited && store.getDaemonStatus().pid === d2.pid);
+
+    // SIGTERM cleans up daemon.json (pid: 0)
+    let d2Code = null;
+    d2.once('exit', (code) => { d2Code = code; });
+    d2.kill('SIGTERM');
+    await waitUntil(() => d2Code !== null);
+    assert.equal(d2Code, 0);
+    assert.equal(store.getDaemonStatus().alive, false);
+  } finally {
+    for (const child of [d1, d2]) {
+      if (child && child.exitCode === null) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

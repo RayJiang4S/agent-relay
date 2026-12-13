@@ -157,6 +157,7 @@ async function downloadAttachments(attachmentDir, channelId, messageId, attachme
 export class DiscordChannelAdapter extends ChannelAdapter {
   constructor() {
     super('discord');
+    this._stopFns = [];
   }
 
   async start({ config, store, deliver }) {
@@ -170,6 +171,13 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     }
   }
 
+  stop() {
+    for (const fn of this._stopFns) {
+      try { fn(); } catch {}
+    }
+    this._stopFns = [];
+  }
+
   _startBinding(binding, initConfig, store, deliver) {
     const token = resolveSecret(binding.bot_token_ref);
     const channelId = String(binding.channel_id);
@@ -178,6 +186,8 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
     let ws = null;
     let hb = null;
+    let reconnectTimer = null;
+    let stopped = false;
     let seq = null;
     let botUserId = null;
     let retryMs = 2000;
@@ -189,119 +199,138 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       }
     };
 
+    this._stopFns.push(() => {
+      stopped = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      stopHb();
+      if (ws) {
+        try { ws.close(); } catch {}
+      }
+    });
+
     const connect = () => {
+      if (stopped) return;
       ws = new WebSocket(GATEWAY_URL);
 
       ws.addEventListener('message', async (event) => {
-        let payload;
-        try { payload = JSON.parse(String(event.data)); } catch { return; }
-        if (payload.s !== null && payload.s !== undefined) seq = payload.s;
+        try {
+          let payload;
+          try { payload = JSON.parse(String(event.data)); } catch { return; }
+          if (payload.s !== null && payload.s !== undefined) seq = payload.s;
 
-        if (payload.op === 10) {
-          const interval = payload.d?.heartbeat_interval || 41250;
-          stopHb();
-          hb = setInterval(() => {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ op: 1, d: seq }));
-            }
-          }, interval);
-          ws.send(JSON.stringify({
-            op: 2,
-            d: {
-              token,
-              intents: INTENTS,
-              properties: { os: process.platform, browser: 'agent-relay', device: 'host' },
-            },
-          }));
-        } else if (payload.op === 1) {
-          if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ op: 1, d: seq }));
-        } else if (payload.op === 7 || payload.op === 9) {
-          stopHb();
-          try { ws.close(); } catch {}
-        } else if (payload.op === 0 && payload.t === 'READY') {
-          retryMs = 2000;
-          const uname = payload.d?.user?.username || 'unknown';
-          botUserId = payload.d?.user?.id ? String(payload.d.user.id) : null;
-          store.log(`DISCORD_READY agent=${targetAgent} bot=${uname}(${botUserId || '-'}) channel=${label} (${channelId})`);
-        } else if (payload.op === 0 && payload.t === 'MESSAGE_CREATE') {
-          const msg = payload.d;
-          if (!msg || String(msg.channel_id) !== channelId) return;
-          if (!msg.author || msg.author.bot) return;
+          if (payload.op === 10) {
+            const interval = payload.d?.heartbeat_interval || 41250;
+            stopHb();
+            hb = setInterval(() => {
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ op: 1, d: seq }));
+              }
+            }, interval);
+            ws.send(JSON.stringify({
+              op: 2,
+              d: {
+                token,
+                intents: INTENTS,
+                properties: { os: process.platform, browser: 'agent-relay', device: 'host' },
+              },
+            }));
+          } else if (payload.op === 1) {
+            if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ op: 1, d: seq }));
+          } else if (payload.op === 7 || payload.op === 9) {
+            stopHb();
+            try { ws.close(); } catch {}
+          } else if (payload.op === 0 && payload.t === 'READY') {
+            retryMs = 2000;
+            const uname = payload.d?.user?.username || 'unknown';
+            botUserId = payload.d?.user?.id ? String(payload.d.user.id) : null;
+            store.log(`DISCORD_READY agent=${targetAgent} bot=${uname}(${botUserId || '-'}) channel=${label} (${channelId})`);
+          } else if (payload.op === 0 && payload.t === 'MESSAGE_CREATE') {
+            const msg = payload.d;
+            if (!msg || String(msg.channel_id) !== channelId) return;
+            if (!msg.author || msg.author.bot) return;
 
-          // Hot-reload config on each inbound message so policy/user changes apply immediately
-          let liveCfg = initConfig;
-          try { liveCfg = loadConfig(initConfig.configPath); } catch {}
-          const liveBinding =
-            (liveCfg.channels?.discord?.bindings || []).find(
-              (b) => String(b.channel_id) === channelId && String(b.agent) === targetAgent
-            ) || binding;
+            // Hot-reload config on each inbound message so policy/user changes apply immediately
+            let liveCfg = initConfig;
+            try { liveCfg = loadConfig(initConfig.configPath); } catch {}
+            const liveBinding =
+              (liveCfg.channels?.discord?.bindings || []).find(
+                (b) => String(b.channel_id) === channelId && String(b.agent) === targetAgent
+              ) || binding;
 
-          if (!shouldAcceptChannelMessage(msg, liveBinding, botUserId)) return;
+            if (!shouldAcceptChannelMessage(msg, liveBinding, botUserId)) return;
 
-          const auth = authorizeHumanSender(liveCfg, msg.author.id, targetAgent);
-          if (!auth.ok) return;
+            const auth = authorizeHumanSender(liveCfg, msg.author.id, targetAgent);
+            if (!auth.ok) return;
 
-          const savedAttachments = await downloadAttachments(
-            liveCfg.attachment_dir,
-            channelId,
-            msg.id,
-            msg.attachments
-          );
-          const replyTo = msg.message_reference?.message_id
-            ? String(msg.message_reference.message_id)
-            : '-';
-          const voiceInput = isVoiceMessage(msg);
-          const audioAtt = Array.isArray(msg.attachments) ? msg.attachments.find(isAudioAttachment) : null;
-          const voiceDurationSecs =
-            audioAtt && Number.isFinite(Number(audioAtt.duration_secs))
-              ? Math.round(Number(audioAtt.duration_secs) * 100) / 100
-              : undefined;
+            const savedAttachments = await downloadAttachments(
+              liveCfg.attachment_dir,
+              channelId,
+              msg.id,
+              msg.attachments
+            );
+            const replyTo = msg.message_reference?.message_id
+              ? String(msg.message_reference.message_id)
+              : '-';
+            const voiceInput = isVoiceMessage(msg);
+            const audioAtt = Array.isArray(msg.attachments) ? msg.attachments.find(isAudioAttachment) : null;
+            const voiceDurationSecs =
+              audioAtt && Number.isFinite(Number(audioAtt.duration_secs))
+                ? Math.round(Number(audioAtt.duration_secs) * 100) / 100
+                : undefined;
 
-          const envelope = createEnvelope({
-            channel: liveBinding.label || label,
-            source_type: 'human',
-            sender: {
-              id: String(msg.author.id),
-              name: auth.user.name || msg.author.username || 'user',
-              role: auth.user.role || 'user',
-              soft_hint: auth.user.soft_hint,
-            },
-            target: targetAgent,
-            kind: 'message',
-            msg_id: String(msg.id),
-            reply_to: replyTo,
-            content: String(msg.content || '').trim(),
-            attachments: savedAttachments,
-            meta: {
-              discord_channel_id: channelId,
-              input_mode: voiceInput ? 'voice' : 'text',
-              ...(voiceDurationSecs !== undefined ? { voice_duration_secs: voiceDurationSecs } : {}),
-            },
-          });
-
-          const res = await deliver(envelope, liveCfg);
-          const awake = res.status.alive;
-          const emoji = encodeURIComponent(awake ? '👀' : '⏸️');
-          await discordRest('PUT', `/channels/${channelId}/messages/${msg.id}/reactions/${emoji}/@me`, token);
-          store.log(
-            `DISCORD_INGEST agent=${targetAgent} from=${auth.user.name}(${auth.user.role}) mode=${voiceInput ? 'voice' : 'text'} msg_id=${msg.id} delivered=${res.delivered}`
-          );
-
-          if (!awake) {
-            await discordRest('POST', `/channels/${channelId}/messages`, token, {
-              content:
-                '⏸️ Target live session is not currently armed (app may have restarted). Message is safely queued and will be processed automatically once the listener re-arms.',
-              message_reference: { message_id: String(msg.id), fail_if_not_exists: false },
-              allowed_mentions: { replied_user: false },
+            const envelope = createEnvelope({
+              channel: liveBinding.label || label,
+              source_type: 'human',
+              sender: {
+                id: String(msg.author.id),
+                name: auth.user.name || msg.author.username || 'user',
+                role: auth.user.role || 'user',
+                soft_hint: auth.user.soft_hint,
+              },
+              target: targetAgent,
+              kind: 'message',
+              msg_id: String(msg.id),
+              reply_to: replyTo,
+              content: String(msg.content || '').trim(),
+              attachments: savedAttachments,
+              meta: {
+                discord_channel_id: channelId,
+                input_mode: voiceInput ? 'voice' : 'text',
+                ...(voiceDurationSecs !== undefined ? { voice_duration_secs: voiceDurationSecs } : {}),
+              },
             });
+
+            const res = await deliver(envelope, liveCfg);
+            store.log(
+              `DISCORD_INGEST agent=${targetAgent} from=${auth.user.name}(${auth.user.role}) mode=${voiceInput ? 'voice' : 'text'} msg_id=${msg.id} delivered=${res.delivered}`
+            );
+            const awake = res.status.alive;
+            const emoji = encodeURIComponent(awake ? '👀' : '⏸️');
+            await discordRest('PUT', `/channels/${channelId}/messages/${msg.id}/reactions/${emoji}/@me`, token);
+
+            if (!awake) {
+              await discordRest('POST', `/channels/${channelId}/messages`, token, {
+                content:
+                  '⏸️ Target live session is not currently armed (app may have restarted). Message is safely queued and will be processed automatically once the listener re-arms.',
+                message_reference: { message_id: String(msg.id), fail_if_not_exists: false },
+                allowed_mentions: { replied_user: false },
+              });
+            }
           }
+        } catch (err) {
+          const cause = err?.cause ? ` (${err.cause.code || err.cause.message || err.cause})` : '';
+          store.log(`DISCORD_MSG_ERROR agent=${targetAgent} ${err?.message || err}${cause}`);
         }
       });
 
       ws.addEventListener('close', (ev) => {
         stopHb();
+        if (stopped) return;
         store.log(`DISCORD_CLOSED agent=${targetAgent} code=${ev.code} reconnect_in=${retryMs}ms`);
-        setTimeout(connect, retryMs);
+        reconnectTimer = setTimeout(connect, retryMs);
         retryMs = Math.min(retryMs * 2, 30000);
       });
 

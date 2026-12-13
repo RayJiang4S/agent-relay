@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_CONFIG_PATH, expandPath, loadConfig, resolveConfigPath } from '../src/core/config.mjs';
 import { formatInboundBatch } from '../src/core/envelope.mjs';
+import { isAgentRelayProcess, terminateAndWait } from '../src/core/proc.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
 import { buildDropAlertBody, ListenerDropWatchdog, runNotifyCommand } from '../src/core/watchdog.mjs';
 import { DiscordChannelAdapter } from '../src/adapters/channel/discord.mjs';
@@ -17,23 +18,72 @@ import { resolveEffectiveVoiceConfig, VoiceUsageTracker } from '../src/adapters/
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 
+const BOOLEAN_FLAGS = new Set([
+  'empty',
+  'force',
+  'json',
+  'replace',
+  'embed',
+  'voice',
+  'with-text',
+  'async',
+  'help',
+]);
+
+class FlagParseError extends Error {
+  constructor(message) {
+    super(message);
+    this.code = 'ERR_FLAG_PARSE';
+  }
+}
+
+function setFlagValue(flags, key, val) {
+  if (flags[key] !== undefined) {
+    flags[key] = Array.isArray(flags[key]) ? [...flags[key], val] : [flags[key], val];
+  } else {
+    flags[key] = val;
+  }
+}
+
 function parseFlags(argv) {
   const flags = {};
   const positionals = [];
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
-    if (tok.startsWith('--')) {
+    if (tok === '--') {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (tok === '-h' || tok === '--help') {
+      flags.help = true;
+      continue;
+    }
+    if (tok.startsWith('--') && tok.length > 2) {
+      const eqIdx = tok.indexOf('=');
+      if (eqIdx > 2) {
+        const key = tok.slice(2, eqIdx);
+        const rawVal = tok.slice(eqIdx + 1);
+        if (BOOLEAN_FLAGS.has(key)) {
+          if (rawVal === 'true' || rawVal === '1') {
+            flags[key] = true;
+          } else if (rawVal === 'false' || rawVal === '0') {
+            flags[key] = false;
+          } else {
+            throw new FlagParseError(`invalid boolean value for --${key}: ${rawVal}`);
+          }
+        } else {
+          setFlagValue(flags, key, rawVal);
+        }
+        continue;
+      }
       const key = tok.slice(2);
-      const next = argv[i + 1];
-      if (!next || next.startsWith('--')) {
+      if (BOOLEAN_FLAGS.has(key)) {
         flags[key] = true;
       } else {
-        if (flags[key] !== undefined) {
-          flags[key] = Array.isArray(flags[key]) ? [...flags[key], next] : [flags[key], next];
-        } else {
-          flags[key] = next;
+        if (i + 1 >= argv.length) {
+          throw new FlagParseError(`missing value for --${key}`);
         }
-        i++;
+        setFlagValue(flags, key, argv[++i]);
       }
     } else {
       positionals.push(tok);
@@ -52,7 +102,7 @@ Usage:
   agent-relay directory [query] [--config <path>]
   agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue]
   agent-relay unregister --id <id> [--config <path>]
-  agent-relay daemon [--config <path>]
+  agent-relay daemon [--replace] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]
   agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
   agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
@@ -286,8 +336,47 @@ async function cmdStatus(flags) {
 async function cmdDaemon(flags) {
   const config = loadConfig(flags.config);
   const store = makeStore(config);
+  const existing = store.getDaemonStatus();
+  if (existing.alive && existing.pid !== process.pid && isAgentRelayProcess(existing.pid)) {
+    if (!flags.replace) {
+      console.error(`agent-relay daemon: already running (pid=${existing.pid}); pass --replace to supersede`);
+      return 1;
+    }
+    await terminateAndWait(existing.pid, { timeoutMs: 2000, pollMs: 50 });
+  }
+
+  let pruneTimer = null;
+  let outboxWatcher = null;
+  let outboxTimer = null;
+  let watchdogTimer = null;
+  let discord = null;
+  let shuttingDown = false;
+  const shutdown = (code) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (pruneTimer) clearInterval(pruneTimer);
+    if (outboxTimer) clearInterval(outboxTimer);
+    if (watchdogTimer) clearInterval(watchdogTimer);
+    if (outboxWatcher) {
+      try { outboxWatcher.close(); } catch {}
+    }
+    try { discord?.stop(); } catch {}
+    try {
+      if (fs.existsSync(store.daemonFile)) {
+        const cur = JSON.parse(fs.readFileSync(store.daemonFile, 'utf8'));
+        if (cur && cur.pid === process.pid) {
+          store.writeDaemonState({ pid: 0, stopped_at: Date.now() });
+        }
+      }
+    } catch {}
+    store.log('Stopping agent-relay daemon');
+    process.exit(code);
+  };
+  process.on('SIGINT', () => shutdown(130));
+  process.on('SIGTERM', () => shutdown(0));
+
   store.pruneOldAttachments();
-  setInterval(() => store.pruneOldAttachments(), 12 * 60 * 60 * 1000);
+  pruneTimer = setInterval(() => store.pruneOldAttachments(), 12 * 60 * 60 * 1000);
 
   const deliver = async (envelope, liveCfg = config) => {
     const targetCfg = liveCfg.agents?.[envelope.target] || { runtime: 'wait-queue' };
@@ -297,7 +386,6 @@ async function cmdDaemon(flags) {
 
   store.writeDaemonState({ pid: process.pid, started_at: Date.now() });
   store.log(`Starting agent-relay daemon config=${config.configPath} state=${config.state_dir}`);
-  let discord = null;
   if (config.channels?.discord?.enabled) {
     discord = new DiscordChannelAdapter();
     await discord.start({ config, store, deliver });
@@ -373,9 +461,9 @@ async function cmdDaemon(flags) {
       });
   };
   try {
-    fs.watch(store.outboxDir, () => triggerOutbox());
+    outboxWatcher = fs.watch(store.outboxDir, () => triggerOutbox());
   } catch {}
-  setInterval(triggerOutbox, 5000);
+  outboxTimer = setInterval(triggerOutbox, 5000);
   triggerOutbox();
 
   if (config.watchdog?.enabled) {
@@ -422,12 +510,13 @@ async function cmdDaemon(flags) {
       },
     });
     watchdog.tick().catch(() => {});
-    setInterval(() => watchdog.tick().catch(() => {}), checkMs);
+    watchdogTimer = setInterval(() => watchdog.tick().catch(() => {}), checkMs);
     const startupNotifyChannel = String(
       config.watchdog.notify_channel || (config.watchdog.notify_cmd ? 'cmd' : (config.channels?.discord?.enabled ? 'discord' : 'log'))
     ).toLowerCase();
     store.log(`Watchdog enabled interval=${checkMs}ms offline_grace=${watchdog.offlineGraceMs}ms notify_channel=${startupNotifyChannel} notify_agent=${config.watchdog.notify_agent || '-'}`);
   }
+
   return 0;
 }
 
@@ -590,7 +679,21 @@ async function main() {
     return 0;
   }
   ensureEnvProxyForNetwork(sub, rest);
-  const { flags, positionals } = parseFlags(rest);
+  let flags;
+  let positionals;
+  try {
+    ({ flags, positionals } = parseFlags(rest));
+  } catch (err) {
+    if (err && err.code === 'ERR_FLAG_PARSE') {
+      console.error(`agent-relay: ${err.message}`);
+      return 2;
+    }
+    throw err;
+  }
+  if (flags.help) {
+    usage();
+    return 0;
+  }
 
   if (sub === 'format-stdin') {
     const raw = fs.readFileSync(0, 'utf8');

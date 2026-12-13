@@ -1,30 +1,7 @@
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { formatInboundBatch } from '../../core/envelope.mjs';
+import { isAgentRelayProcess, terminateAndWait } from '../../core/proc.mjs';
 import { RuntimeAdapter } from '../interfaces.mjs';
-
-function isAgentRelayProcess(pid) {
-  try {
-    const out = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', timeout: 2000 });
-    return /agent-relay/i.test(out);
-  } catch (err) {
-    if (err && err.code === 'ENOENT') return true;
-    return false;
-  }
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function isPidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 export class WaitQueueRuntimeAdapter extends RuntimeAdapter {
   constructor() {
@@ -58,13 +35,7 @@ export async function runWaitLoop({ agentId, config, store, replace = false }) {
         console.error(`agent-relay wait: ${agentId} is already listening (pid=${existing.pid}); pass --replace to supersede`);
         return 1;
       }
-      try {
-        process.kill(existing.pid, 'SIGTERM');
-      } catch {}
-      const deadline = Date.now() + 600;
-      while (Date.now() < deadline && isPidAlive(existing.pid)) {
-        await sleep(25);
-      }
+      await terminateAndWait(existing.pid, { timeoutMs: 600, pollMs: 25 });
     }
   }
 
@@ -72,6 +43,27 @@ export async function runWaitLoop({ agentId, config, store, replace = false }) {
   if (!fs.existsSync(qPath)) fs.writeFileSync(qPath, '', 'utf8');
 
   let delivered = false;
+  let exiting = false;
+  let debounceTimer = null;
+  let pollTimer = null;
+  let watcher = null;
+  let firstSeenAt = 0;
+
+  const cleanupHandles = () => {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (watcher) {
+      try { watcher.close(); } catch {}
+      watcher = null;
+    }
+  };
+
   const markOfflineIfSelf = () => {
     const cur = store.readListenerState(agentId);
     if (cur && cur.pid === process.pid) {
@@ -79,8 +71,8 @@ export async function runWaitLoop({ agentId, config, store, replace = false }) {
     }
   };
 
-  process.on('SIGINT', () => { if (!delivered) markOfflineIfSelf(); process.exit(130); });
-  process.on('SIGTERM', () => { if (!delivered) markOfflineIfSelf(); process.exit(143); });
+  process.on('SIGINT', () => { cleanupHandles(); if (!delivered) markOfflineIfSelf(); process.exit(130); });
+  process.on('SIGTERM', () => { cleanupHandles(); if (!delivered) markOfflineIfSelf(); process.exit(143); });
 
   store.writeListenerState(agentId, {
     pid: process.pid,
@@ -88,30 +80,34 @@ export async function runWaitLoop({ agentId, config, store, replace = false }) {
     busy_until: 0,
   });
 
-  let debounceTimer = null;
-  let firstSeenAt = 0;
-
   const flushAndExit = () => {
+    if (exiting) return;
     const cur = store.readListenerState(agentId);
     if (cur && cur.pid && cur.pid !== process.pid) {
+      exiting = true;
+      cleanupHandles();
       process.exit(0);
     }
     const items = store.drain(agentId);
     if (items.length === 0) return;
 
+    exiting = true;
     delivered = true;
+    cleanupHandles();
     store.writeListenerState(agentId, {
       pid: 0,
       busy_until: Date.now() + busyGraceMs,
       updated_at: Date.now(),
     });
 
-    console.log(formatInboundBatch(items));
-    process.exit(0);
+    const output = formatInboundBatch(items) + '\n';
+    process.stdout.write(output, () => {
+      process.exit(0);
+    });
   };
 
   const scheduleCheck = () => {
-    if (store.peekCount(agentId) === 0) return;
+    if (exiting || store.peekCount(agentId) === 0) return;
     const now = Date.now();
     if (!firstSeenAt) firstSeenAt = now;
     const elapsed = now - firstSeenAt;
@@ -128,9 +124,10 @@ export async function runWaitLoop({ agentId, config, store, replace = false }) {
   // Immediately deliver if messages accumulated while the previous turn ran
   if (store.peekCount(agentId) > 0) {
     flushAndExit();
+    if (exiting) return 0;
   }
 
-  fs.watch(store.queueDir, () => scheduleCheck());
-  setInterval(scheduleCheck, 5000);
+  watcher = fs.watch(store.queueDir, () => scheduleCheck());
+  pollTimer = setInterval(scheduleCheck, 5000);
   return 0;
 }

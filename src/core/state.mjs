@@ -1,9 +1,18 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isPidAlive } from './proc.mjs';
 
 const MAX_LOG_BYTES = 200 * 1024;
 const KEEP_LOG_BYTES = 100 * 1024;
+
+function assertSafeAgentId(agentId) {
+  const id = String(agentId || '');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id) || id.includes('..')) {
+    throw new Error(`unsafe agent_id: ${id}`);
+  }
+  return id;
+}
 
 export class RelayStateStore {
   constructor({ stateDir, attachmentDir, attachmentRetentionDays = 7 }) {
@@ -53,8 +62,50 @@ export class RelayStateStore {
     return id;
   }
 
+  recoverStaleOutboxJobs({ maxAgeMs = 15 * 60 * 1000, now = Date.now() } = {}) {
+    this.ensureDirs();
+    let recovered = 0;
+    let expired = 0;
+    for (const name of fs.readdirSync(this.outboxDir)) {
+      const full = path.join(this.outboxDir, name);
+      const procMatch = name.match(/^(.+\.json)\.processing\.(\d+)$/);
+      if (procMatch) {
+        const baseName = procMatch[1];
+        const pid = Number(procMatch[2]);
+        if (isPidAlive(pid)) continue;
+        try {
+          const stat = fs.statSync(full);
+          let createdAt = stat.mtimeMs;
+          try {
+            const parsed = JSON.parse(fs.readFileSync(full, 'utf8'));
+            if (Number.isFinite(Number(parsed?.created_at))) {
+              createdAt = Number(parsed.created_at);
+            }
+          } catch {}
+          if (now - createdAt <= maxAgeMs) {
+            fs.renameSync(full, path.join(this.outboxDir, baseName));
+            recovered++;
+          } else {
+            fs.unlinkSync(full);
+            expired++;
+          }
+        } catch {}
+        continue;
+      }
+      const tmpMatch = name.match(/\.tmp\.(\d+)$/);
+      if (tmpMatch) {
+        const pid = Number(tmpMatch[1]);
+        if (!isPidAlive(pid)) {
+          try { fs.unlinkSync(full); } catch {}
+        }
+      }
+    }
+    return { recovered, expired };
+  }
+
   claimOutboxJobs() {
     this.ensureDirs();
+    this.recoverStaleOutboxJobs();
     const files = fs
       .readdirSync(this.outboxDir)
       .filter((f) => f.endsWith('.json') && !f.includes('.tmp.'))
@@ -75,11 +126,11 @@ export class RelayStateStore {
   }
 
   queuePath(agentId) {
-    return path.join(this.queueDir, `${agentId}.jsonl`);
+    return path.join(this.queueDir, `${assertSafeAgentId(agentId)}.jsonl`);
   }
 
   listenerPath(agentId) {
-    return path.join(this.listenerDir, `${agentId}.json`);
+    return path.join(this.listenerDir, `${assertSafeAgentId(agentId)}.json`);
   }
 
   enqueue(agentId, envelope) {
@@ -161,7 +212,14 @@ export class RelayStateStore {
       const st = fs.statSync(this.logFile);
       if (st.size > MAX_LOG_BYTES) {
         const buf = fs.readFileSync(this.logFile);
-        fs.writeFileSync(this.logFile, buf.subarray(buf.length - KEEP_LOG_BYTES));
+        let tail = buf.subarray(buf.length - KEEP_LOG_BYTES);
+        const firstNl = tail.indexOf(0x0a);
+        if (firstNl >= 0 && firstNl + 1 < tail.length) {
+          tail = tail.subarray(firstNl + 1);
+        }
+        const tmp = `${this.logFile}.tmp.${process.pid}`;
+        fs.writeFileSync(tmp, tail);
+        fs.renameSync(tmp, this.logFile);
       }
     } catch {}
     try {

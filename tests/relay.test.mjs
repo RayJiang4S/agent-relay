@@ -14,6 +14,7 @@ import {
   transcodeToDiscordOpus,
 } from '../src/adapters/voice/audio-utils.mjs';
 import { DualTierVoiceRouter, resolveEffectiveVoiceConfig } from '../src/adapters/voice/router.mjs';
+import { loadConfig } from '../src/core/config.mjs';
 import { createEnvelope, formatInboundBatch } from '../src/core/envelope.mjs';
 import {
   authorizeHumanSender,
@@ -864,6 +865,159 @@ test('daemon enforces single-instance guard, supersedes with --replace, and clea
         try { child.kill('SIGKILL'); } catch {}
       }
     }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('policy and CLI send reject NaN and negative hop values (no max_hops bypass)', () => {
+  const config = {
+    defaults: { peer_mesh: true, max_hops: 3 },
+    agents: { a: { name: 'A' }, b: { name: 'B' } },
+  };
+  assert.equal(authorizePeerSend(config, { fromAgent: 'a', toAgent: 'b', kind: 'request', hop: Number.NaN }).ok, false);
+  assert.equal(authorizePeerSend(config, { fromAgent: 'a', toAgent: 'b', kind: 'request', hop: -1 }).ok, false);
+  assert.equal(authorizePeerSend(config, { fromAgent: 'a', toAgent: 'b', kind: 'request', hop: 1.5 }).ok, false);
+  assert.equal(authorizePeerSend(config, { fromAgent: 'a', toAgent: 'b', kind: 'request', hop: 0, maxHops: -2 }).ok, false);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-hop-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      state_dir: path.join(tmp, 'state'),
+      agents: { a: { name: 'A' }, b: { name: 'B' } },
+    }));
+    const badHop = spawnSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'a', '--to', 'b', '--hop', 'abc', '--body', 'hi'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(badHop.status, 2);
+    assert.match(badHop.stderr, /--hop must be a non-negative integer/);
+
+    const badMax = spawnSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'a', '--to', 'b', '--max-hops', '0', '--body', 'hi'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(badMax.status, 2);
+    assert.match(badMax.stderr, /--max-hops must be a positive integer/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('RelayStateStore rejects path-traversal agentId, recovers stale dead-PID outbox jobs, and truncates logs cleanly on newline boundaries', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-store-hard-'));
+  try {
+    const store = new RelayStateStore({ stateDir: tmp, attachmentDir: path.join(tmp, 'att') });
+
+    assert.throws(() => store.queuePath('../evil'), /unsafe agent_id/);
+    assert.throws(() => store.listenerPath('a/b'), /unsafe agent_id/);
+    assert.throws(() => store.queuePath('..'), /unsafe agent_id/);
+
+    // Simulate dead-PID stuck .processing.<pid> job (both recoverable and expired)
+    const deadPid = 99999999;
+    const freshFile = path.join(store.outboxDir, `out_fresh.json.processing.${deadPid}`);
+    fs.writeFileSync(freshFile, JSON.stringify({ id: 'out_fresh', created_at: Date.now() - 1000, channel: 'discord', agent: 'a', body: 'ok' }) + '\n');
+    const expiredFile = path.join(store.outboxDir, `out_expired.json.processing.${deadPid}`);
+    fs.writeFileSync(expiredFile, JSON.stringify({ id: 'out_expired', created_at: Date.now() - 3600_000, channel: 'discord', agent: 'a', body: 'old' }) + '\n');
+
+    const claimed = store.claimOutboxJobs();
+    assert.equal(claimed.length, 1);
+    assert.equal(claimed[0].job.id, 'out_fresh');
+    assert.equal(fs.existsSync(expiredFile), false);
+    fs.unlinkSync(claimed[0].file);
+
+    // Log rotation cuts cleanly on newline boundary
+    const bigLine = 'X'.repeat(1024);
+    fs.writeFileSync(store.logFile, Array.from({ length: 220 }, (_, i) => `[line-${i}] ${bigLine}`).join('\n') + '\n');
+    store.log('FINAL_ENTRY');
+    const rotated = fs.readFileSync(store.logFile, 'utf8');
+    assert.ok(rotated.startsWith('[line-'), `expected newline-aligned rotation, got prefix: ${rotated.slice(0, 30)}`);
+    assert.match(rotated, /FINAL_ENTRY\n$/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ListenerDropWatchdog prunes unregistered agents from persisted state', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-wd-prune-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      state_dir: stateDir,
+      agents: { a: { name: 'A' }, ghost: { name: 'Ghost' } },
+      watchdog: { enabled: true, offline_grace_ms: 1000 },
+    }));
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const alerts = [];
+    const wd = new ListenerDropWatchdog({
+      config: { configPath: cfgPath, agents: { a: { name: 'A' }, ghost: { name: 'Ghost' } }, watchdog: { enabled: true, offline_grace_ms: 1000 } },
+      store,
+      onAlert: async (ids) => alerts.push(ids),
+    });
+
+    store.writeListenerState('ghost', { pid: process.pid, armed_at: 1000, busy_until: 0 });
+    await wd.tick(1000);
+    assert.ok(wd.state.ever_online.ghost);
+
+    // Unregister 'ghost' and mark offline -> should be pruned cleanly with zero alert
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      state_dir: stateDir,
+      agents: { a: { name: 'A' } },
+      watchdog: { enabled: true, offline_grace_ms: 1000 },
+    }));
+    store.writeListenerState('ghost', { pid: 0, busy_until: 0 });
+    await wd.tick(5000);
+    assert.equal(alerts.length, 0);
+    assert.equal(wd.state.ever_online.ghost, undefined);
+    assert.equal(wd.state.dropped_since.ghost, undefined);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI register rejects unsupported runtime adapter names', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-reg-rt-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    execFileSync(process.execPath, [cli, 'init', '--empty', '--config', cfgPath], { encoding: 'utf8' });
+    const res = spawnSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'alpha', '--name', 'Alpha', '--runtime', 'nonexistent-rt'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(res.status, 2);
+    assert.match(res.stderr, /unsupported runtime/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('config loader sanitizes non-finite numeric defaults', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-cfg-nan-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      defaults: {
+        debounce_ms: 'not-a-number',
+        max_debounce_ms: -5,
+        busy_grace_ms: null,
+        max_hops: 0,
+        attachment_retention_days: 'abc',
+      },
+      agents: {},
+    }));
+    const cfg = loadConfig(cfgPath);
+    assert.equal(cfg.defaults.debounce_ms, 1500);
+    assert.equal(cfg.defaults.max_debounce_ms, 4500);
+    assert.equal(cfg.defaults.busy_grace_ms, 300_000);
+    assert.equal(cfg.defaults.max_hops, 3);
+    assert.equal(cfg.defaults.attachment_retention_days, 7);
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

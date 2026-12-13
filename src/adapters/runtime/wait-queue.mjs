@@ -101,6 +101,7 @@ export async function runWaitLoop({ agentId, config, store, replace = false }) {
     });
 
     const output = formatInboundBatch(items) + '\n';
+    process.stdout.once('error', () => process.exit(0));
     process.stdout.write(output, () => {
       process.exit(0);
     });
@@ -127,7 +128,15 @@ export async function runWaitLoop({ agentId, config, store, replace = false }) {
     if (exiting) return 0;
   }
 
-  watcher = fs.watch(store.queueDir, () => scheduleCheck());
+  try {
+    watcher = fs.watch(store.queueDir, () => scheduleCheck());
+    watcher.on('error', () => {
+      try { watcher?.close(); } catch {}
+      watcher = null;
+    });
+  } catch {
+    watcher = null;
+  }
   pollTimer = setInterval(scheduleCheck, 5000);
   return 0;
 }

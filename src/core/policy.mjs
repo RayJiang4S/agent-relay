@@ -29,6 +29,13 @@ export function authorizePeerSend(config, { fromAgent, toAgent, kind, hop, maxHo
     return { ok: false, reason: 'peer_mesh_disabled' };
   }
 
+  if (!Number.isInteger(hop) || hop < 0) {
+    return { ok: false, reason: `invalid_hop:${hop}` };
+  }
+  if (maxHops !== undefined && maxHops !== 0 && (!Number.isInteger(maxHops) || maxHops < 1)) {
+    return { ok: false, reason: `invalid_max_hops:${maxHops}` };
+  }
+
   const effectiveMax = Number.isInteger(maxHops) && maxHops > 0
     ? maxHops
     : Number(config.defaults?.max_hops ?? 3);

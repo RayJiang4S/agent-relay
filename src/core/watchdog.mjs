@@ -139,8 +139,15 @@ export class ListenerDropWatchdog {
   async tick(now = Date.now()) {
     const liveCfg = this._liveConfig();
     const graceMs = Number(liveCfg.watchdog?.offline_grace_ms ?? this.offlineGraceMs);
+    const configuredIds = new Set(Object.keys(liveCfg.agents || {}));
+    for (const map of [this.state.ever_online, this.state.dropped_since, this.state.alerted]) {
+      for (const id of Object.keys(map)) {
+        if (!configuredIds.has(id)) delete map[id];
+      }
+    }
+
     const newlyAlertable = [];
-    for (const agentId of Object.keys(liveCfg.agents || {})) {
+    for (const agentId of configuredIds) {
       const st = this.store.getListenerStatus(agentId);
       if (st.alive) {
         this.state.ever_online[agentId] = now;

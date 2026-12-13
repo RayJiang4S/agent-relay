@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,7 +11,7 @@ import { RelayStateStore } from '../src/core/state.mjs';
 import { buildDropAlertBody, ListenerDropWatchdog, runNotifyCommand } from '../src/core/watchdog.mjs';
 import { DiscordChannelAdapter } from '../src/adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
-import { getRuntimeAdapter } from '../src/adapters/runtime/registry.mjs';
+import { getRuntimeAdapter, listRuntimeAdapters } from '../src/adapters/runtime/registry.mjs';
 import { runWaitLoop } from '../src/adapters/runtime/wait-queue.mjs';
 import { resolveEffectiveVoiceConfig, VoiceUsageTracker } from '../src/adapters/voice/router.mjs';
 
@@ -261,10 +261,17 @@ async function cmdRegister(flags) {
     ? String(flags.aliases).split(',').map((s) => s.trim()).filter(Boolean)
     : (Array.isArray(existing.aliases) ? existing.aliases : []);
 
+  const runtime = flags.runtime ? String(flags.runtime).trim() : (existing.runtime || 'wait-queue');
+  const availableRuntimes = listRuntimeAdapters();
+  if (!availableRuntimes.includes(runtime)) {
+    console.error(`error: unsupported runtime "${runtime}" (available: ${availableRuntimes.join(', ')})`);
+    return 2;
+  }
+
   raw.agents[id] = {
     ...existing,
     name: flags.name ? String(flags.name).trim() : (existing.name || id),
-    runtime: flags.runtime ? String(flags.runtime).trim() : (existing.runtime || 'wait-queue'),
+    runtime,
     ...(flags.project || existing.project ? { project: String(flags.project || existing.project).trim() } : {}),
     ...(flags.scope || existing.scope ? { scope: String(flags.scope || existing.scope).trim() } : {}),
     ...(aliases.length ? { aliases } : {}),
@@ -548,6 +555,14 @@ async function cmdSend(flags) {
     console.error('usage: agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>]');
     return 2;
   }
+  if (flags.hop !== undefined && !/^\d+$/.test(String(flags.hop))) {
+    console.error(`error: --hop must be a non-negative integer (got: ${flags.hop})`);
+    return 2;
+  }
+  if (flags['max-hops'] !== undefined && !/^[1-9]\d*$/.test(String(flags['max-hops']))) {
+    console.error(`error: --max-hops must be a positive integer (got: ${flags['max-hops']})`);
+    return 2;
+  }
   const attachments = flags.attach
     ? (Array.isArray(flags.attach) ? flags.attach : [flags.attach])
     : [];
@@ -559,8 +574,8 @@ async function cmdSend(flags) {
     kind: flags.kind || 'request',
     body,
     threadId: flags.thread || '',
-    hop: Number(flags.hop || 0),
-    maxHops: Number(flags['max-hops'] || 0),
+    hop: flags.hop !== undefined ? Number(flags.hop) : 0,
+    maxHops: flags['max-hops'] !== undefined ? Number(flags['max-hops']) : 0,
     attachments,
   });
   if (!res.ok) {
@@ -657,18 +672,38 @@ async function cmdReply(flags) {
 
 const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply']);
 
-function ensureEnvProxyForNetwork(sub, argv) {
+async function ensureEnvProxyForNetwork(sub, flags) {
   if (!NETWORK_SUBCOMMANDS.has(sub)) return;
-  if (sub === 'reply' && argv.includes('--async')) return;
+  if (sub === 'reply' && flags.async) return;
   if (process.env.NODE_USE_ENV_PROXY === '1' || process.execArgv.includes('--use-env-proxy')) return;
   const hasProxy = Boolean(
     process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy
   );
   if (!hasProxy) return;
-  const res = spawnSync(process.execPath, process.argv.slice(1), {
-    stdio: 'inherit',
-    env: { ...process.env, NODE_USE_ENV_PROXY: '1' },
-  });
+
+  const env = { ...process.env, NODE_USE_ENV_PROXY: '1' };
+  if (sub === 'daemon') {
+    await new Promise((resolve) => {
+      const child = spawn(process.execPath, process.argv.slice(1), { stdio: 'inherit', env });
+      const forward = (sig) => {
+        try { child.kill(sig); } catch {}
+      };
+      process.on('SIGINT', forward);
+      process.on('SIGTERM', forward);
+      child.once('exit', (code, signal) => {
+        process.off('SIGINT', forward);
+        process.off('SIGTERM', forward);
+        if (typeof code === 'number') {
+          process.exit(code);
+        }
+        process.exit(signal === 'SIGINT' ? 130 : 0);
+        resolve();
+      });
+    });
+    return;
+  }
+
+  const res = spawnSync(process.execPath, process.argv.slice(1), { stdio: 'inherit', env });
   process.exit(res.status ?? 1);
 }
 
@@ -678,7 +713,6 @@ async function main() {
     usage();
     return 0;
   }
-  ensureEnvProxyForNetwork(sub, rest);
   let flags;
   let positionals;
   try {
@@ -694,6 +728,7 @@ async function main() {
     usage();
     return 0;
   }
+  await ensureEnvProxyForNetwork(sub, flags);
 
   if (sub === 'format-stdin') {
     const raw = fs.readFileSync(0, 'utf8');

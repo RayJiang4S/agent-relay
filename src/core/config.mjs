@@ -18,6 +18,11 @@ export function resolveConfigPath(explicitPath) {
   return DEFAULT_CONFIG_PATH;
 }
 
+function posNum(val, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 export function loadConfig(explicitPath) {
   const cfgPath = resolveConfigPath(explicitPath);
   if (!fs.existsSync(cfgPath)) {
@@ -33,11 +38,11 @@ export function loadConfig(explicitPath) {
     state_dir: expandPath(parsed.state_dir || DEFAULT_STATE_DIR),
     attachment_dir: expandPath(parsed.attachment_dir || DEFAULT_ATTACHMENT_DIR),
     defaults: {
-      debounce_ms: Number(parsed.defaults?.debounce_ms ?? 1500),
-      max_debounce_ms: Number(parsed.defaults?.max_debounce_ms ?? 4500),
-      busy_grace_ms: Number(parsed.defaults?.busy_grace_ms ?? 300_000),
-      max_hops: Number(parsed.defaults?.max_hops ?? 3),
-      attachment_retention_days: Number(parsed.defaults?.attachment_retention_days ?? 7),
+      debounce_ms: posNum(parsed.defaults?.debounce_ms, 1500),
+      max_debounce_ms: posNum(parsed.defaults?.max_debounce_ms, 4500),
+      busy_grace_ms: posNum(parsed.defaults?.busy_grace_ms, 300_000),
+      max_hops: posNum(parsed.defaults?.max_hops, 3),
+      attachment_retention_days: posNum(parsed.defaults?.attachment_retention_days, 7),
       peer_mesh: parsed.defaults?.peer_mesh !== false,
     },
     agents: parsed.agents || {},

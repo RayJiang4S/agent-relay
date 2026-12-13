@@ -13,9 +13,22 @@ const INTENTS = (1 << 0) | (1 << 9) | (1 << 15); // GUILDS | GUILD_MESSAGES | ME
 const DISCORD_VOICE_FLAG = 1 << 13; // 8192
 const USER_AGENT = 'AgentRelay/0.1';
 const RETRYABLE_HTTP = new Set([429, 500, 502, 503, 504]);
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const ATTACHMENT_TIMEOUT_MS = 20_000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function retryDelayMs(resp, attempt) {
+  if (resp?.status === 429) {
+    const raw = resp.headers?.get?.('retry-after');
+    const sec = Number.parseFloat(raw || '');
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.max(500, Math.min(15_000, Math.ceil(sec * 1000)));
+    }
+  }
+  return 1200 * attempt;
 }
 
 function safeFilename(name) {
@@ -65,7 +78,7 @@ async function discordRest(method, endpoint, token, body, maxAttempts = 3) {
       });
       clearTimeout(timer);
       if (RETRYABLE_HTTP.has(resp.status) && attempt < maxAttempts) {
-        await sleep(1200 * attempt);
+        await sleep(retryDelayMs(resp, attempt));
         continue;
       }
       const text = await resp.text();
@@ -103,7 +116,7 @@ async function putBinaryWithRetry(url, buffer, contentType, maxAttempts = 3) {
       });
       clearTimeout(timer);
       if (RETRYABLE_HTTP.has(resp.status) && attempt < maxAttempts) {
-        await sleep(1200 * attempt);
+        await sleep(retryDelayMs(resp, attempt));
         continue;
       }
       const raw = await resp.text();
@@ -134,7 +147,7 @@ function resolveDiscordBinding(config, agent, channelId = '') {
   return bindings.find((b) => String(b.agent) === String(agent)) || null;
 }
 
-async function downloadAttachments(attachmentDir, channelId, messageId, attachments) {
+async function downloadAttachments(attachmentDir, channelId, messageId, attachments, store = null) {
   const saved = [];
   if (!Array.isArray(attachments) || attachments.length === 0) return saved;
   const dir = path.join(attachmentDir, String(channelId));
@@ -142,14 +155,39 @@ async function downloadAttachments(attachmentDir, channelId, messageId, attachme
   for (let i = 0; i < attachments.length; i++) {
     const att = attachments[i];
     if (!att || !att.url) continue;
+    if (Number.isFinite(Number(att.size)) && Number(att.size) > MAX_ATTACHMENT_BYTES) {
+      store?.log(`DISCORD_ATTACHMENT_SKIP channel=${channelId} msg_id=${messageId} file=${att.filename || i} size=${att.size}`);
+      continue;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ATTACHMENT_TIMEOUT_MS);
     try {
-      const resp = await fetch(att.url, { headers: { 'User-Agent': USER_AGENT } });
-      if (!resp.ok) continue;
+      const resp = await fetch(att.url, {
+        headers: { 'User-Agent': USER_AGENT, Connection: 'close' },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!resp.ok) {
+        store?.log(`DISCORD_ATTACHMENT_ERR channel=${channelId} msg_id=${messageId} file=${att.filename || i} http=${resp.status}`);
+        continue;
+      }
+      const lenHeader = Number(resp.headers?.get?.('content-length') || 0);
+      if (Number.isFinite(lenHeader) && lenHeader > MAX_ATTACHMENT_BYTES) {
+        store?.log(`DISCORD_ATTACHMENT_SKIP channel=${channelId} msg_id=${messageId} file=${att.filename || i} content_length=${lenHeader}`);
+        continue;
+      }
       const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.byteLength > MAX_ATTACHMENT_BYTES) {
+        store?.log(`DISCORD_ATTACHMENT_SKIP channel=${channelId} msg_id=${messageId} file=${att.filename || i} bytes=${buf.byteLength}`);
+        continue;
+      }
       const dest = path.join(dir, `${messageId}_${i}_${safeFilename(att.filename)}`);
       fs.writeFileSync(dest, buf);
       saved.push(dest);
-    } catch {}
+    } catch (err) {
+      clearTimeout(timer);
+      store?.log(`DISCORD_ATTACHMENT_ERR channel=${channelId} msg_id=${messageId} file=${att.filename || i} ${err?.message || err}`);
+    }
   }
   return saved;
 }
@@ -189,6 +227,9 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     let reconnectTimer = null;
     let stopped = false;
     let seq = null;
+    let sessionId = null;
+    let resumeGatewayUrl = null;
+    let awaitingAck = false;
     let botUserId = null;
     let retryMs = 2000;
 
@@ -213,7 +254,8 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
     const connect = () => {
       if (stopped) return;
-      ws = new WebSocket(GATEWAY_URL);
+      const wsUrl = sessionId && resumeGatewayUrl ? resumeGatewayUrl : GATEWAY_URL;
+      ws = new WebSocket(wsUrl);
 
       ws.addEventListener('message', async (event) => {
         try {
@@ -224,29 +266,60 @@ export class DiscordChannelAdapter extends ChannelAdapter {
           if (payload.op === 10) {
             const interval = payload.d?.heartbeat_interval || 41250;
             stopHb();
+            awaitingAck = false;
             hb = setInterval(() => {
-              if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ op: 1, d: seq }));
+              if (!ws || ws.readyState !== WebSocket.OPEN) return;
+              if (awaitingAck) {
+                store.log(`DISCORD_ZOMBIE_HEARTBEAT agent=${targetAgent} closing_ws`);
+                stopHb();
+                try { ws.close(4000); } catch {}
+                return;
               }
+              awaitingAck = true;
+              ws.send(JSON.stringify({ op: 1, d: seq }));
             }, interval);
-            ws.send(JSON.stringify({
-              op: 2,
-              d: {
-                token,
-                intents: INTENTS,
-                properties: { os: process.platform, browser: 'agent-relay', device: 'host' },
-              },
-            }));
+            if (sessionId && seq !== null) {
+              ws.send(JSON.stringify({
+                op: 6,
+                d: { token, session_id: sessionId, seq },
+              }));
+            } else {
+              ws.send(JSON.stringify({
+                op: 2,
+                d: {
+                  token,
+                  intents: INTENTS,
+                  properties: { os: process.platform, browser: 'agent-relay', device: 'host' },
+                },
+              }));
+            }
+          } else if (payload.op === 11) {
+            awaitingAck = false;
           } else if (payload.op === 1) {
             if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ op: 1, d: seq }));
-          } else if (payload.op === 7 || payload.op === 9) {
+          } else if (payload.op === 7) {
+            stopHb();
+            try { ws.close(); } catch {}
+          } else if (payload.op === 9) {
+            if (!payload.d) {
+              sessionId = null;
+              seq = null;
+              resumeGatewayUrl = null;
+            }
             stopHb();
             try { ws.close(); } catch {}
           } else if (payload.op === 0 && payload.t === 'READY') {
             retryMs = 2000;
             const uname = payload.d?.user?.username || 'unknown';
             botUserId = payload.d?.user?.id ? String(payload.d.user.id) : null;
+            sessionId = payload.d?.session_id ? String(payload.d.session_id) : null;
+            resumeGatewayUrl = payload.d?.resume_gateway_url
+              ? `${String(payload.d.resume_gateway_url).replace(/\/+$/, '')}/?v=10&encoding=json`
+              : null;
             store.log(`DISCORD_READY agent=${targetAgent} bot=${uname}(${botUserId || '-'}) channel=${label} (${channelId})`);
+          } else if (payload.op === 0 && payload.t === 'RESUMED') {
+            retryMs = 2000;
+            store.log(`DISCORD_RESUMED agent=${targetAgent} channel=${label} (${channelId})`);
           } else if (payload.op === 0 && payload.t === 'MESSAGE_CREATE') {
             const msg = payload.d;
             if (!msg || String(msg.channel_id) !== channelId) return;
@@ -269,7 +342,8 @@ export class DiscordChannelAdapter extends ChannelAdapter {
               liveCfg.attachment_dir,
               channelId,
               msg.id,
-              msg.attachments
+              msg.attachments,
+              store
             );
             const replyTo = msg.message_reference?.message_id
               ? String(msg.message_reference.message_id)

@@ -111,7 +111,9 @@ export function formatInboundBatch(rawItems) {
   const byKey = new Map();
 
   for (const env of items) {
-    const groupKey = `${env.channel}::${env.source_type}::${env.sender.id}::${env.kind}`;
+    const groupKey = env.source_type === 'agent'
+      ? `${env.channel}::${env.source_type}::${env.sender.id}::${env.kind}::${env.thread_id}`
+      : `${env.channel}::${env.source_type}::${env.sender.id}::${env.kind}`;
     if (byKey.has(groupKey)) {
       byKey.get(groupKey).push(env);
     } else {

@@ -1,6 +1,90 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.mjs';
+
+export function buildDropAlertBody(droppedAgents, liveCfg) {
+  const names = droppedAgents.map((id) => {
+    const nm = liveCfg?.agents?.[id]?.name;
+    return nm ? `${nm} (\`${id}\`)` : `\`${id}\``;
+  });
+  return (
+    `检测到以下常驻会话监听已离线（可能因桌面应用更新或主机重启）：\n` +
+    names.map((n) => `- ${n}`).join('\n') +
+    `\n\n重启期间的消息均已安全暂存本地队列。请在对应项目任意 1 个常驻会话里说一句「恢复总线监听」，即可联动同项目同伴一键恢复。`
+  );
+}
+
+/**
+ * Execute an external watchdog notifier command, passing structured JSON via stdin
+ * and summary fields via AGENT_RELAY_* environment variables.
+ */
+export function runNotifyCommand(notifyCmd, payload, { timeoutMs = 15_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    let child;
+    const env = {
+      ...process.env,
+      AGENT_RELAY_EVENT: String(payload?.event || 'listener_drop'),
+      AGENT_RELAY_DROPPED_AGENTS: Array.isArray(payload?.dropped_agents) ? payload.dropped_agents.join(',') : '',
+      AGENT_RELAY_ALERT_BODY: String(payload?.body || ''),
+    };
+
+    if (Array.isArray(notifyCmd) && notifyCmd.length > 0) {
+      child = spawn(String(notifyCmd[0]), notifyCmd.slice(1).map(String), {
+        env,
+        stdio: ['pipe', 'ignore', 'pipe'],
+      });
+    } else if (typeof notifyCmd === 'string' && notifyCmd.trim()) {
+      child = spawn(notifyCmd.trim(), {
+        shell: true,
+        env,
+        stdio: ['pipe', 'ignore', 'pipe'],
+      });
+    } else {
+      reject(new Error('watchdog notify_cmd is empty or invalid'));
+      return;
+    }
+
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill('SIGKILL'); } catch {}
+      reject(new Error(`notify_cmd timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    child.stderr?.on('data', (chunk) => {
+      if (stderr.length < 4096) {
+        stderr += String(chunk).slice(0, 4096 - stderr.length);
+      }
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve({ ok: true });
+      } else {
+        const msg = stderr.trim();
+        reject(new Error(`notify_cmd exited with code ${code}${msg ? `: ${msg}` : ''}`));
+      }
+    });
+
+    child.stdin?.on('error', () => {});
+    try {
+      child.stdin?.end(JSON.stringify(payload) + '\n');
+    } catch {}
+  });
+}
 
 /**
  * ListenerDropWatchdog: detects previously-active standing agents that unexpectedly

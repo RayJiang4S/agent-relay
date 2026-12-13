@@ -1,6 +1,30 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { formatInboundBatch } from '../../core/envelope.mjs';
 import { RuntimeAdapter } from '../interfaces.mjs';
+
+function isAgentRelayProcess(pid) {
+  try {
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', timeout: 2000 });
+    return /agent-relay/i.test(out);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return true;
+    return false;
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export class WaitQueueRuntimeAdapter extends RuntimeAdapter {
   constructor() {
@@ -21,12 +45,29 @@ export class WaitQueueRuntimeAdapter extends RuntimeAdapter {
  * Block with 0% CPU and zero network sockets inside a standing agent conversation
  * until one or more envelopes arrive in queues/<agentId>.jsonl.
  */
-export function runWaitLoop({ agentId, config, store }) {
+export async function runWaitLoop({ agentId, config, store, replace = false }) {
   const debounceMs = config.defaults.debounce_ms;
   const maxDebounceMs = config.defaults.max_debounce_ms;
   const busyGraceMs = config.defaults.busy_grace_ms;
 
   store.ensureDirs();
+  const existing = store.getListenerStatus(agentId);
+  if (existing.mode === 'listening' && existing.pid && existing.pid !== process.pid) {
+    if (isAgentRelayProcess(existing.pid)) {
+      if (!replace) {
+        console.error(`agent-relay wait: ${agentId} is already listening (pid=${existing.pid}); pass --replace to supersede`);
+        return 1;
+      }
+      try {
+        process.kill(existing.pid, 'SIGTERM');
+      } catch {}
+      const deadline = Date.now() + 600;
+      while (Date.now() < deadline && isPidAlive(existing.pid)) {
+        await sleep(25);
+      }
+    }
+  }
+
   const qPath = store.queuePath(agentId);
   if (!fs.existsSync(qPath)) fs.writeFileSync(qPath, '', 'utf8');
 
@@ -51,6 +92,10 @@ export function runWaitLoop({ agentId, config, store }) {
   let firstSeenAt = 0;
 
   const flushAndExit = () => {
+    const cur = store.readListenerState(agentId);
+    if (cur && cur.pid && cur.pid !== process.pid) {
+      process.exit(0);
+    }
     const items = store.drain(agentId);
     if (items.length === 0) return;
 
@@ -87,4 +132,5 @@ export function runWaitLoop({ agentId, config, store }) {
 
   fs.watch(store.queueDir, () => scheduleCheck());
   setInterval(scheduleCheck, 5000);
+  return 0;
 }

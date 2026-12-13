@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_CONFIG_PATH, expandPath, loadConfig, resolveConfigPath } from '../src/core/config.mjs';
 import { formatInboundBatch } from '../src/core/envelope.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
-import { ListenerDropWatchdog } from '../src/core/watchdog.mjs';
+import { buildDropAlertBody, ListenerDropWatchdog, runNotifyCommand } from '../src/core/watchdog.mjs';
 import { DiscordChannelAdapter } from '../src/adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import { getRuntimeAdapter } from '../src/adapters/runtime/registry.mjs';
@@ -53,7 +53,7 @@ Usage:
   agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue]
   agent-relay unregister --id <id> [--config <path>]
   agent-relay daemon [--config <path>]
-  agent-relay wait <agent_id> [--config <path>]
+  agent-relay wait <agent_id> [--replace] [--config <path>]
   agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
   agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
   agent-relay format-stdin
@@ -297,8 +297,13 @@ async function cmdDaemon(flags) {
 
   store.writeDaemonState({ pid: process.pid, started_at: Date.now() });
   store.log(`Starting agent-relay daemon config=${config.configPath} state=${config.state_dir}`);
-  const discord = new DiscordChannelAdapter();
-  await discord.start({ config, store, deliver });
+  let discord = null;
+  if (config.channels?.discord?.enabled) {
+    discord = new DiscordChannelAdapter();
+    await discord.start({ config, store, deliver });
+  } else {
+    store.log('Discord adapter disabled; running daemon in local-peer/watchdog mode');
+  }
 
   // Outbox worker: executes async replies (especially slow TTS uploads) inside the daemon's permanent host network.
   const processOutbox = async () => {
@@ -310,8 +315,9 @@ async function cmdDaemon(flags) {
         if (job.channel !== 'discord') {
           throw new Error(`unsupported outbox channel: ${job.channel}`);
         }
+        const discordAdapter = discord || new DiscordChannelAdapter();
         if (job.voice) {
-          const res = await discord.sendVoice({
+          const res = await discordAdapter.sendVoice({
             config: liveCfg,
             store,
             agent: job.agent,
@@ -331,7 +337,7 @@ async function cmdDaemon(flags) {
             `OUTBOX_OK id=${job.id} agent=${job.agent} msg_id=${res.msg_ids[0] || ''} tier=${v.tier} provider=${v.provider}${v.model ? ` model=${v.model}` : ''} voice=${v.voice} dur=${v.duration_secs}s chars=${v.spoken_chars}${v.fallback_reason ? ` fallback=${v.fallback_reason}` : ''}${res.reacted ? ` reacted=${res.reacted}` : ''}`
           );
         } else {
-          const res = await discord.send({
+          const res = await discordAdapter.send({
             config: liveCfg,
             agent: job.agent,
             channelId: job.channelId || '',
@@ -379,28 +385,48 @@ async function cmdDaemon(flags) {
       store,
       onAlert: async (droppedAgents, liveCfg = config) => {
         const notifyAgent = liveCfg.watchdog?.notify_agent || droppedAgents[0];
-        const names = droppedAgents.map((id) => {
-          const nm = liveCfg.agents?.[id]?.name;
-          return nm ? `${nm} (\`${id}\`)` : `\`${id}\``;
-        });
-        const body =
-          `检测到以下常驻会话监听已离线（可能因桌面应用更新或主机重启）：\n` +
-          names.map((n) => `- ${n}`).join('\n') +
-          `\n\n重启期间的消息均已安全暂存本地队列。请在对应项目任意 1 个常驻会话里说一句「恢复总线监听」，即可联动同项目同伴一键恢复。`;
-        if ((liveCfg.watchdog?.notify_channel || 'discord') === 'discord') {
-          await discord.send({
+        const explicitChannel = liveCfg.watchdog?.notify_channel;
+        const notifyChannel = String(
+          explicitChannel || (liveCfg.watchdog?.notify_cmd ? 'cmd' : (liveCfg.channels?.discord?.enabled ? 'discord' : 'log'))
+        ).toLowerCase();
+        const body = buildDropAlertBody(droppedAgents, liveCfg);
+        const payload = {
+          event: 'listener_drop',
+          ts: new Date().toISOString(),
+          dropped_agents: droppedAgents,
+          agents: droppedAgents.map((id) => ({ id, name: liveCfg.agents?.[id]?.name || id })),
+          title: '⚠️ Agent Relay 监听掉线汇总',
+          body,
+        };
+        if (notifyChannel === 'discord') {
+          const discordAdapter = discord || new DiscordChannelAdapter();
+          await discordAdapter.send({
             config: liveCfg,
             agent: notifyAgent,
             plain: false,
-            title: '⚠️ Agent Relay 监听掉线汇总',
+            title: payload.title,
             body,
           });
+        } else if (notifyChannel === 'cmd') {
+          if (!liveCfg.watchdog?.notify_cmd) {
+            throw new Error('watchdog notify_channel=cmd requires watchdog.notify_cmd');
+          }
+          await runNotifyCommand(liveCfg.watchdog.notify_cmd, payload, {
+            timeoutMs: Number(liveCfg.watchdog?.notify_timeout_ms ?? 15_000),
+          });
+        } else if (notifyChannel === 'log' || notifyChannel === 'none') {
+          store.log(`WATCHDOG_DROP agents=[${droppedAgents.join(',')}]`);
+        } else {
+          throw new Error(`unsupported watchdog notify_channel: ${notifyChannel}`);
         }
       },
     });
     watchdog.tick().catch(() => {});
     setInterval(() => watchdog.tick().catch(() => {}), checkMs);
-    store.log(`Watchdog enabled interval=${checkMs}ms offline_grace=${watchdog.offlineGraceMs}ms notify_agent=${config.watchdog.notify_agent || '-'}`);
+    const startupNotifyChannel = String(
+      config.watchdog.notify_channel || (config.watchdog.notify_cmd ? 'cmd' : (config.channels?.discord?.enabled ? 'discord' : 'log'))
+    ).toLowerCase();
+    store.log(`Watchdog enabled interval=${checkMs}ms offline_grace=${watchdog.offlineGraceMs}ms notify_channel=${startupNotifyChannel} notify_agent=${config.watchdog.notify_agent || '-'}`);
   }
   return 0;
 }
@@ -408,7 +434,7 @@ async function cmdDaemon(flags) {
 async function cmdWait(positionals, flags) {
   const agentId = positionals[0];
   if (!agentId) {
-    console.error('usage: agent-relay wait <agent_id>');
+    console.error('usage: agent-relay wait <agent_id> [--replace]');
     return 2;
   }
   const config = loadConfig(flags.config);
@@ -417,8 +443,7 @@ async function cmdWait(positionals, flags) {
     return 2;
   }
   const store = makeStore(config);
-  runWaitLoop({ agentId, config, store });
-  return 0;
+  return await runWaitLoop({ agentId, config, store, replace: Boolean(flags.replace) });
 }
 
 async function cmdSend(flags) {

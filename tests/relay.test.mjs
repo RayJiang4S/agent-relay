@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,7 +23,7 @@ import {
 } from '../src/core/policy.mjs';
 import { resolveSecret } from '../src/core/secrets.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
-import { ListenerDropWatchdog } from '../src/core/watchdog.mjs';
+import { ListenerDropWatchdog, runNotifyCommand } from '../src/core/watchdog.mjs';
 
 test('same-sender burst merges while multi-sender batch stays separated', () => {
   const e1 = createEnvelope({
@@ -452,7 +452,13 @@ test('DualTierVoiceRouter handles auto fallback (no key, budget cap, premium err
   }
 });
 
-test('audio-utils transcodes PCM/WAV into Discord Opus OGG with duration and 256-bin waveform', () => {
+test('audio-utils transcodes PCM/WAV into Discord Opus OGG with duration and 256-bin waveform', (t) => {
+  const hasFfmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
+  const hasFfprobe = spawnSync('ffprobe', ['-version'], { stdio: 'ignore' }).status === 0;
+  if (!hasFfmpeg || !hasFfprobe) {
+    t.skip('ffmpeg/ffprobe not installed (optional for voice)');
+    return;
+  }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-audio-'));
   try {
     // Generate 0.5s of 440Hz sine wave as raw 24kHz mono 16-bit PCM
@@ -569,6 +575,133 @@ test('CLI install-skill creates idempotent symlink to skills/agent-relay', () =>
     // Second invocation without --force succeeds idempotently
     const out = execFileSync(process.execPath, [cli, 'install-skill', '--dir', tmp], { encoding: 'utf8' });
     assert.match(out, /already installed/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('formatInboundBatch keeps separate peer threads from the same agent independent', () => {
+  const e1a = createEnvelope({
+    channel: 'peer:chief->ops',
+    source_type: 'agent',
+    sender: { id: 'chief', name: 'Chief', role: 'agent' },
+    target: 'ops',
+    kind: 'request',
+    thread_id: 't1',
+    hop: 0,
+    content: 'Check DB',
+  });
+  const e2 = createEnvelope({
+    channel: 'peer:chief->ops',
+    source_type: 'agent',
+    sender: { id: 'chief', name: 'Chief', role: 'agent' },
+    target: 'ops',
+    kind: 'request',
+    thread_id: 't2',
+    hop: 1,
+    content: 'Check Redis',
+  });
+  const e1b = createEnvelope({
+    channel: 'peer:chief->ops',
+    source_type: 'agent',
+    sender: { id: 'chief', name: 'Chief', role: 'agent' },
+    target: 'ops',
+    kind: 'request',
+    thread_id: 't1',
+    hop: 0,
+    content: 'Also check slow queries',
+  });
+
+  const formatted = formatInboundBatch([e1a, e2, e1b]);
+  assert.match(formatted, /MULTI_SENDER_BATCH \| count=2/);
+  const blocks = formatted.split('\n---\n');
+  assert.equal(blocks.length, 2);
+  assert.match(blocks[0], /thread=t1 .*merged=2.*--thread t1 --hop 1/);
+  assert.match(blocks[0], /Check DB\nAlso check slow queries/);
+  assert.match(blocks[1], /thread=t2 .*--thread t2 --hop 2/);
+  assert.match(blocks[1], /Check Redis/);
+});
+
+test('wait-queue rejects duplicate listener by default and supersedes cleanly with --replace', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-wait-dup-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    state_dir: stateDir,
+    attachment_dir: path.join(tmp, 'att'),
+    defaults: { debounce_ms: 50, max_debounce_ms: 100 },
+    agents: { alpha: { name: 'Alpha', runtime: 'wait-queue' } },
+  }));
+  const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+  const waitUntil = async (fn, timeoutMs = 4000) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (fn()) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('timed out waiting for condition');
+  };
+
+  let p1 = null;
+  let p3 = null;
+  try {
+    p1 = spawn(process.execPath, [cli, 'wait', 'alpha', '--config', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    await waitUntil(() => store.getListenerStatus('alpha').mode === 'listening');
+    const pid1 = store.getListenerStatus('alpha').pid;
+    assert.equal(pid1, p1.pid);
+
+    // Duplicate wait without --replace fails fast and keeps original PID intact
+    const dup = spawnSync(process.execPath, [cli, 'wait', 'alpha', '--config', cfgPath], { encoding: 'utf8', timeout: 4000 });
+    assert.notEqual(dup.status, 0);
+    assert.match(dup.stderr, /already listening/);
+    assert.equal(store.getListenerStatus('alpha').pid, pid1);
+
+    // --replace terminates original listener and takes over
+    let p1Exited = false;
+    p1.once('exit', () => { p1Exited = true; });
+    p3 = spawn(process.execPath, [cli, 'wait', 'alpha', '--replace', '--config', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let p3Out = '';
+    p3.stdout.on('data', (c) => { p3Out += String(c); });
+    await waitUntil(() => p1Exited && store.getListenerStatus('alpha').pid === p3.pid);
+
+    // Enqueued message goes to the replacing listener cleanly
+    let p3Code = null;
+    p3.once('exit', (code) => { p3Code = code; });
+    store.enqueue('alpha', createEnvelope({ channel: 'peer:chief->alpha', source_type: 'agent', sender: { id: 'chief', name: 'Chief', role: 'agent' }, target: 'alpha', content: 'hello-replaced' }));
+    await waitUntil(() => p3Code === 0);
+    assert.match(p3Out, /hello-replaced/);
+  } finally {
+    for (const child of [p1, p3]) {
+      if (child && child.exitCode === null) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('watchdog runNotifyCommand dispatches dropped-agent JSON via stdin and env vars without Discord', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-wd-cmd-'));
+  const outFile = path.join(tmp, 'captured.json');
+  try {
+    const script = [
+      'const fs = require("fs");',
+      'const stdin = fs.readFileSync(0, "utf8");',
+      'fs.writeFileSync(process.argv[1], JSON.stringify({ stdin: JSON.parse(stdin), env_agents: process.env.AGENT_RELAY_DROPPED_AGENTS, env_event: process.env.AGENT_RELAY_EVENT }));',
+    ].join(' ');
+    const payload = {
+      event: 'listener_drop',
+      ts: '2026-12-13T00:00:00.000Z',
+      dropped_agents: ['a', 'b'],
+      body: 'alert body',
+    };
+    await runNotifyCommand([process.execPath, '-e', script, outFile], payload, { timeoutMs: 5000 });
+    const captured = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+    assert.deepEqual(captured.stdin.dropped_agents, ['a', 'b']);
+    assert.equal(captured.env_agents, 'a,b');
+    assert.equal(captured.env_event, 'listener_drop');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

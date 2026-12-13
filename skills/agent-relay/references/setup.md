@@ -25,6 +25,7 @@ Use `agent-relay install-skill --target agents` or `--target codex` (or `--dir <
 Register standing conversations in `~/.config/agent-relay/config.json` (or via CLI):
 1. Run `agent-relay register --id <id> --name "<display_name>" --project "<project>" --scope "<1-line scope>"` (remove with `agent-relay unregister --id <id>`).
 2. Local cross-project peer messaging (`agent-relay send` + `agent-relay wait` + `agent-relay directory`) works immediately with **zero daemon and zero IM configuration**.
+3. **Optional standalone Watchdog (without Discord)**: Set `watchdog.enabled = true`, keep `channels.discord.enabled = false`, and set `watchdog.notify_channel = "cmd"` with `watchdog.notify_cmd` (or `"log"`). Running `agent-relay daemon` skips Discord and pipes drop-alert JSON (`dropped_agents`, `body`, plus `AGENT_RELAY_*` env vars) to your command.
 
 ## 3. Optional: Enable Discord Channel Adapter
 

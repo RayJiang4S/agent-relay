@@ -2,13 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from '../../core/config.mjs';
 import { createEnvelope } from '../../core/envelope.mjs';
-import { authorizeHumanSender, shouldAcceptChannelMessage } from '../../core/policy.mjs';
+import { authorizeHumanSender, isAudioAttachment, isVoiceMessage, shouldAcceptChannelMessage } from '../../core/policy.mjs';
 import { resolveSecret } from '../../core/secrets.mjs';
 import { ChannelAdapter } from '../interfaces.mjs';
+import { DualTierVoiceRouter } from '../voice/router.mjs';
 
 const DISCORD_API = 'https://discord.com/api/v10';
 const GATEWAY_URL = 'wss://gateway.discord.gg/?v=10&encoding=json';
 const INTENTS = (1 << 0) | (1 << 9) | (1 << 15); // GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT
+const DISCORD_VOICE_FLAG = 1 << 13; // 8192
 const USER_AGENT = 'AgentRelay/0.1';
 const RETRYABLE_HTTP = new Set([429, 500, 502, 503, 504]);
 
@@ -81,6 +83,55 @@ async function discordRest(method, endpoint, token, body, maxAttempts = 3) {
     }
   }
   throw lastErr;
+}
+
+async function putBinaryWithRetry(url, buffer, contentType, maxAttempts = 3) {
+  let lastErr;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25_000);
+    try {
+      const resp = await fetch(url, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': contentType,
+          Connection: 'close',
+          'User-Agent': USER_AGENT,
+        },
+        body: buffer,
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (RETRYABLE_HTTP.has(resp.status) && attempt < maxAttempts) {
+        await sleep(1200 * attempt);
+        continue;
+      }
+      const raw = await resp.text();
+      return { status: resp.status, ok: resp.ok, raw };
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err;
+      if (attempt < maxAttempts) {
+        await sleep(1200 * attempt);
+        continue;
+      }
+      throw lastErr;
+    }
+  }
+  throw lastErr;
+}
+
+function resolveDiscordBinding(config, agent, channelId = '') {
+  const bindings = config.channels?.discord?.bindings || [];
+  if (channelId) {
+    const byChannel = bindings.find(
+      (b) => String(b.channel_id) === String(channelId) && (!agent || String(b.agent) === String(agent))
+    );
+    if (byChannel) return byChannel;
+    const anyByChannel = bindings.find((b) => String(b.channel_id) === String(channelId));
+    if (anyByChannel) return anyByChannel;
+  }
+  return bindings.find((b) => String(b.agent) === String(agent)) || null;
 }
 
 async function downloadAttachments(attachmentDir, channelId, messageId, attachments) {
@@ -199,6 +250,12 @@ export class DiscordChannelAdapter extends ChannelAdapter {
           const replyTo = msg.message_reference?.message_id
             ? String(msg.message_reference.message_id)
             : '-';
+          const voiceInput = isVoiceMessage(msg);
+          const audioAtt = Array.isArray(msg.attachments) ? msg.attachments.find(isAudioAttachment) : null;
+          const voiceDurationSecs =
+            audioAtt && Number.isFinite(Number(audioAtt.duration_secs))
+              ? Math.round(Number(audioAtt.duration_secs) * 100) / 100
+              : undefined;
 
           const envelope = createEnvelope({
             channel: liveBinding.label || label,
@@ -215,7 +272,11 @@ export class DiscordChannelAdapter extends ChannelAdapter {
             reply_to: replyTo,
             content: String(msg.content || '').trim(),
             attachments: savedAttachments,
-            meta: { discord_channel_id: channelId },
+            meta: {
+              discord_channel_id: channelId,
+              input_mode: voiceInput ? 'voice' : 'text',
+              ...(voiceDurationSecs !== undefined ? { voice_duration_secs: voiceDurationSecs } : {}),
+            },
           });
 
           const res = await deliver(envelope, liveCfg);
@@ -223,7 +284,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
           const emoji = encodeURIComponent(awake ? '👀' : '⏸️');
           await discordRest('PUT', `/channels/${channelId}/messages/${msg.id}/reactions/${emoji}/@me`, token);
           store.log(
-            `DISCORD_INGEST agent=${targetAgent} from=${auth.user.name}(${auth.user.role}) msg_id=${msg.id} delivered=${res.delivered}`
+            `DISCORD_INGEST agent=${targetAgent} from=${auth.user.name}(${auth.user.role}) mode=${voiceInput ? 'voice' : 'text'} msg_id=${msg.id} delivered=${res.delivered}`
           );
 
           if (!awake) {
@@ -252,14 +313,13 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     connect();
   }
 
-  async send({ config, agent, body, replyTo, react, plain = true, title = '' }) {
-    const bindings = config.channels?.discord?.bindings || [];
-    const binding = bindings.find((b) => String(b.agent) === String(agent));
+  async send({ config, agent, channelId = '', body, replyTo, react, plain = true, title = '' }) {
+    const binding = resolveDiscordBinding(config, agent, channelId);
     if (!binding) {
-      throw new Error(`no Discord binding configured for agent=${agent}`);
+      throw new Error(`no Discord binding configured for agent=${agent}${channelId ? ` channel_id=${channelId}` : ''}`);
     }
     const token = resolveSecret(binding.bot_token_ref);
-    const channelId = String(binding.channel_id);
+    const resolvedChannelId = String(binding.channel_id);
 
     const sentIds = [];
     if (plain) {
@@ -271,7 +331,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
           payload.message_reference = { message_id: String(replyTo), fail_if_not_exists: false };
           payload.allowed_mentions = { replied_user: false };
         }
-        const res = await discordRest('POST', `/channels/${channelId}/messages`, token, payload);
+        const res = await discordRest('POST', `/channels/${resolvedChannelId}/messages`, token, payload);
         if (!res.ok) throw new Error(`Discord API HTTP ${res.status}: ${res.raw.slice(0, 180)}`);
         sentIds.push(String(res.data.id || ''));
       }
@@ -288,7 +348,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
         payload.message_reference = { message_id: String(replyTo), fail_if_not_exists: false };
         payload.allowed_mentions = { replied_user: false };
       }
-      const res = await discordRest('POST', `/channels/${channelId}/messages`, token, payload);
+      const res = await discordRest('POST', `/channels/${resolvedChannelId}/messages`, token, payload);
       if (!res.ok) throw new Error(`Discord API HTTP ${res.status}: ${res.raw.slice(0, 180)}`);
       sentIds.push(String(res.data.id || ''));
     }
@@ -296,9 +356,122 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     let reacted = '';
     if (react && replyTo) {
       const emoji = encodeURIComponent(react);
-      const r = await discordRest('PUT', `/channels/${channelId}/messages/${replyTo}/reactions/${emoji}/@me`, token, undefined, 2);
+      const r = await discordRest('PUT', `/channels/${resolvedChannelId}/messages/${replyTo}/reactions/${emoji}/@me`, token, undefined, 2);
       reacted = r.ok ? react : `FAILED(HTTP ${r.status})`;
     }
-    return { ok: true, channel_id: channelId, msg_ids: sentIds, reacted };
+    return { ok: true, channel_id: resolvedChannelId, msg_ids: sentIds, reacted };
+  }
+
+  async sendVoice({
+    config,
+    store,
+    agent,
+    channelId = '',
+    body,
+    replyTo = '',
+    react = '',
+    voiceMode = '',
+    voiceName = '',
+    voiceStyle,
+    withText = false,
+  }) {
+    const binding = resolveDiscordBinding(config, agent, channelId);
+    if (!binding) {
+      throw new Error(`no Discord binding configured for agent=${agent}${channelId ? ` channel_id=${channelId}` : ''}`);
+    }
+    const token = resolveSecret(binding.bot_token_ref);
+    const resolvedChannelId = String(binding.channel_id);
+
+    const router = new DualTierVoiceRouter();
+    const synth = await router.synthesizeForDiscord({
+      config,
+      store,
+      agent,
+      text: body,
+      modeOverride: voiceMode,
+      voiceNameOverride: voiceName,
+      styleOverride: voiceStyle,
+    });
+
+    try {
+      const oggBuf = fs.readFileSync(synth.oggPath);
+      const filename = 'voice-message.ogg';
+
+      // Step 1: Reserve attachment upload URL
+      const reserve = await discordRest('POST', `/channels/${resolvedChannelId}/attachments`, token, {
+        files: [{ filename, file_size: oggBuf.length, id: '0' }],
+      });
+      if (!reserve.ok || !reserve.data?.attachments?.[0]?.upload_url) {
+        throw new Error(`Discord attachment reserve HTTP ${reserve.status}: ${reserve.raw.slice(0, 180)}`);
+      }
+      const slot = reserve.data.attachments[0];
+
+      // Step 2: Upload Opus OGG bytes to signed upload_url
+      const putRes = await putBinaryWithRetry(slot.upload_url, oggBuf, 'audio/ogg');
+      if (!putRes.ok) {
+        throw new Error(`Discord attachment PUT HTTP ${putRes.status}: ${putRes.raw.slice(0, 180)}`);
+      }
+
+      // Step 3: Post native Discord Voice Message (flags: 8192)
+      const voicePayload = {
+        flags: DISCORD_VOICE_FLAG,
+        attachments: [
+          {
+            id: '0',
+            filename,
+            uploaded_filename: slot.upload_filename,
+            duration_secs: synth.durationSecs,
+            waveform: synth.waveform,
+          },
+        ],
+      };
+      if (replyTo) {
+        voicePayload.message_reference = { message_id: String(replyTo), fail_if_not_exists: false };
+        voicePayload.allowed_mentions = { replied_user: false };
+      }
+      const postRes = await discordRest('POST', `/channels/${resolvedChannelId}/messages`, token, voicePayload);
+      if (!postRes.ok) {
+        throw new Error(`Discord voice message POST HTTP ${postRes.status}: ${postRes.raw.slice(0, 180)}`);
+      }
+      const sentIds = [String(postRes.data.id || '')];
+
+      if (withText) {
+        const textRes = await this.send({
+          config,
+          agent,
+          channelId: resolvedChannelId,
+          body,
+          replyTo: '',
+          react: '',
+          plain: true,
+        });
+        sentIds.push(...textRes.msg_ids);
+      }
+
+      let reacted = '';
+      if (react && replyTo) {
+        const emoji = encodeURIComponent(react);
+        const r = await discordRest('PUT', `/channels/${resolvedChannelId}/messages/${replyTo}/reactions/${emoji}/@me`, token, undefined, 2);
+        reacted = r.ok ? react : `FAILED(HTTP ${r.status})`;
+      }
+
+      return {
+        ok: true,
+        channel_id: resolvedChannelId,
+        msg_ids: sentIds,
+        reacted,
+        voice: {
+          provider: synth.provider,
+          tier: synth.tier,
+          voice: synth.voice,
+          model: synth.model,
+          duration_secs: synth.durationSecs,
+          spoken_chars: synth.spokenChars,
+          fallback_reason: synth.fallbackReason,
+        },
+      };
+    } finally {
+      fs.rmSync(synth.workDir, { recursive: true, force: true });
+    }
   }
 }

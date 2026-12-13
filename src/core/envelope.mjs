@@ -127,6 +127,11 @@ export function formatInboundBatch(rawItems) {
     const replyTo = bucket.map((e) => e.reply_to).find((r) => r && r !== '-') || '-';
     const mergedTag = bucket.length > 1 ? ` | merged=${bucket.length}` : '';
     const hintTag = last.sender.soft_hint ? ` | hint=${last.sender.soft_hint}` : '';
+    const voiceEnv = [...bucket].reverse().find((e) => e.meta?.input_mode === 'voice');
+    const inputModeTag = voiceEnv
+      ? ` | input_mode=voice${voiceEnv.meta?.voice_duration_secs ? `(${voiceEnv.meta.voice_duration_secs}s)` : ''}`
+      : '';
+    const channelIdTag = last.meta?.discord_channel_id ? ` | ch_id=${last.meta.discord_channel_id}` : '';
 
     let header;
     if (last.source_type === 'agent') {
@@ -139,7 +144,7 @@ export function formatInboundBatch(rawItems) {
         `[INBOUND_PEER | channel=${last.channel} | from=${last.sender.name} (agent:${last.sender.id}${projTag}) | kind=${last.kind} | thread=${last.thread_id} | hop=${last.hop}/${last.max_hops}${mergedTag}${replyGuidance}]`;
     } else {
       header =
-        `[INBOUND | channel=${last.channel} | from=${last.sender.name} (${last.sender.role}, uid=${last.sender.id}) | msg_id=${last.id} | reply_to=${replyTo}${mergedTag}${hintTag}]`;
+        `[INBOUND | channel=${last.channel} | from=${last.sender.name} (${last.sender.role}, uid=${last.sender.id}) | msg_id=${last.id} | reply_to=${replyTo}${channelIdTag}${inputModeTag}${mergedTag}${hintTag}]`;
     }
 
     const bodyLines = bucket.map((e) => (e.content || '').trim()).filter(Boolean);

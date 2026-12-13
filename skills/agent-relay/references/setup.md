@@ -36,7 +36,15 @@ Edit `~/.config/agent-relay/config.json`:
    - Set `"require_mention": true` for shared multi-person channels so the bot only responds when `@mentioned` or directly replied to.
 4. Run `agent-relay daemon` persistently via macOS LaunchAgent (`~/Library/LaunchAgents/com.agent-relay.daemon.plist`) or Linux `systemd --user`.
 
-## 4. Arm Standing Conversations
+## 4. Optional: Dual-Tier Voice Replies (`VoiceAdapter`)
+
+`agent-relay` detects native Discord voice messages (`flags: 8192` or audio attachments), downloads the audio file for the agent's native multimodal audio understanding, and marks the envelope header with `input_mode=voice`.
+
+When the agent calls `agent-relay reply --voice`, `DualTierVoiceRouter` synthesizes a native Discord Voice Message (OGG/Opus + 256-bin waveform):
+- **Zero-cost default (`edge-tts`)**: Works with no paid API key (requires `ffmpeg`/`ffprobe` and `edge-tts` or `uvx edge-tts`).
+- **Optional premium tier (`gemini-3.8-flash-tts`)**: Set `voice.premium.api_key_ref` (e.g. `env:GEMINI_API_KEY` or `keychain:...`) and `voice.premium.daily_char_limit`. In `mode: "auto"`, missing keys, budget limits, or transient API errors seamlessly fall back to `edge-tts`. Per-agent voice overrides go under `agents.<id>.voice`.
+
+## 5. Arm Standing Conversations
 
 In each standing Antigravity (or other supported) conversation, run once:
 

@@ -7,8 +7,20 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { splitPlainChunks } from '../src/adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
+import {
+  computeDiscordWaveform,
+  probeDurationSeconds,
+  sanitizeTextForSpeech,
+  transcodeToDiscordOpus,
+} from '../src/adapters/voice/audio-utils.mjs';
+import { DualTierVoiceRouter, resolveEffectiveVoiceConfig } from '../src/adapters/voice/router.mjs';
 import { createEnvelope, formatInboundBatch } from '../src/core/envelope.mjs';
-import { authorizeHumanSender, authorizePeerSend, shouldAcceptChannelMessage } from '../src/core/policy.mjs';
+import {
+  authorizeHumanSender,
+  authorizePeerSend,
+  isVoiceMessage,
+  shouldAcceptChannelMessage,
+} from '../src/core/policy.mjs';
 import { resolveSecret } from '../src/core/secrets.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
 import { ListenerDropWatchdog } from '../src/core/watchdog.mjs';
@@ -287,6 +299,175 @@ test('watchdog hot-reloads newly registered agents from config.json without daem
     await wd.tick(2000);
     await wd.tick(65_000);
     assert.deepEqual(alerts, [['dynamic-lead']]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('voice inbound detection, policy gate, and compact envelope formatting', () => {
+  const voiceMsg = {
+    flags: 1 << 13,
+    mentions: [],
+    attachments: [{ filename: 'voice-message.ogg', content_type: 'audio/ogg', duration_secs: 6.42 }],
+  };
+  const textMsg = { flags: 0, mentions: [], attachments: [] };
+  assert.equal(isVoiceMessage(voiceMsg), true);
+  assert.equal(isVoiceMessage(textMsg), false);
+
+  // Voice bypasses mention gate ONLY when allow_voice_without_mention is explicitly enabled
+  assert.equal(shouldAcceptChannelMessage(voiceMsg, { require_mention: true }, 'bot1'), false);
+  assert.equal(
+    shouldAcceptChannelMessage(voiceMsg, { require_mention: true, allow_voice_without_mention: true }, 'bot1'),
+    true
+  );
+
+  const env = createEnvelope({
+    channel: 'discord:#family',
+    source_type: 'human',
+    sender: { id: 'u9', name: 'Kid', role: 'family-child' },
+    target: 'chief',
+    msg_id: '501',
+    content: '',
+    attachments: ['/tmp/501_0_voice-message.ogg'],
+    meta: { discord_channel_id: '999888', input_mode: 'voice', voice_duration_secs: 6.42 },
+  });
+  const out = formatInboundBatch([env]);
+  assert.match(out, /ch_id=999888/);
+  assert.match(out, /input_mode=voice\(6\.42s\)/);
+  assert.match(out, /attachments: \/tmp\/501_0_voice-message\.ogg/);
+});
+
+test('speech sanitization strips markdown/code/urls cleanly and respects maxChars', () => {
+  const raw = '## 结论\n\n**今天状态不错**，看 [文档](https://example.com/a) 和 https://example.org/b 。\n```js\nconsole.log(1);\n```\n- `ok` 没问题！';
+  const clean = sanitizeTextForSpeech(raw, 200);
+  assert.doesNotMatch(clean, /https?:\/\//);
+  assert.doesNotMatch(clean, /```|\*\*|##|`/);
+  assert.match(clean, /今天状态不错/);
+  assert.match(clean, /文档/);
+  assert.match(clean, /ok 没问题/);
+
+  const longText = '第一句话很完整。第二句话也很完整。' + '第三句话特别长'.repeat(20);
+  const clipped = sanitizeTextForSpeech(longText, 30);
+  assert.ok(clipped.length <= 32);
+  assert.match(clipped, /。$/);
+});
+
+test('DualTierVoiceRouter handles auto fallback (no key, budget cap, premium error) and per-agent overrides', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-voice-test-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+    let premiumCalls = 0;
+    let freeCalls = 0;
+    let shouldFailPremium = false;
+
+    const fakePremium = {
+      async synthesize({ voice, style, outDir }) {
+        premiumCalls++;
+        if (shouldFailPremium) throw new Error('upstream 503');
+        const p = path.join(outDir, 'p.wav');
+        fs.writeFileSync(p, 'fake-wav');
+        return { audioPath: p, format: 'wav', provider: 'gemini-tts', tier: 'premium', voice, model: 'gemini-3.8-flash-tts', style };
+      },
+    };
+    const fakeFree = {
+      async synthesize({ voice, outDir }) {
+        freeCalls++;
+        const p = path.join(outDir, 'f.mp3');
+        fs.writeFileSync(p, 'fake-mp3');
+        return { audioPath: p, format: 'mp3', provider: 'edge-tts', tier: 'free', voice };
+      },
+    };
+
+    const router = new DualTierVoiceRouter({
+      premiumAdapter: fakePremium,
+      freeAdapter: fakeFree,
+      secretResolver: (ref) => {
+        if (ref === 'env:HAS_KEY') return 'secret-key';
+        throw new Error('missing');
+      },
+      transcodeFn: (_in, out) => {
+        fs.writeFileSync(out, 'fake-ogg');
+        return out;
+      },
+      probeDurationFn: () => 4.25,
+      waveformFn: () => Buffer.alloc(256, 42).toString('base64'),
+    });
+
+    // 1. No API key in auto mode -> seamlessly uses free tier
+    const cfgNoKey = {
+      state_dir: stateDir,
+      voice: { mode: 'auto', premium: { api_key_ref: '' }, free: { voice: 'zh-CN-XiaoxiaoNeural' } },
+      agents: { chief: { name: 'Chief' } },
+    };
+    const r1 = await router.synthesizeForDiscord({ config: cfgNoKey, store, agent: 'chief', text: '你好世界' });
+    assert.equal(r1.tier, 'free');
+    assert.equal(r1.provider, 'edge-tts');
+    assert.equal(r1.fallbackReason, 'no_api_key');
+    assert.equal(freeCalls, 1);
+    fs.rmSync(r1.workDir, { recursive: true, force: true });
+
+    // 2. Valid key + per-agent voice override -> uses premium tier and records daily usage
+    const cfgPremium = {
+      state_dir: stateDir,
+      voice: {
+        mode: 'auto',
+        premium: { api_key_ref: 'env:HAS_KEY', voice: 'Kore', daily_char_limit: 15 },
+        free: { voice: 'zh-CN-XiaoxiaoNeural' },
+      },
+      agents: { chief: { name: 'Chief', voice: { premium: { voice: 'Aoede' } } } },
+    };
+    assert.equal(resolveEffectiveVoiceConfig(cfgPremium, 'chief').premium.voice, 'Aoede');
+    const r2 = await router.synthesizeForDiscord({ config: cfgPremium, store, agent: 'chief', text: '一二三四五六七八九十' });
+    assert.equal(r2.tier, 'premium');
+    assert.equal(r2.voice, 'Aoede');
+    assert.equal(r2.usage.premium_chars, 10);
+    assert.equal(premiumCalls, 1);
+    fs.rmSync(r2.workDir, { recursive: true, force: true });
+
+    // 3. Exceeding daily_char_limit (10 + 10 > 15) -> auto-downgrades to free tier
+    const r3 = await router.synthesizeForDiscord({ config: cfgPremium, store, agent: 'chief', text: '再说十个字看看限额降级' });
+    assert.equal(r3.tier, 'free');
+    assert.match(r3.fallbackReason, /^daily_limit/);
+    assert.equal(freeCalls, 2);
+    fs.rmSync(r3.workDir, { recursive: true, force: true });
+
+    // 4. Premium transient error -> auto-downgrades to free tier
+    cfgPremium.voice.premium.daily_char_limit = 5000;
+    shouldFailPremium = true;
+    const r4 = await router.synthesizeForDiscord({ config: cfgPremium, store, agent: 'chief', text: '容错测试' });
+    assert.equal(r4.tier, 'free');
+    assert.match(r4.fallbackReason, /^premium_error/);
+    fs.rmSync(r4.workDir, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('audio-utils transcodes PCM/WAV into Discord Opus OGG with duration and 256-bin waveform', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-audio-'));
+  try {
+    // Generate 0.5s of 440Hz sine wave as raw 24kHz mono 16-bit PCM
+    const sampleRate = 24000;
+    const samples = Math.floor(sampleRate * 0.5);
+    const pcm = Buffer.alloc(samples * 2);
+    for (let i = 0; i < samples; i++) {
+      const val = Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 12000);
+      pcm.writeInt16LE(val, i * 2);
+    }
+    const pcmPath = path.join(tmp, 'tone.pcm');
+    const oggPath = path.join(tmp, 'voice-message.ogg');
+    fs.writeFileSync(pcmPath, pcm);
+
+    transcodeToDiscordOpus(pcmPath, oggPath);
+    const dur = probeDurationSeconds(oggPath);
+    assert.ok(dur >= 0.4 && dur <= 0.7, `expected ~0.5s duration, got ${dur}`);
+
+    const wf = computeDiscordWaveform(oggPath);
+    const wfBytes = Buffer.from(wf, 'base64');
+    assert.equal(wfBytes.length, 256);
+    assert.ok(wfBytes[128] > 20, 'waveform should reflect audible tone energy');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

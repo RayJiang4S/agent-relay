@@ -44,3 +44,18 @@ export class RuntimeAdapter {
     throw new Error(`RuntimeAdapter(${this.name}).deliver() not implemented`);
   }
 }
+
+export class VoiceAdapter {
+  constructor(name, tier = 'free') {
+    this.name = name;
+    this.tier = tier;
+  }
+
+  /**
+   * Synthesize spoken text into an audio file under outDir.
+   * @returns {Promise<{ audioPath: string, format: string, provider: string, tier: string, voice: string, model?: string }>}
+   */
+  async synthesize(_opts) {
+    throw new Error(`VoiceAdapter(${this.name}).synthesize() not implemented`);
+  }
+}

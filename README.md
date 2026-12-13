@@ -17,15 +17,16 @@ Most existing bridges either:
    - Per-sender debounce merging (rapid photo + caption merges into 1 turn; concurrent messages from different people stay strictly separated with independent `--reply-to` IDs).
    - Per-channel `require_mention` gating for shared multi-person rooms.
    - Auto-chunked >1900-char replies, transient `502`/`503`/`504` backoff retry with `Connection: close`, 5-minute busy-grace state, and automatic 7-day attachment cleanup.
+   - **Dual-tier Native Voice Messages**: Auto-detects `input_mode=voice` on Discord, replies with native Opus voice bubbles (`flags: 8192` + waveform), supporting zero-cost `edge-tts` out of the box and optional `gemini-3.8-flash-tts` with daily budget auto-fallback.
 5. **Context-Friendly Skill Packaging**: Ships one ultra-thin runtime `skills/agent-relay/SKILL.md` (~100 tokens) while keeping installation/onboarding in on-demand `references/setup.md`.
 
 ## Architecture
 
 ```text
-  [Channel Adapters]                   [Core Engine]                    [Runtime Adapters]
+  [Channel Adapters]                   [Core Engine]                    [Runtime / Voice Adapters]
   ├─ local-peer  (built-in) ──┐   • Envelope v1 & Policy Gate     ┌──► wait-queue  (Antigravity Desktop)
-  ├─ discord     (built-in) ──┼─► • Per-Sender Debounce Queue     ├──► codex-queue (roadmap: codex queue)
-  └─ telegram / slack (ext) ──┘   • Anti-Loop Hop Guard (max=3)   └──► cli-resume  (roadmap: grok/agy/claude)
+  ├─ discord     (built-in) ──┼─► • Per-Sender Debounce Queue     ├──► codex-queue / cli-resume (roadmap)
+  └─ telegram / slack (ext) ──┘   • Anti-Loop Hop Guard (max=3)   └──► voice-router (Gemini TTS ⇄ edge-tts)
 ```
 
 ## Quick Start

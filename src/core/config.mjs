@@ -43,6 +43,7 @@ export function loadConfig(explicitPath) {
     agents: parsed.agents || {},
     users: parsed.users || {},
     channels: parsed.channels || {},
+    voice: parsed.voice || {},
     watchdog: parsed.watchdog || { enabled: false },
   };
 }

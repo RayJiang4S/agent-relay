@@ -10,6 +10,7 @@ import { DiscordChannelAdapter } from '../src/adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import { getRuntimeAdapter } from '../src/adapters/runtime/registry.mjs';
 import { runWaitLoop } from '../src/adapters/runtime/wait-queue.mjs';
+import { resolveEffectiveVoiceConfig, VoiceUsageTracker } from '../src/adapters/voice/router.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -50,7 +51,7 @@ Usage:
   agent-relay daemon [--config <path>]
   agent-relay wait <agent_id> [--config <path>]
   agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
-  agent-relay reply --channel discord --agent <agent> --body "<text>" [--reply-to <msg_id>] [--react <emoji>] [--embed] [--title "<t>"]
+  agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-name <id>] [--voice-style "<cue>"] [--with-text]
   agent-relay format-stdin
 `);
 }
@@ -170,6 +171,13 @@ async function cmdStatus(flags) {
     const enabledCount = discordBindings.filter((b) => b.enabled !== false).length;
     console.log(`\nDiscord adapter: enabled=${Boolean(config.channels?.discord?.enabled)} bindings=${enabledCount}/${discordBindings.length}`);
   }
+  if (config.voice && Object.keys(config.voice).length > 0) {
+    const eff = resolveEffectiveVoiceConfig(config, '');
+    const usage = new VoiceUsageTracker(config.state_dir).getToday();
+    console.log(
+      `Voice adapter: mode=${eff.mode} premium=${eff.premium.model}(${eff.premium.voice}) free=${eff.free.provider}(${eff.free.voice}) today_chars=premium:${usage.premium_chars}/${eff.premium.daily_char_limit},free:${usage.free_chars}`
+    );
+  }
   return 0;
 }
 
@@ -278,13 +286,14 @@ async function cmdSend(flags) {
 
 async function cmdReply(flags) {
   const config = loadConfig(flags.config);
+  const store = makeStore(config);
   const channel = flags.channel || 'discord';
   const agent = flags.agent;
   const body = flags['body-file']
     ? fs.readFileSync(flags['body-file'], 'utf8')
     : String(flags.body || '');
   if (!agent || !body.trim()) {
-    console.error('usage: agent-relay reply --channel discord --agent <agent> --body "<text>" [--reply-to <msg_id>] [--react <emoji>]');
+    console.error('usage: agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--voice]');
     return 2;
   }
   if (channel !== 'discord') {
@@ -292,9 +301,30 @@ async function cmdReply(flags) {
     return 2;
   }
   const adapter = new DiscordChannelAdapter();
+  if (flags.voice) {
+    const res = await adapter.sendVoice({
+      config,
+      store,
+      agent,
+      channelId: flags['channel-id'] || '',
+      body,
+      replyTo: flags['reply-to'] || '',
+      react: flags.react || '',
+      voiceMode: flags['voice-mode'] || '',
+      voiceName: flags['voice-name'] || '',
+      voiceStyle: flags['voice-style'],
+      withText: Boolean(flags['with-text']),
+    });
+    const v = res.voice;
+    console.log(
+      `replied_voice channel=${channel} agent=${agent} msg_id=${res.msg_ids[0] || ''} tier=${v.tier} provider=${v.provider} voice=${v.voice} dur=${v.duration_secs}s chars=${v.spoken_chars}${v.fallback_reason ? ` fallback=${v.fallback_reason}` : ''}${res.reacted ? ` reacted=${res.reacted}` : ''}`
+    );
+    return 0;
+  }
   const res = await adapter.send({
     config,
     agent,
+    channelId: flags['channel-id'] || '',
     body,
     replyTo: flags['reply-to'] || '',
     react: flags.react || '',

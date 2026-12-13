@@ -50,9 +50,29 @@
           "label": "discord:#chief",
           "bot_token_ref": "env:DISCORD_CHIEF_BOT_TOKEN",
           "require_mention": false,
+          "allow_voice_without_mention": false,
           "enabled": true
         }
       ]
+    }
+  },
+  "voice": {
+    "enabled": true,
+    "mode": "auto",
+    "max_chars": 800,
+    "premium": {
+      "provider": "gemini-tts",
+      "model": "gemini-3.8-flash-tts",
+      "voice": "Aoede",
+      "style": "warm, breezy, natural conversational tone",
+      "api_key_ref": "",
+      "daily_char_limit": 20000
+    },
+    "free": {
+      "provider": "edge-tts",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "pitch": "+0Hz"
     }
   },
   "watchdog": {

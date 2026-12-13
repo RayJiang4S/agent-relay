@@ -30,8 +30,9 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
 
 - **Reply to IM (Discord)**:
   ```bash
-  agent-relay reply --channel discord --agent <my_agent_id> --reply-to <msg_id> --react "✅" --body "<reply>"
+  agent-relay reply --channel discord --agent <my_agent_id> [--channel-id <ch_id>] --reply-to <msg_id> --react "✅" --body "<reply>"
   ```
+- **Voice-in → Voice-out**: When the inbound header contains `input_mode=voice`, read/listen to the downloaded audio attachment first, then add `--voice` to `agent-relay reply` to send a native Discord voice bubble (keep spoken text concise and conversational; pass `--channel-id <ch_id>` when bound to multiple channels). Text messages still get text replies.
 - **Reply / message a peer agent across projects**:
   ```bash
   agent-relay send --from <my_agent_id> --to <target_agent_id> --kind request --body "<context + concrete question>"

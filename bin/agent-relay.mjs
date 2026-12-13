@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -52,7 +52,7 @@ Usage:
   agent-relay daemon [--config <path>]
   agent-relay wait <agent_id> [--config <path>]
   agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
-  agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-name <id>] [--voice-style "<cue>"] [--with-text]
+  agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
   agent-relay format-stdin
 `);
 }
@@ -294,48 +294,97 @@ async function cmdReply(flags) {
     ? fs.readFileSync(flags['body-file'], 'utf8')
     : String(flags.body || '');
   if (!agent || !body.trim()) {
-    console.error('usage: agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--voice]');
+    console.error('usage: agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--voice] [--async]');
     return 2;
   }
   if (channel !== 'discord') {
     console.error(`unsupported reply channel: ${channel}`);
     return 2;
   }
+
+  // Detached background dispatch so slow TTS synthesis/upload never forces a 2nd LLM turn.
+  if (flags.async && !flags['_async-worker']) {
+    const childArgs = [
+      process.argv[1],
+      'reply',
+      '--_async-worker',
+      '--channel', String(channel),
+      '--agent', String(agent),
+      '--body', body,
+    ];
+    if (flags.config) childArgs.push('--config', String(flags.config));
+    if (flags['channel-id']) childArgs.push('--channel-id', String(flags['channel-id']));
+    if (flags['reply-to']) childArgs.push('--reply-to', String(flags['reply-to']));
+    if (flags.react) childArgs.push('--react', String(flags.react));
+    if (flags.embed) childArgs.push('--embed');
+    if (flags.title) childArgs.push('--title', String(flags.title));
+    if (flags.voice) childArgs.push('--voice');
+    if (flags['voice-mode']) childArgs.push('--voice-mode', String(flags['voice-mode']));
+    if (flags['voice-model']) childArgs.push('--voice-model', String(flags['voice-model']));
+    if (flags['voice-name']) childArgs.push('--voice-name', String(flags['voice-name']));
+    if (flags['voice-style'] !== undefined) childArgs.push('--voice-style', String(flags['voice-style']));
+    if (flags['with-text']) childArgs.push('--with-text');
+
+    const childEnv = { ...process.env };
+    if (childEnv.HTTPS_PROXY || childEnv.HTTP_PROXY || childEnv.https_proxy || childEnv.http_proxy) {
+      childEnv.NODE_USE_ENV_PROXY = '1';
+    }
+    const child = spawn(process.execPath, childArgs, {
+      detached: true,
+      stdio: 'ignore',
+      env: childEnv,
+    });
+    child.unref();
+    console.log(`queued_async pid=${child.pid} channel=${channel} agent=${agent} voice=${Boolean(flags.voice)}`);
+    return 0;
+  }
+
+  const isAsyncWorker = Boolean(flags['_async-worker']);
   const adapter = new DiscordChannelAdapter();
-  if (flags.voice) {
-    const res = await adapter.sendVoice({
+  try {
+    if (flags.voice) {
+      const res = await adapter.sendVoice({
+        config,
+        store,
+        agent,
+        channelId: flags['channel-id'] || '',
+        body,
+        replyTo: flags['reply-to'] || '',
+        react: flags.react || '',
+        voiceMode: flags['voice-mode'] || '',
+        voiceModel: flags['voice-model'] || '',
+        voiceName: flags['voice-name'] || '',
+        voiceStyle: flags['voice-style'],
+        withText: Boolean(flags['with-text']),
+        fallbackToText: isAsyncWorker,
+      });
+      const v = res.voice;
+      const line = `replied_voice channel=${channel} agent=${agent} msg_id=${res.msg_ids[0] || ''} tier=${v.tier} provider=${v.provider}${v.model ? ` model=${v.model}` : ''} voice=${v.voice} dur=${v.duration_secs}s chars=${v.spoken_chars}${v.fallback_reason ? ` fallback=${v.fallback_reason}` : ''}${res.reacted ? ` reacted=${res.reacted}` : ''}`;
+      if (isAsyncWorker) store.log(`ASYNC_OK ${line}`);
+      console.log(line);
+      return 0;
+    }
+    const res = await adapter.send({
       config,
-      store,
       agent,
       channelId: flags['channel-id'] || '',
       body,
       replyTo: flags['reply-to'] || '',
       react: flags.react || '',
-      voiceMode: flags['voice-mode'] || '',
-      voiceName: flags['voice-name'] || '',
-      voiceStyle: flags['voice-style'],
-      withText: Boolean(flags['with-text']),
+      plain: !flags.embed,
+      title: flags.title || '',
     });
-    const v = res.voice;
-    console.log(
-      `replied_voice channel=${channel} agent=${agent} msg_id=${res.msg_ids[0] || ''} tier=${v.tier} provider=${v.provider} voice=${v.voice} dur=${v.duration_secs}s chars=${v.spoken_chars}${v.fallback_reason ? ` fallback=${v.fallback_reason}` : ''}${res.reacted ? ` reacted=${res.reacted}` : ''}`
-    );
+    const line = `replied channel=${channel} agent=${agent} msg_id=${res.msg_ids[0] || ''} chunks=${res.msg_ids.length}${res.reacted ? ` reacted=${res.reacted}` : ''}`;
+    if (isAsyncWorker) store.log(`ASYNC_OK ${line}`);
+    console.log(line);
     return 0;
+  } catch (err) {
+    if (isAsyncWorker) {
+      const cause = err?.cause ? ` (${err.cause.code || err.cause.message || err.cause})` : '';
+      store.log(`ASYNC_ERROR channel=${channel} agent=${agent} ${err.message}${cause}`);
+    }
+    throw err;
   }
-  const res = await adapter.send({
-    config,
-    agent,
-    channelId: flags['channel-id'] || '',
-    body,
-    replyTo: flags['reply-to'] || '',
-    react: flags.react || '',
-    plain: !flags.embed,
-    title: flags.title || '',
-  });
-  console.log(
-    `replied channel=${channel} agent=${agent} msg_id=${res.msg_ids[0] || ''} chunks=${res.msg_ids.length}${res.reacted ? ` reacted=${res.reacted}` : ''}`
-  );
-  return 0;
 }
 
 const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply']);

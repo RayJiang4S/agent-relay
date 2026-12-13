@@ -135,6 +135,7 @@ export class DualTierVoiceRouter {
     agent,
     text,
     modeOverride = '',
+    modelOverride = '',
     voiceNameOverride = '',
     styleOverride,
     now = new Date(),
@@ -164,7 +165,7 @@ export class DualTierVoiceRouter {
         voice: voiceNameOverride || eff.premium.voice,
         style: styleOverride !== undefined ? styleOverride : eff.premium.style,
         outDir: workDir,
-        providerCfg: eff.premium,
+        providerCfg: modelOverride ? { ...eff.premium, model: modelOverride } : eff.premium,
       });
 
     const runFree = () =>

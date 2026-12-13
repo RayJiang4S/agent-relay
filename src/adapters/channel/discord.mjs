@@ -371,9 +371,11 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     replyTo = '',
     react = '',
     voiceMode = '',
+    voiceModel = '',
     voiceName = '',
     voiceStyle,
     withText = false,
+    fallbackToText = false,
   }) {
     const binding = resolveDiscordBinding(config, agent, channelId);
     if (!binding) {
@@ -382,16 +384,28 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     const token = resolveSecret(binding.bot_token_ref);
     const resolvedChannelId = String(binding.channel_id);
 
-    const router = new DualTierVoiceRouter();
-    const synth = await router.synthesizeForDiscord({
-      config,
-      store,
-      agent,
-      text: body,
-      modeOverride: voiceMode,
-      voiceNameOverride: voiceName,
-      styleOverride: voiceStyle,
-    });
+    let synth;
+    try {
+      const router = new DualTierVoiceRouter();
+      synth = await router.synthesizeForDiscord({
+        config,
+        store,
+        agent,
+        text: body,
+        modeOverride: voiceMode,
+        modelOverride: voiceModel,
+        voiceNameOverride: voiceName,
+        styleOverride: voiceStyle,
+      });
+    } catch (err) {
+      if (!fallbackToText) throw err;
+      if (store) store.log(`VOICE_FALLBACK_TEXT agent=${agent} stage=synth err=${String(err.message || err).slice(0, 140)}`);
+      const textRes = await this.send({ config, agent, channelId: resolvedChannelId, body, replyTo, react, plain: true });
+      return {
+        ...textRes,
+        voice: { provider: 'text-fallback', tier: 'text', voice: '-', model: '', duration_secs: 0, spoken_chars: body.length, fallback_reason: 'synth_failed' },
+      };
+    }
 
     try {
       const oggBuf = fs.readFileSync(synth.oggPath);
@@ -469,6 +483,14 @@ export class DiscordChannelAdapter extends ChannelAdapter {
           spoken_chars: synth.spokenChars,
           fallback_reason: synth.fallbackReason,
         },
+      };
+    } catch (err) {
+      if (!fallbackToText) throw err;
+      if (store) store.log(`VOICE_FALLBACK_TEXT agent=${agent} stage=upload err=${String(err.message || err).slice(0, 140)}`);
+      const textRes = await this.send({ config, agent, channelId: resolvedChannelId, body, replyTo, react, plain: true });
+      return {
+        ...textRes,
+        voice: { provider: 'text-fallback', tier: 'text', voice: '-', model: '', duration_secs: 0, spoken_chars: body.length, fallback_reason: 'upload_failed' },
       };
     } finally {
       fs.rmSync(synth.workDir, { recursive: true, force: true });

@@ -363,12 +363,12 @@ test('DualTierVoiceRouter handles auto fallback (no key, budget cap, premium err
     let shouldFailPremium = false;
 
     const fakePremium = {
-      async synthesize({ voice, style, outDir }) {
+      async synthesize({ voice, style, outDir, providerCfg }) {
         premiumCalls++;
         if (shouldFailPremium) throw new Error('upstream 503');
         const p = path.join(outDir, 'p.wav');
         fs.writeFileSync(p, 'fake-wav');
-        return { audioPath: p, format: 'wav', provider: 'gemini-tts', tier: 'premium', voice, model: 'gemini-3.8-flash-tts', style };
+        return { audioPath: p, format: 'wav', provider: 'gemini-tts', tier: 'premium', voice, model: providerCfg.model || 'gemini-3.8-flash-tts', style };
       },
     };
     const fakeFree = {
@@ -419,9 +419,16 @@ test('DualTierVoiceRouter handles auto fallback (no key, budget cap, premium err
       agents: { chief: { name: 'Chief', voice: { premium: { voice: 'Aoede' } } } },
     };
     assert.equal(resolveEffectiveVoiceConfig(cfgPremium, 'chief').premium.voice, 'Aoede');
-    const r2 = await router.synthesizeForDiscord({ config: cfgPremium, store, agent: 'chief', text: '一二三四五六七八九十' });
+    const r2 = await router.synthesizeForDiscord({
+      config: cfgPremium,
+      store,
+      agent: 'chief',
+      text: '一二三四五六七八九十',
+      modelOverride: 'gemini-3.8-flash-lite-tts',
+    });
     assert.equal(r2.tier, 'premium');
     assert.equal(r2.voice, 'Aoede');
+    assert.equal(r2.model, 'gemini-3.8-flash-lite-tts');
     assert.equal(r2.usage.premium_chars, 10);
     assert.equal(premiumCalls, 1);
     fs.rmSync(r2.workDir, { recursive: true, force: true });

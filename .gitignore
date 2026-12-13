@@ -5,7 +5,7 @@ node_modules/
 *.tmp*
 .env
 .env.*
-runtime/
-state/
+/runtime/
+/state/
 config.local.json
 .agents/

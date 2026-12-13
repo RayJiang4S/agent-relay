@@ -10,16 +10,21 @@ Load this file ONLY when installing `agent-relay`, adding a new agent/user, or c
 ## 2. Install CLI & Initialize Config
 
 ```bash
-git clone <repo-url> ~/Repositories/agent-relay
+git clone https://github.com/RayJiang4S/agent-relay.git ~/Repositories/agent-relay
+mkdir -p ~/.local/bin
 ln -sf ~/Repositories/agent-relay/bin/agent-relay.mjs ~/.local/bin/agent-relay
 chmod +x ~/Repositories/agent-relay/bin/agent-relay.mjs
+export PATH="$HOME/.local/bin:$PATH"
 
-agent-relay init
+agent-relay init --empty
+agent-relay install-skill
 ```
 
-Edit `~/.config/agent-relay/config.json`:
-1. Declare every standing agent under `agents` (e.g. `chief`, `ops`, `research`).
-2. Local cross-project peer messaging (`agent-relay send` + `agent-relay wait`) works immediately with **zero daemon and zero IM configuration**.
+Use `agent-relay install-skill --target agents` or `--target codex` (or `--dir <path>`) if your setup discovers skills from `~/.agents/skills` or `~/.codex/skills`.
+
+Register standing conversations in `~/.config/agent-relay/config.json` (or via CLI):
+1. Run `agent-relay register --id <id> --name "<display_name>" --project "<project>" --scope "<1-line scope>"` (remove with `agent-relay unregister --id <id>`).
+2. Local cross-project peer messaging (`agent-relay send` + `agent-relay wait` + `agent-relay directory`) works immediately with **zero daemon and zero IM configuration**.
 
 ## 3. Optional: Enable Discord Channel Adapter
 

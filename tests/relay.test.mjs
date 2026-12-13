@@ -500,3 +500,76 @@ test('RelayStateStore daemon outbox enqueues and atomically claims jobs once', (
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('RelayStateStore.drain() atomically drains queue without losing subsequent enqueues or leaving temp files', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-drain-'));
+  try {
+    const store = new RelayStateStore({ stateDir: tmp, attachmentDir: path.join(tmp, 'att') });
+    store.enqueue('chief', createEnvelope({ channel: 'peer:a->chief', sender: { id: 'a', name: 'A' }, target: 'chief', content: 'msg1' }));
+    store.enqueue('chief', createEnvelope({ channel: 'peer:a->chief', sender: { id: 'a', name: 'A' }, target: 'chief', content: 'msg2' }));
+
+    const drained = store.drain('chief');
+    assert.equal(drained.length, 2);
+    assert.equal(drained[0].content, 'msg1');
+    assert.equal(drained[1].content, 'msg2');
+
+    // Enqueue immediately after drain and ensure no temp .draining files remain
+    store.enqueue('chief', createEnvelope({ channel: 'peer:a->chief', sender: { id: 'a', name: 'A' }, target: 'chief', content: 'msg3' }));
+    assert.equal(store.peekCount('chief'), 1);
+    const leftovers = fs.readdirSync(store.queueDir).filter((f) => f.includes('.draining.'));
+    assert.equal(leftovers.length, 0);
+    assert.equal(store.drain('chief')[0].content, 'msg3');
+    assert.equal(store.drain('chief').length, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI init --empty creates clean agent registry and supports register + unregister', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-empty-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    execFileSync(process.execPath, [cli, 'init', '--empty', '--config', cfgPath], { encoding: 'utf8' });
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    assert.deepEqual(parsed.agents, {});
+    assert.deepEqual(parsed.users, {});
+    assert.equal(parsed.channels.discord.enabled, false);
+    assert.deepEqual(parsed.channels.discord.bindings, []);
+    assert.equal(parsed.watchdog.enabled, false);
+
+    execFileSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'alpha', '--name', 'Alpha', '--project', 'p1', '--scope', 'Testing'],
+      { encoding: 'utf8' }
+    );
+    const dirAfterReg = JSON.parse(execFileSync(process.execPath, [cli, 'directory', '--json', '--config', cfgPath], { encoding: 'utf8' }));
+    assert.equal(dirAfterReg.agents.length, 1);
+    assert.equal(dirAfterReg.agents[0].id, 'alpha');
+
+    execFileSync(process.execPath, [cli, 'unregister', '--config', cfgPath, '--id', 'alpha'], { encoding: 'utf8' });
+    const dirAfterUnreg = JSON.parse(execFileSync(process.execPath, [cli, 'directory', '--json', '--config', cfgPath], { encoding: 'utf8' }));
+    assert.equal(dirAfterUnreg.agents.length, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI install-skill creates idempotent symlink to skills/agent-relay', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-skill-'));
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  const expectedSrc = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../skills/agent-relay');
+  try {
+    execFileSync(process.execPath, [cli, 'install-skill', '--dir', tmp], { encoding: 'utf8' });
+    const dest = path.join(tmp, 'agent-relay');
+    assert.equal(fs.lstatSync(dest).isSymbolicLink(), true);
+    assert.equal(path.resolve(tmp, fs.readlinkSync(dest)), expectedSrc);
+    assert.equal(fs.existsSync(path.join(dest, 'SKILL.md')), true);
+
+    // Second invocation without --force succeeds idempotently
+    const out = execFileSync(process.execPath, [cli, 'install-skill', '--dir', tmp], { encoding: 'utf8' });
+    assert.match(out, /already installed/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

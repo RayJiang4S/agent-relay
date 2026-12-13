@@ -1,6 +1,6 @@
 # agent-relay
 
-**Zero-dependency, zero-CDP live-session relay bus** connecting external IM channels (Discord, and extensible to Telegram/Slack/Feishu) and **cross-project / cross-tool AI agent sessions** (Antigravity Desktop 2.0, with pluggable runtime adapters for Codex, Grok Build, Antigravity CLI, and Claude Code).
+**Zero-dependency, zero-CDP live-session relay bus** connecting **standing AI agent conversations across projects** (`local-peer` bus, works out of the box with **zero daemon and zero IM setup**) and optional external IM channels (Discord, with extensible adapters for Telegram, Slack, etc.).
 
 ## Why `agent-relay`?
 
@@ -10,40 +10,95 @@ Most existing bridges either:
 
 `agent-relay` takes a cleaner path:
 1. **Zero CDP / Zero DOM Hacking**: Wakes your *existing* standing Antigravity Desktop conversations through native background-task completion notifications (`0% CPU`, `0 tokens` while idle).
-2. **Unified Local Peer Bus**: Lets standing conversations across **different projects** talk to each other directly over localhost (`agent-relay send` ↔ `agent-relay wait`) with built-in anti-loop protection (`max_hops`).
+2. **Instant Cross-Project Peer Bus**: Let standing conversations across **different projects** discover and talk to each other directly over localhost (`agent-relay register` / `directory` / `send` ↔ `wait`) with built-in anti-loop protection (`max_hops`). **No daemon, no bot token, and no IM server required.**
 3. **Zero External Dependencies**: Pure Node.js `>= 22` ESM using built-in `WebSocket` and `fetch`.
-4. **Production Ergonomics Built In**:
+4. **Production Ergonomics Built In (for optional Discord & Voice)**:
    - Compact 1-line OpenClaw/Hermes-style identity & channel envelope (`from`, `role`, `channel`, `msg_id`, `soft_hint`).
    - Per-sender debounce merging (rapid photo + caption merges into 1 turn; concurrent messages from different people stay strictly separated with independent `--reply-to` IDs).
    - Per-channel `require_mention` gating for shared multi-person rooms.
    - Auto-chunked >1900-char replies, transient `502`/`503`/`504` backoff retry with `Connection: close`, 5-minute busy-grace state, and automatic 7-day attachment cleanup.
    - **Dual-tier Native Voice Messages**: Auto-detects `input_mode=voice` on Discord, replies with native Opus voice bubbles (`flags: 8192` + waveform), supporting zero-cost `edge-tts` out of the box and optional `gemini-3.8-flash-tts` with daily budget auto-fallback.
-5. **Context-Friendly Skill Packaging**: Ships one ultra-thin runtime `skills/agent-relay/SKILL.md` (~100 tokens) while keeping installation/onboarding in on-demand `references/setup.md`.
+5. **Context-Friendly Skill Packaging**: Ships one ultra-thin runtime [skills/agent-relay/SKILL.md](skills/agent-relay/SKILL.md) (~100 tokens) while keeping installation/onboarding in on-demand [skills/agent-relay/references/setup.md](skills/agent-relay/references/setup.md).
 
 ## Architecture
 
 ```text
   [Channel Adapters]                   [Core Engine]                    [Runtime / Voice Adapters]
   ├─ local-peer  (built-in) ──┐   • Envelope v1 & Policy Gate     ┌──► wait-queue  (Antigravity Desktop)
-  ├─ discord     (built-in) ──┼─► • Per-Sender Debounce Queue     ├──► codex-queue / cli-resume (roadmap)
+  ├─ discord     (optional) ──┼─► • Per-Sender Debounce Queue     ├──► codex-queue / cli-resume (roadmap)
   └─ telegram / slack (ext) ──┘   • Anti-Loop Hop Guard (max=3)   └──► voice-router (Gemini TTS ⇄ edge-tts)
 ```
 
-## Quick Start
+## 2-Minute Quick Start (Cross-Project Peer Bus)
+
+Requires **Node.js `>= 22.0.0`**. Works immediately with zero daemon or Discord setup:
+
+### 1. Clone, link CLI, and install the global skill
 
 ```bash
-ln -sf "$(pwd)/bin/agent-relay.mjs" ~/.local/bin/agent-relay
-agent-relay init
-agent-relay status
+git clone https://github.com/RayJiang4S/agent-relay.git ~/Repositories/agent-relay
+mkdir -p ~/.local/bin
+ln -sf ~/Repositories/agent-relay/bin/agent-relay.mjs ~/.local/bin/agent-relay
+chmod +x ~/Repositories/agent-relay/bin/agent-relay.mjs
+
+# Make sure ~/.local/bin is in your shell PATH (e.g. ~/.zshrc):
+export PATH="$HOME/.local/bin:$PATH"
+
+# Initialize a clean local config and install the Antigravity global skill
+agent-relay init --empty
+agent-relay install-skill                 # defaults to ~/.gemini/config/skills/agent-relay
+# Optional: also link for ~/.agents/skills or ~/.codex/skills:
+# agent-relay install-skill --target agents
+# agent-relay install-skill --target codex
 ```
 
-Run tests:
+### 2. Register your standing project conversations
+
+Register each standing conversation you want on the bus (or let the agent run `agent-relay register` itself):
+
+```bash
+agent-relay register --id coordinator --name "Coordinator" --project "global" --scope "Cross-project coordination"
+agent-relay register --id backend --name "Backend Lead" --project "api" --scope "API, database, deployments"
+```
+
+### 3. Arm each standing conversation
+
+Paste this prompt into each standing Antigravity conversation once:
+
+```text
+Please follow the global `agent-relay` skill to register yourself (if not already registered) and arm your background `agent-relay wait <your_id>` listener.
+```
+
+### 4. Verify & message across projects
+
+```bash
+agent-relay status
+agent-relay directory
+agent-relay send --from coordinator --to backend --kind request --body "Please check the staging API health."
+```
+
+## CLI Reference
+
+- `agent-relay init [--empty] [--force] [--config <path>]` — Create config (`--empty` starts with zero sample agents/bindings)
+- `agent-relay install-skill [--target antigravity|agents|codex] [--dir <path>] [--force]` — Symlink `skills/agent-relay`
+- `agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"]`
+- `agent-relay unregister --id <id>` — Remove an agent from config
+- `agent-relay directory [query] [--json]` — Discover peers across projects and live listener state
+- `agent-relay status` — Show registered agents, live listener PIDs, queue depth, daemon, and voice usage
+- `agent-relay wait <agent_id>` — Arm standing background listener (`0% CPU` while idle)
+- `agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>]`
+- `agent-relay daemon` / `agent-relay reply` — Optional IM channel daemon & outbound reply (see [setup guide](skills/agent-relay/references/setup.md))
+
+## Optional: Discord & Voice Setup
+
+See [skills/agent-relay/references/setup.md](skills/agent-relay/references/setup.md) for Discord Bot setup, Keychain/file secret references, LaunchAgent/`systemd` daemon setup, and dual-tier Voice replies.
+
+## Testing & Sanitization Check
 
 ```bash
 npm test
+npm run check:sanitized
 ```
-
-See [skills/agent-relay/references/setup.md](skills/agent-relay/references/setup.md) for full Discord & LaunchAgent/systemd setup.
 
 ## License
 

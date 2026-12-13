@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_CONFIG_PATH, loadConfig, resolveConfigPath } from '../src/core/config.mjs';
+import { DEFAULT_CONFIG_PATH, expandPath, loadConfig, resolveConfigPath } from '../src/core/config.mjs';
 import { formatInboundBatch } from '../src/core/envelope.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
 import { ListenerDropWatchdog } from '../src/core/watchdog.mjs';
@@ -45,10 +46,12 @@ function usage() {
   console.log(`agent-relay — Zero-dependency live-session relay bus
 
 Usage:
-  agent-relay init [--config <path>]
+  agent-relay init [--empty] [--force] [--config <path>]
+  agent-relay install-skill [--target antigravity|agents|codex] [--dir <path>] [--force]
   agent-relay status [--config <path>]
   agent-relay directory [query] [--config <path>]
   agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue]
+  agent-relay unregister --id <id> [--config <path>]
   agent-relay daemon [--config <path>]
   agent-relay wait <agent_id> [--config <path>]
   agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
@@ -65,10 +68,83 @@ async function cmdInit(flags) {
   }
   const example = path.join(REPO_ROOT, 'examples/config.example.json');
   fs.mkdirSync(path.dirname(dest), { recursive: true });
+  if (flags.empty) {
+    const raw = JSON.parse(fs.readFileSync(example, 'utf8'));
+    raw.agents = {};
+    raw.users = {};
+    raw.channels = raw.channels || {};
+    raw.channels.discord = {
+      ...(raw.channels.discord || {}),
+      enabled: false,
+      bindings: [],
+    };
+    raw.watchdog = {
+      ...(raw.watchdog || {}),
+      enabled: false,
+    };
+    const tmp = `${dest}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, dest);
+    console.log(`Created empty config: ${dest}`);
+    console.log('Register your standing agents with `agent-relay register`, then run `agent-relay status`.');
+    return 0;
+  }
   fs.copyFileSync(example, dest);
   fs.chmodSync(dest, 0o600);
   console.log(`Created starter config: ${dest}`);
   console.log('Edit agents, users, and optional channel bindings, then run `agent-relay status`.');
+  return 0;
+}
+
+const SKILL_TARGETS = {
+  antigravity: path.join(os.homedir(), '.gemini/config/skills/agent-relay'),
+  agents: path.join(os.homedir(), '.agents/skills/agent-relay'),
+  codex: path.join(os.homedir(), '.codex/skills/agent-relay'),
+};
+
+async function cmdInstallSkill(flags) {
+  const src = path.join(REPO_ROOT, 'skills/agent-relay');
+  let dest;
+  if (flags.dir) {
+    const base = expandPath(String(flags.dir));
+    dest = path.basename(base) === 'agent-relay' ? base : path.join(base, 'agent-relay');
+  } else {
+    const target = String(flags.target || 'antigravity').toLowerCase();
+    dest = SKILL_TARGETS[target];
+    if (!dest) {
+      console.error(`unknown skill target: ${target} (expected: ${Object.keys(SKILL_TARGETS).join(', ')})`);
+      return 2;
+    }
+  }
+
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  let existing = null;
+  try {
+    existing = fs.lstatSync(dest);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+
+  if (existing) {
+    if (existing.isSymbolicLink()) {
+      const resolved = path.resolve(path.dirname(dest), fs.readlinkSync(dest));
+      if (resolved === src) {
+        console.log(`Skill already installed: ${dest} -> ${src}`);
+        return 0;
+      }
+      if (!flags.force) {
+        console.error(`skill symlink already exists pointing elsewhere (${dest} -> ${resolved}); pass --force to replace`);
+        return 1;
+      }
+      fs.unlinkSync(dest);
+    } else {
+      console.error(`existing non-symlink path blocks skill install at ${dest}; move or remove it manually first`);
+      return 1;
+    }
+  }
+
+  fs.symlinkSync(src, dest, 'dir');
+  console.log(`Installed agent-relay skill: ${dest} -> ${src}`);
   return 0;
 }
 
@@ -148,6 +224,29 @@ async function cmdRegister(flags) {
   fs.writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
   fs.renameSync(tmp, cfgPath);
   console.log(`registered agent=${id} name=${raw.agents[id].name} project=${raw.agents[id].project || '-'}`);
+  return 0;
+}
+
+async function cmdUnregister(flags) {
+  const cfgPath = resolveConfigPath(flags.config);
+  if (!fs.existsSync(cfgPath)) {
+    throw new Error(`config not found: ${cfgPath} (run 'agent-relay init' first)`);
+  }
+  const id = String(flags.id || '').trim();
+  if (!id) {
+    console.error('usage: agent-relay unregister --id <agent_id> [--config <path>]');
+    return 2;
+  }
+  const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  if (!raw.agents || !raw.agents[id]) {
+    console.error(`agent not found in config: ${id}`);
+    return 1;
+  }
+  delete raw.agents[id];
+  const tmp = `${cfgPath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, cfgPath);
+  console.log(`unregistered agent=${id}`);
   return 0;
 }
 
@@ -475,9 +574,11 @@ async function main() {
     return 0;
   }
   if (sub === 'init') return cmdInit(flags);
+  if (sub === 'install-skill') return cmdInstallSkill(flags);
   if (sub === 'status') return cmdStatus(flags);
   if (sub === 'directory' || sub === 'who' || sub === 'ls') return cmdDirectory(positionals, flags);
   if (sub === 'register') return cmdRegister(flags);
+  if (sub === 'unregister') return cmdUnregister(flags);
   if (sub === 'daemon') return cmdDaemon(flags);
   if (sub === 'wait') return cmdWait(positionals, flags);
   if (sub === 'send') return cmdSend(flags);

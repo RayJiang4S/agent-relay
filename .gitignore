@@ -8,3 +8,4 @@ node_modules/
 runtime/
 state/
 config.local.json
+.agents/

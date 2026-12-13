@@ -96,19 +96,26 @@ export class RelayStateStore {
   drain(agentId) {
     const qPath = this.queuePath(agentId);
     if (!fs.existsSync(qPath)) return [];
-    const raw = fs.readFileSync(qPath, 'utf8');
-    const lines = raw.split('\n').filter((l) => l.trim().length > 0);
-    if (lines.length === 0) return [];
-    const tmp = `${qPath}.tmp.${process.pid}`;
-    fs.writeFileSync(tmp, '', 'utf8');
-    fs.renameSync(tmp, qPath);
-    return lines.map((line) => {
-      try {
-        return JSON.parse(line);
-      } catch {
-        return { content: line };
-      }
-    });
+    const drainingPath = `${qPath}.draining.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}`;
+    try {
+      fs.renameSync(qPath, drainingPath);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return [];
+      throw err;
+    }
+    try {
+      const raw = fs.readFileSync(drainingPath, 'utf8');
+      const lines = raw.split('\n').filter((l) => l.trim().length > 0);
+      return lines.map((line) => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          return { content: line };
+        }
+      });
+    } finally {
+      try { fs.unlinkSync(drainingPath); } catch {}
+    }
   }
 
   writeListenerState(agentId, stateObj) {

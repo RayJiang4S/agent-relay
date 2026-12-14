@@ -106,7 +106,7 @@ Usage:
   agent-relay daemon [--replace] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]
   agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
-  agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--attach <path>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
+  agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
   agent-relay test-push <agent_id> [--body "<text>"] [--voice-file <path>] [--json] [--config <path>]
   agent-relay discord <guilds|channels|create-channel|grant-channel> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--type text|voice|category] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--channel-id <id>] [--topic "<text>"] [--json]
   agent-relay format-stdin
@@ -530,6 +530,7 @@ async function cmdDaemon(flags) {
             body: job.body,
             replyTo: job.replyTo || '',
             react: job.react || '',
+            mentions: Array.isArray(job.mentions) ? job.mentions : [],
             voiceMode: job.voiceMode || '',
             voiceModel: job.voiceModel || '',
             voiceName: job.voiceName || '',
@@ -552,6 +553,7 @@ async function cmdDaemon(flags) {
             plain: !job.embed,
             title: job.title || '',
             attachments: Array.isArray(job.attachments) ? job.attachments : [],
+            mentions: Array.isArray(job.mentions) ? job.mentions : [],
           });
           store.log(
             `OUTBOX_OK id=${job.id} agent=${job.agent} msg_id=${res.msg_ids[0] || ''} chunks=${res.msg_ids.length}${res.reacted ? ` reacted=${res.reacted}` : ''}`
@@ -732,8 +734,9 @@ async function cmdReply(flags) {
   const attachments = flags.attach
     ? (Array.isArray(flags.attach) ? flags.attach : [flags.attach]).map((p) => path.resolve(expandPath(String(p))))
     : [];
+  const mentions = collectListFlag(flags, 'mention', 'mentions');
   if (!agent || (!body.trim() && (flags.voice || attachments.length === 0))) {
-    console.error('usage: agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--attach <path>] [--voice] [--async]');
+    console.error('usage: agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--voice] [--async]');
     return 2;
   }
   if (!hasChannelAdapter(channel)) {
@@ -763,6 +766,7 @@ async function cmdReply(flags) {
         body,
         replyTo: flags['reply-to'] || '',
         react: flags.react || '',
+        mentions,
         embed: Boolean(flags.embed),
         title: flags.title || '',
         attachments,
@@ -788,6 +792,7 @@ async function cmdReply(flags) {
       body,
       replyTo: flags['reply-to'] || '',
       react: flags.react || '',
+      mentions,
       voiceMode: flags['voice-mode'] || '',
       voiceModel: flags['voice-model'] || '',
       voiceName: flags['voice-name'] || '',
@@ -811,6 +816,7 @@ async function cmdReply(flags) {
     plain: !flags.embed,
     title: flags.title || '',
     attachments,
+    mentions,
   });
   console.log(
     `replied channel=${channel} agent=${agent} msg_id=${res.msg_ids[0] || ''} chunks=${res.msg_ids.length}${res.reacted ? ` reacted=${res.reacted}` : ''}`

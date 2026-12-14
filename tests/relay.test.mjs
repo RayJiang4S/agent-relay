@@ -13,6 +13,7 @@ import {
   DiscordChannelAdapter,
   extractReplyContext,
   groupBindingsByToken,
+  resolveMentionUserIds,
   splitPlainChunks,
 } from '../src/adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
@@ -2182,6 +2183,133 @@ console.log(JSON.stringify({ conversation_id: 'probe-1', status: 'SUCCESS', resp
     assert.match(promptText, /\[RELAY_AUTO_REPLY\]/);
     assert.match(promptText, /input_mode=voice/);
     assert.match(promptText, /sample\.ogg/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('DiscordChannelAdapter.send() enables replied_user ping by default, respects ping_on_reply=false, and formats proactive mentions for plain & embed messages', async () => {
+  const prevTok = process.env.TEST_BADGE_TOKEN;
+  process.env.TEST_BADGE_TOKEN = 'mock-badge-token';
+  const postedPayloads = [];
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks).toString('utf8');
+    if (req.url === '/channels/c_ping/messages' && req.method === 'POST') {
+      postedPayloads.push({ ch: 'c_ping', data: JSON.parse(body) });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: `m_${postedPayloads.length}` }));
+      return;
+    }
+    if (req.url === '/channels/c_quiet/messages' && req.method === 'POST') {
+      postedPayloads.push({ ch: 'c_quiet', data: JSON.parse(body) });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: `m_${postedPayloads.length}` }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const apiBase = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const adapter = new DiscordChannelAdapter();
+    const cfg = {
+      users: {
+        10001: { name: 'OwnerUser', role: 'owner', allowed_agents: ['*'] },
+        10002: { name: 'PartnerUser', role: 'partner', allowed_agents: ['shared'] },
+      },
+      channels: {
+        discord: {
+          bindings: [
+            {
+              agent: 'chief',
+              channel_id: 'c_ping',
+              bot_token_ref: 'env:TEST_BADGE_TOKEN',
+              default_mention_users: ['10001'],
+            },
+            {
+              agent: 'quiet-bot',
+              channel_id: 'c_quiet',
+              bot_token_ref: 'env:TEST_BADGE_TOKEN',
+              ping_on_reply: false,
+            },
+          ],
+        },
+      },
+    };
+
+    assert.deepEqual(resolveMentionUserIds(cfg, ['owner', '10002', 'OwnerUser']), ['10001', '10002']);
+
+    // 1. Reply defaults to replied_user: true and skips default_mention_users
+    await adapter.send({ config: cfg, agent: 'chief', body: 'Direct reply', replyTo: 'orig_1', apiBase });
+    assert.deepEqual(postedPayloads[0].data.allowed_mentions, { parse: ['users'], replied_user: true });
+    assert.equal(postedPayloads[0].data.content, 'Direct reply');
+
+    // 2. Explicit ping_on_reply: false mutes reply ping
+    await adapter.send({ config: cfg, agent: 'quiet-bot', body: 'Quiet reply', replyTo: 'orig_2', apiBase });
+    assert.deepEqual(postedPayloads[1].data.allowed_mentions, { parse: ['users'], replied_user: false });
+
+    // 3. Proactive plain push uses default_mention_users when no replyTo and no explicit mentions
+    await adapter.send({ config: cfg, agent: 'chief', body: 'Daily summary', apiBase });
+    assert.equal(postedPayloads[2].data.content, '<@10001>\nDaily summary');
+    assert.deepEqual(postedPayloads[2].data.allowed_mentions, { parse: ['users'] });
+
+    // 4. Proactive embed push puts <@id> in top-level content with explicit alias mention
+    await adapter.send({
+      config: cfg,
+      agent: 'chief',
+      body: 'Alert body',
+      title: 'Alert Title',
+      plain: false,
+      mentions: ['partner'],
+      apiBase,
+    });
+    assert.equal(postedPayloads[3].data.content, '<@10002>');
+    assert.equal(postedPayloads[3].data.embeds[0].title, 'Alert Title');
+    assert.deepEqual(postedPayloads[3].data.allowed_mentions, { parse: ['users'] });
+  } finally {
+    if (prevTok === undefined) delete process.env.TEST_BADGE_TOKEN;
+    else process.env.TEST_BADGE_TOKEN = prevTok;
+    server.close();
+  }
+});
+
+test('CLI reply --async --mention persists mentions into daemon outbox job', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-reply-mention-'));
+  const stateDir = path.join(tmp, 'state');
+  const cfgPath = path.join(tmp, 'config.json');
+  const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+
+  try {
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    store.writeDaemonState({ pid: process.pid, started_at: Date.now() });
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schema_version: 1,
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        agents: { worker: { name: 'Worker' } },
+        users: { 10001: { name: 'Owner', role: 'owner', allowed_agents: ['*'] } },
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+
+    const out = execFileSync(
+      process.execPath,
+      [cliPath, 'reply', '--channel', 'discord', '--agent', 'worker', '--body', 'Ping alert', '--mention', 'owner,10002', '--async', '--config', cfgPath],
+      { encoding: 'utf8' }
+    );
+    assert.match(out, /queued_async job=/);
+
+    const claimed = store.claimOutboxJobs();
+    assert.equal(claimed.length, 1);
+    assert.deepEqual(claimed[0].job.mentions, ['owner', '10002']);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

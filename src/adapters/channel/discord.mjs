@@ -101,6 +101,63 @@ async function discordRestJson(method, endpoint, token, body, apiBase = DISCORD_
   }
   return res.data;
 }
+
+/**
+ * Resolve explicit user IDs or config.users aliases (key, name, or role) to Discord user IDs.
+ */
+export function resolveMentionUserIds(config, rawMentions = []) {
+  const items = Array.isArray(rawMentions) ? rawMentions : [rawMentions];
+  const users = config?.users && typeof config.users === 'object' ? config.users : {};
+  const entries = Object.entries(users);
+  const resolved = [];
+  const seen = new Set();
+
+  const pushId = (id) => {
+    const clean = String(id || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    resolved.push(clean);
+  };
+
+  for (const rawItem of items) {
+    for (const token of String(rawItem || '').split(',')) {
+      const q = token.trim();
+      if (!q) continue;
+      if (/^\d+$/.test(q)) {
+        pushId(q);
+        continue;
+      }
+      const direct = users[q];
+      if (direct && typeof direct === 'object') {
+        pushId(direct.discord_id ? String(direct.discord_id) : q);
+        continue;
+      }
+      const lower = q.toLowerCase();
+      let matchedAny = false;
+      for (const [key, u] of entries) {
+        if (!u || typeof u !== 'object') continue;
+        const nameMatch = String(u.name || '').trim().toLowerCase() === lower;
+        const roleMatch = String(u.role || '').trim().toLowerCase() === lower;
+        if (nameMatch || roleMatch) {
+          matchedAny = true;
+          pushId(u.discord_id ? String(u.discord_id) : key);
+        }
+      }
+      if (!matchedAny) pushId(q);
+    }
+  }
+
+  return resolved;
+}
+
+function prependMentions(text, mentionIds) {
+  if (!Array.isArray(mentionIds) || mentionIds.length === 0) return text;
+  const source = String(text || '');
+  const missing = mentionIds.filter((id) => !source.includes(`<@${id}>`));
+  if (missing.length === 0) return source;
+  const prefix = missing.map((id) => `<@${id}>`).join(' ');
+  return source ? `${prefix}\n${source}` : prefix;
+}
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const ATTACHMENT_TIMEOUT_MS = 20_000;
 
@@ -611,7 +668,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     connect();
   }
 
-  async send({ config, agent, channelId = '', body = '', replyTo, react, plain = true, title = '', attachments = [], apiBase = DISCORD_API }) {
+  async send({ config, agent, channelId = '', body = '', replyTo, react, plain = true, title = '', attachments = [], mentions = [], apiBase = DISCORD_API }) {
     const binding = resolveDiscordBinding(config, agent, channelId);
     if (!binding) {
       throw new Error(`no Discord binding configured for agent=${agent}${channelId ? ` channel_id=${channelId}` : ''}`);
@@ -619,6 +676,14 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     const token = resolveSecret(binding.bot_token_ref);
     const resolvedChannelId = String(binding.channel_id);
     const attachList = Array.isArray(attachments) ? attachments.filter(Boolean) : [];
+    const pingOnReply = binding.ping_on_reply !== false;
+    const explicitMentions = resolveMentionUserIds(config, mentions);
+    const effectiveMentions =
+      explicitMentions.length > 0
+        ? explicitMentions
+        : (!replyTo && Array.isArray(binding.default_mention_users)
+            ? resolveMentionUserIds(config, binding.default_mention_users)
+            : []);
 
     const postMsg = async (payload, files) => {
       if (files && files.length > 0) {
@@ -630,12 +695,17 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     const sentIds = [];
     if (plain) {
       const fullText = title ? (body ? `**${title}**\n${body}` : `**${title}**`) : String(body || '');
-      const chunks = fullText ? splitPlainChunks(fullText, 1900) : [''];
+      const textWithMentions = prependMentions(fullText, effectiveMentions);
+      const chunks = textWithMentions ? splitPlainChunks(textWithMentions, 1900) : [''];
       for (let i = 0; i < chunks.length; i++) {
         const payload = chunks[i] ? { content: chunks[i] } : {};
-        if (i === 0 && replyTo) {
-          payload.message_reference = { message_id: String(replyTo), fail_if_not_exists: false };
-          payload.allowed_mentions = { replied_user: false };
+        if (i === 0) {
+          if (replyTo) {
+            payload.message_reference = { message_id: String(replyTo), fail_if_not_exists: false };
+            payload.allowed_mentions = { parse: ['users'], replied_user: pingOnReply };
+          } else if (effectiveMentions.length > 0) {
+            payload.allowed_mentions = { parse: ['users'] };
+          }
         }
         const res = await postMsg(payload, i === 0 ? attachList : []);
         if (!res.ok) throw new Error(`Discord API HTTP ${res.status}: ${res.raw.slice(0, 180)}`);
@@ -650,9 +720,14 @@ export class DiscordChannelAdapter extends ChannelAdapter {
           timestamp: new Date().toISOString(),
         }],
       };
+      if (effectiveMentions.length > 0) {
+        payload.content = effectiveMentions.map((id) => `<@${id}>`).join(' ');
+      }
       if (replyTo) {
         payload.message_reference = { message_id: String(replyTo), fail_if_not_exists: false };
-        payload.allowed_mentions = { replied_user: false };
+        payload.allowed_mentions = { parse: ['users'], replied_user: pingOnReply };
+      } else if (effectiveMentions.length > 0) {
+        payload.allowed_mentions = { parse: ['users'] };
       }
       const res = await postMsg(payload, attachList);
       if (!res.ok) throw new Error(`Discord API HTTP ${res.status}: ${res.raw.slice(0, 180)}`);
@@ -676,6 +751,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     body,
     replyTo = '',
     react = '',
+    mentions = [],
     voiceMode = '',
     voiceModel = '',
     voiceName = '',
@@ -747,7 +823,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       };
       if (replyTo) {
         voicePayload.message_reference = { message_id: String(replyTo), fail_if_not_exists: false };
-        voicePayload.allowed_mentions = { replied_user: false };
+        voicePayload.allowed_mentions = { parse: ['users'], replied_user: binding.ping_on_reply !== false };
       }
       const postRes = await discordRest('POST', `/channels/${resolvedChannelId}/messages`, token, voicePayload);
       if (!postRes.ok) {
@@ -763,6 +839,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
           body,
           replyTo: '',
           react: '',
+          mentions,
           plain: true,
         });
         sentIds.push(...textRes.msg_ids);

@@ -1388,12 +1388,13 @@ fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: process.
 
     const captured = JSON.parse(fs.readFileSync(captureFile, 'utf8'));
     assert.equal(fs.realpathSync(captured.cwd), fs.realpathSync(workDir));
-    assert.equal(captured.argv.includes('-p'), true);
+    const lastArg = captured.argv[captured.argv.length - 1];
+    assert.equal(lastArg.startsWith('-p='), true);
     assert.equal(captured.argv[captured.argv.indexOf('-r') + 1], 'conv-123');
     assert.equal(captured.argv.includes('--sandbox'), true);
     assert.equal(captured.argv[captured.argv.indexOf('--mode') + 1], 'accept-edits');
     assert.equal(captured.argv[captured.argv.indexOf('--output-format') + 1], 'json');
-    assert.match(captured.argv[captured.argv.length - 1], /Summarize policy status/);
+    assert.match(lastArg, /Summarize policy status/);
 
     const statusOut = JSON.parse(
       execFileSync(process.execPath, [cli, 'status', '--json', '--config', cfgPath], { encoding: 'utf8' })
@@ -1950,7 +1951,9 @@ console.log(JSON.stringify({ session_id: 'sess-voice-1', result: 'Summary: every
       },
     });
 
-    const sentPrompt = fs.readFileSync(promptCapture, 'utf8');
+    const rawArg = fs.readFileSync(promptCapture, 'utf8');
+    assert.equal(rawArg.startsWith('-p='), true);
+    const sentPrompt = rawArg.slice(3);
     assert.match(sentPrompt, /^READ-ONLY POLICY: Answer balance summary only\./);
     assert.match(sentPrompt, /channel=discord:#shared-room/);
     assert.match(sentPrompt, /input_mode=voice/);

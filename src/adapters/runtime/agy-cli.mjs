@@ -9,7 +9,7 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
   async buildCommand({ agentCfg, prompt, prevState }) {
     const opts = agentCfg?.runtime_options || {};
     const bin = opts.command ? expandPath(String(opts.command)) : 'agy';
-    const args = ['-p'];
+    const args = [];
 
     if (opts.conversation_id) {
       args.push('-r', String(opts.conversation_id));
@@ -60,7 +60,8 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
         if (a !== undefined && a !== null) args.push(String(a));
       }
     }
-    args.push('--', prompt);
+    // Pass prompt attached to -p=<prompt> after all other flags so Go flag parsing never consumes adjacent flags.
+    args.push(`-p=${prompt}`);
 
     return {
       bin,

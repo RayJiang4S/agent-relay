@@ -29,11 +29,17 @@ export class ChannelAdapter {
   async send(_opts) {
     throw new Error(`ChannelAdapter(${this.name}).send() not implemented`);
   }
+
+  /**
+   * Stop background listeners/timers gracefully.
+   */
+  stop() {}
 }
 
 export class RuntimeAdapter {
-  constructor(name) {
+  constructor(name, mode = 'pull') {
     this.name = name;
+    this.mode = mode;
   }
 
   /**
@@ -42,6 +48,13 @@ export class RuntimeAdapter {
    */
   async deliver(_agentId, _agentCfg, _envelope, _store) {
     throw new Error(`RuntimeAdapter(${this.name}).deliver() not implemented`);
+  }
+
+  /**
+   * Report live runtime status for `status`, `watchdog`, and channel ack reactions.
+   */
+  getStatus(agentId, _agentCfg, store) {
+    return store.getListenerStatus(agentId);
   }
 }
 

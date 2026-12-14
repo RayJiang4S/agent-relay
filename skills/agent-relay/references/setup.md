@@ -39,7 +39,9 @@ Register standing conversations in `~/.config/agent-relay/config.json` (or via C
    - Environment variable: `"env:DISCORD_CHIEF_BOT_TOKEN"`
 3. Add your Discord User ID under `users` and set `channels.discord.enabled = true` with your `bindings`.
    - Set `"require_mention": false` for private 1:1 channels.
-   - Set `"require_mention": true` for shared multi-person channels so the bot only responds when `@mentioned` or directly replied to.
+   - Set `"require_mention": true` for shared multi-person channels so the bot only responds when `@mentioned` or directly replied to; optionally set `"bypass_mention_for_roles": ["..."]` or `"bypass_mention_for_users": ["..."]` to exempt specific roles/users from `@mention`, and `"allowed_roles": ["..."]` to lock private channels to specific roles.
+   - Multiple bindings sharing the same `bot_token_ref` automatically share a single Gateway WebSocket connection and route by `channel_id`.
+   - Outbound replies support `--attach <path>` (repeatable) and status inspection supports `agent-relay status --json`.
 4. Run `agent-relay daemon` persistently via macOS LaunchAgent (`~/Library/LaunchAgents/com.agent-relay.daemon.plist`) or Linux `systemd --user`.
 
 ## 4. Optional: Dual-Tier Voice Replies (`VoiceAdapter`)

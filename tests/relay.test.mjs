@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { splitPlainChunks } from '../src/adapters/channel/discord.mjs';
+import { extractReplyContext, groupBindingsByToken, splitPlainChunks } from '../src/adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
+import { createChannelAdapter, hasChannelAdapter, listChannelAdapters } from '../src/adapters/channel/registry.mjs';
 import {
   computeDiscordWaveform,
   probeDurationSeconds,
@@ -1050,6 +1051,150 @@ test('CLI register and unregister serialize concurrent updates via lockfile with
     }
     const leftovers = fs.readdirSync(tmp).filter((f) => f.includes('.lock') || f.includes('.tmp.'));
     assert.equal(leftovers.length, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('policy supports binding-level allowed_roles and per-role/per-user mention bypass', () => {
+  const config = {
+    users: {
+      '100': { name: 'Owner', role: 'owner', allowed_agents: ['*'] },
+      '200': { name: 'Partner', role: 'partner', allowed_agents: ['finance'] },
+      '300': { name: 'Junior', role: 'junior', allowed_agents: ['*'] },
+    },
+  };
+
+  // Binding-level allowed_roles blocks unauthorized roles even if user.allowed_agents has '*'
+  const privateBinding = { agent: 'ops', allowed_roles: ['owner'] };
+  assert.equal(authorizeHumanSender(config, '100', 'ops', privateBinding).ok, true);
+  const blocked = authorizeHumanSender(config, '300', 'ops', privateBinding);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.reason, 'role_not_allowed_in_channel');
+
+  // Shared channel: require_mention=true, bypass for partner role and specific user '300'
+  const sharedBinding = {
+    agent: 'finance',
+    require_mention: true,
+    bypass_mention_for_roles: ['partner'],
+    bypass_mention_for_users: ['300'],
+  };
+  assert.equal(
+    shouldAcceptChannelMessage({ author: { id: '200' }, mentions: [] }, sharedBinding, 'bot1', config.users['200']),
+    true
+  );
+  assert.equal(
+    shouldAcceptChannelMessage({ author: { id: '300' }, mentions: [] }, sharedBinding, 'bot1', { role: 'guest' }),
+    true
+  );
+  // Owner not in bypass list must @mention
+  assert.equal(
+    shouldAcceptChannelMessage({ author: { id: '100' }, mentions: [] }, sharedBinding, 'bot1', config.users['100']),
+    false
+  );
+  assert.equal(
+    shouldAcceptChannelMessage({ author: { id: '100' }, mentions: [{ id: 'bot1' }] }, sharedBinding, 'bot1', config.users['100']),
+    true
+  );
+});
+
+test('discord extractReplyContext and envelope reply_ctx format compactly', () => {
+  const ctx = extractReplyContext({
+    referenced_message: {
+      author: { global_name: 'Alice' },
+      content: 'Line 1 |\nLine 2   with extra spaces and a very long ending that should be truncated cleanly',
+    },
+  }, 40);
+  assert.match(ctx, /^Alice:"Line 1 Line 2.*…"$/);
+  assert.doesNotMatch(ctx, /\n|\|/);
+
+  const attCtx = extractReplyContext({
+    referenced_message: {
+      author: { username: 'Bob' },
+      content: '',
+      attachments: [{ filename: 'policy.pdf' }, { filename: 'chart.png' }],
+    },
+  });
+  assert.equal(attCtx, 'Bob:"[2 attachments]"');
+
+  const env = createEnvelope({
+    channel: 'discord:#shared',
+    source_type: 'human',
+    sender: { id: 'u1', name: 'Alice', role: 'partner' },
+    target: 'finance',
+    msg_id: 'm2',
+    reply_to: 'm1',
+    content: 'What is the waiting period?',
+    meta: { discord_channel_id: 'ch1', reply_to_ctx: attCtx },
+  });
+  const out = formatInboundBatch([env]);
+  assert.match(out, /reply_to=m1 \| reply_ctx=Bob:"\[2 attachments\]" \| ch_id=ch1/);
+});
+
+test('discord groupBindingsByToken pools multiple channels sharing a bot token into one connection', () => {
+  const bindings = [
+    { agent: 'main-agent', channel_id: 'c1', bot_token_ref: 'ref:botA', enabled: true },
+    { agent: 'sub-agent', channel_id: 'c2', bot_token_ref: 'ref:botA_alias', enabled: true },
+    { agent: 'disabled-agent', channel_id: 'c3', bot_token_ref: 'ref:botA', enabled: false },
+    { agent: 'other-agent', channel_id: 'c4', bot_token_ref: 'ref:botB', enabled: true },
+  ];
+  const resolver = (ref) => (ref.startsWith('ref:botA') ? 'TOKEN_A' : 'TOKEN_B');
+  const groups = groupBindingsByToken(bindings, resolver);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].token, 'TOKEN_A');
+  assert.equal(groups[0].bindings.length, 2);
+  assert.deepEqual(groups[0].bindings.map((b) => b.agent), ['main-agent', 'sub-agent']);
+  assert.equal(groups[0].tokenRefs.has('ref:botA'), true);
+  assert.equal(groups[0].tokenRefs.has('ref:botA_alias'), true);
+  assert.equal(groups[1].token, 'TOKEN_B');
+  assert.equal(groups[1].bindings.length, 1);
+});
+
+test('channel adapter registry lists and instantiates built-in channels', () => {
+  assert.equal(hasChannelAdapter('discord'), true);
+  assert.equal(hasChannelAdapter('nonexistent'), false);
+  assert.ok(listChannelAdapters().includes('discord'));
+  const adapter = createChannelAdapter('discord');
+  assert.equal(adapter.name, 'discord');
+  assert.equal(typeof adapter.stop, 'function');
+  assert.throws(() => createChannelAdapter('unknown-im'), /unsupported channel adapter/);
+});
+
+test('CLI status --json returns structured agent, queue, and daemon telemetry', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-status-json-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      agents: {
+        alpha: { name: 'Alpha', runtime: 'wait-queue' },
+        beta: { name: 'Beta', runtime: 'wait-queue' },
+      },
+      channels: {
+        discord: {
+          enabled: true,
+          bindings: [{ agent: 'alpha', channel_id: 'c1', bot_token_ref: 'env:DUMMY', enabled: true }],
+        },
+      },
+    }));
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    store.enqueue('alpha', createEnvelope({ channel: 'peer:beta->alpha', source_type: 'agent', sender: { id: 'beta', name: 'Beta', role: 'agent' }, target: 'alpha', content: 'ping' }));
+
+    const out = JSON.parse(
+      execFileSync(process.execPath, [cli, 'status', '--json', '--config', cfgPath], { encoding: 'utf8' })
+    );
+    assert.equal(out.daemon.alive, false);
+    assert.equal(out.agents.length, 2);
+    const alpha = out.agents.find((a) => a.id === 'alpha');
+    assert.equal(alpha.runtime, 'wait-queue');
+    assert.equal(alpha.runtime_mode, 'pull');
+    assert.equal(alpha.listener, 'offline');
+    assert.equal(alpha.queued, 1);
+    assert.equal(out.channels.discord.enabled, true);
+    assert.equal(out.channels.discord.enabled_bindings, 1);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

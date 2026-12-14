@@ -127,6 +127,8 @@ export function formatInboundBatch(rawItems) {
     const last = bucket[bucket.length - 1];
     const allAttachments = bucket.flatMap((e) => e.attachments || []);
     const replyTo = bucket.map((e) => e.reply_to).find((r) => r && r !== '-') || '-';
+    const replyCtx = bucket.map((e) => e.meta?.reply_to_ctx).find(Boolean) || '';
+    const replyCtxTag = replyCtx ? ` | reply_ctx=${replyCtx}` : '';
     const mergedTag = bucket.length > 1 ? ` | merged=${bucket.length}` : '';
     const hintTag = last.sender.soft_hint ? ` | hint=${last.sender.soft_hint}` : '';
     const voiceEnv = [...bucket].reverse().find((e) => e.meta?.input_mode === 'voice');
@@ -146,7 +148,7 @@ export function formatInboundBatch(rawItems) {
         `[INBOUND_PEER | channel=${last.channel} | from=${last.sender.name} (agent:${last.sender.id}${projTag}) | kind=${last.kind} | thread=${last.thread_id} | hop=${last.hop}/${last.max_hops}${mergedTag}${replyGuidance}]`;
     } else {
       header =
-        `[INBOUND | channel=${last.channel} | from=${last.sender.name} (${last.sender.role}, uid=${last.sender.id}) | msg_id=${last.id} | reply_to=${replyTo}${channelIdTag}${inputModeTag}${mergedTag}${hintTag}]`;
+        `[INBOUND | channel=${last.channel} | from=${last.sender.name} (${last.sender.role}, uid=${last.sender.id}) | msg_id=${last.id} | reply_to=${replyTo}${replyCtxTag}${channelIdTag}${inputModeTag}${mergedTag}${hintTag}]`;
     }
 
     const bodyLines = bucket.map((e) => (e.content || '').trim()).filter(Boolean);

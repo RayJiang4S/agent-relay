@@ -2,12 +2,18 @@
  * Pure policy evaluation for human identities, peer-agent routing, mention gates, and anti-loop guards.
  */
 
-export function authorizeHumanSender(config, userId, targetAgentId) {
+export function authorizeHumanSender(config, userId, targetAgentId, channelCfg = null) {
   const user = config.users && config.users[String(userId)];
   if (!user) return { ok: false, reason: 'sender_not_in_allowlist' };
   const allowed = Array.isArray(user.allowed_agents) ? user.allowed_agents : [];
   if (!allowed.includes('*') && !allowed.includes(targetAgentId)) {
     return { ok: false, reason: 'agent_not_allowed_for_sender' };
+  }
+  if (channelCfg && Array.isArray(channelCfg.allowed_roles) && channelCfg.allowed_roles.length > 0) {
+    const role = String(user.role || 'user');
+    if (!channelCfg.allowed_roles.includes('*') && !channelCfg.allowed_roles.includes(role)) {
+      return { ok: false, reason: 'role_not_allowed_in_channel' };
+    }
   }
   return { ok: true, user };
 }
@@ -77,8 +83,24 @@ export function isVoiceMessage(msg) {
   return false;
 }
 
-export function shouldAcceptChannelMessage(msg, channelCfg, botUserId) {
+export function shouldAcceptChannelMessage(msg, channelCfg, botUserId, senderUser = null) {
   if (!channelCfg || !channelCfg.require_mention) return true;
+  const authorId = msg?.author?.id ? String(msg.author.id) : '';
+  if (
+    authorId &&
+    Array.isArray(channelCfg.bypass_mention_for_users) &&
+    channelCfg.bypass_mention_for_users.map(String).includes(authorId)
+  ) {
+    return true;
+  }
+  const senderRole = senderUser?.role ? String(senderUser.role) : '';
+  if (
+    senderRole &&
+    Array.isArray(channelCfg.bypass_mention_for_roles) &&
+    channelCfg.bypass_mention_for_roles.map(String).includes(senderRole)
+  ) {
+    return true;
+  }
   if (channelCfg.allow_voice_without_mention && isVoiceMessage(msg)) return true;
   if (!botUserId) return false;
   const mentions = Array.isArray(msg.mentions) ? msg.mentions : [];

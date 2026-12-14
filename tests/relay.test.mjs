@@ -1703,7 +1703,7 @@ test('DiscordChannelAdapter createChannel resolves category by name, sets 64-bit
         name: jsonBody.name,
         type: jsonBody.type,
         parent_id: jsonBody.parent_id || null,
-        permission_overwrites: jsonBody.permission_overwrites || [],
+        permission_overwrites: (jsonBody.permission_overwrites || []).filter((ow) => ow.id !== 'u_nonmember'),
       };
       channelsState.push(created);
       res.writeHead(201, { 'Content-Type': 'application/json' });
@@ -1770,9 +1770,9 @@ test('DiscordChannelAdapter createChannel resolves category by name, sets 64-bit
     assert.equal(granted.updated.length, 1);
     assert.equal(requests.some((r) => r.method === 'PUT' && r.url === `/channels/${first.channel.id}/permissions/u3`), true);
 
-    // 4. End-to-end CLI smoke test without existing config.json (async execFile so local HTTP server event loop runs)
+    // 4. End-to-end CLI smoke test without existing config.json + dropped-overwrite warning (async execFile so local HTTP server event loop runs)
     const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
-    const cliOut = await new Promise((resolve, reject) => {
+    const cliRun = await new Promise((resolve, reject) => {
       execFile(
         process.execPath,
         [
@@ -1790,7 +1790,8 @@ test('DiscordChannelAdapter createChannel resolves category by name, sets 64-bit
           '--private',
           '--allow-user',
           'u1',
-          '--json',
+          '--allow-user',
+          'u_nonmember',
         ],
         {
           encoding: 'utf8',
@@ -1801,14 +1802,12 @@ test('DiscordChannelAdapter createChannel resolves category by name, sets 64-bit
             err.message += `\nstderr: ${stderr}`;
             return reject(err);
           }
-          resolve(stdout);
+          resolve({ stdout, stderr });
         }
       );
     });
-    const cliJson = JSON.parse(cliOut);
-    assert.equal(cliJson.created, true);
-    assert.equal(cliJson.channel.name, 'cli-private-room');
-    assert.equal(cliJson.channel.parent_id, 'cat_1');
+    assert.match(cliRun.stdout, /^created guild=g1 channel_id=ch_\d+ name=cli-private-room /);
+    assert.match(cliRun.stderr, /warning: Discord silently dropped permission overwrites for \[user:u_nonmember\]/);
 
     // 5. 403 permission error surfaces actionable Manage Channels + Manage Permissions hint
     force403 = true;

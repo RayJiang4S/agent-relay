@@ -867,6 +867,12 @@ async function cmdDiscord(positionals, flags) {
     console.log(
       `${res.created ? 'created' : 'existing'} guild=${res.guildId} channel_id=${res.channel?.id || ''} name=${res.channel?.name || name} type=${res.channel?.type ?? type} parent=${res.channel?.parent_id || '-'} private=${Boolean(flags.private)} overwrites=${res.overwrites.length}`
     );
+    if (res.dropped_overwrites?.length > 0) {
+      const droppedList = res.dropped_overwrites.map((d) => `${d.type === 0 ? 'role' : 'user'}:${d.id}`).join(', ');
+      console.error(
+        `warning: Discord silently dropped permission overwrites for [${droppedList}] (member/role may not be in the guild yet); run "agent-relay discord grant-channel --channel-id ${res.channel?.id || ''} --allow-user <id>" after they join.`
+      );
+    }
     return 0;
   }
 

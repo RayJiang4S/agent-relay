@@ -880,6 +880,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
         guildId: gid,
         channel: existing,
         overwrites: existing.permission_overwrites || [],
+        dropped_overwrites: [],
       };
     }
 
@@ -904,11 +905,22 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
     try {
       const created = await discordRestJson('POST', `/guilds/${gid}/channels`, token, payload, apiBase);
+      const returnedOverwrites = Array.isArray(created?.permission_overwrites) ? created.permission_overwrites : null;
+      const droppedOverwrites = [];
+      if (isPrivate && returnedOverwrites) {
+        const actualKeys = new Set(returnedOverwrites.map((o) => `${o.type}:${o.id}`));
+        for (const ow of overwrites) {
+          if (!actualKeys.has(`${ow.type}:${ow.id}`)) {
+            droppedOverwrites.push({ id: ow.id, type: ow.type });
+          }
+        }
+      }
       return {
         created: true,
         guildId: gid,
         channel: created,
-        overwrites: created?.permission_overwrites || overwrites,
+        overwrites: returnedOverwrites || overwrites,
+        dropped_overwrites: droppedOverwrites,
       };
     } catch (err) {
       throw formatDiscordHttpError(err, 'create-channel');

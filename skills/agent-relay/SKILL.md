@@ -32,6 +32,7 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
   ```bash
   agent-relay reply --channel discord --agent <my_agent_id> [--channel-id <ch_id>] --reply-to <msg_id> --react "✅" --body "<reply>"
   ```
+- **Proactive pushes to shared channels**: When sending without `--reply-to` to a multi-person channel, pass `--mention <role_or_user_id>` (e.g. `--mention partner` or `--mention owner,partner`) to ping only the intended recipient(s) so their mobile badge lights up without disturbing others.
 - **Voice-in → Voice-out**: When the inbound header contains `input_mode=voice`, read/listen to the downloaded audio attachment first, then add `--voice --async` to `agent-relay reply` to dispatch a native Discord voice bubble without blocking a second LLM turn (3-tier fallback: premium TTS → free `edge-tts` → plain text). Keep spoken replies concise & conversational (30–80 chars; for long lists/links, send a short voice summary + follow-up text). Text messages still get text replies.
 - **Same-project vs cross-project**: Prefer native `send_message` for peers in the **same project**; use `agent-relay send` for **cross-project / cross-tool** peers (only fall back within the same project if you lack the peer's conversation ID).
 - **Reply / message a peer agent across projects**:

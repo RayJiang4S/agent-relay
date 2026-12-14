@@ -100,7 +100,7 @@ Usage:
   agent-relay install-skill [--target antigravity|agents|codex] [--dir <path>] [--force]
   agent-relay status [--json] [--config <path>]
   agent-relay directory [query] [--config <path>]
-  agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue]
+  agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-queue]
   agent-relay unregister --id <id> [--config <path>]
   agent-relay daemon [--replace] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]
@@ -341,6 +341,12 @@ async function cmdStatus(flags) {
       alive: Boolean(st.alive),
       ...(st.pid ? { pid: st.pid } : {}),
       ...(st.busy_until ? { busy_until: st.busy_until } : {}),
+      ...(st.runs_total !== undefined ? { runs_total: st.runs_total } : {}),
+      ...(st.consecutive_failures !== undefined ? { consecutive_failures: st.consecutive_failures } : {}),
+      ...(st.last_run_at ? { last_run_at: st.last_run_at } : {}),
+      ...(st.last_duration_ms !== undefined ? { last_duration_ms: st.last_duration_ms } : {}),
+      ...(st.last_exit_code !== undefined ? { last_exit_code: st.last_exit_code } : {}),
+      ...(st.last_error ? { last_error: st.last_error } : {}),
       queued,
     };
   });
@@ -384,7 +390,9 @@ async function cmdStatus(flags) {
   console.log(`${'AGENT'.padEnd(18)} ${'RUNTIME'.padEnd(12)} ${'LISTENER'.padEnd(16)} ${'QUEUED'.padEnd(8)} NAME`);
   console.log('-'.repeat(72));
   for (const row of agents) {
-    const label = row.listener === 'listening' ? `listening(${row.pid})` : row.listener;
+    const label = (row.listener === 'listening' || row.listener === 'running') && row.pid
+      ? `${row.listener}(${row.pid})`
+      : row.listener;
     console.log(
       `${row.id.padEnd(18)} ${row.runtime.padEnd(12)} ${label.padEnd(16)} ${String(row.queued).padEnd(8)} ${row.name}`
     );
@@ -451,7 +459,7 @@ async function cmdDaemon(flags) {
   const deliver = async (envelope, liveCfg = config) => {
     const targetCfg = liveCfg.agents?.[envelope.target] || { runtime: 'wait-queue' };
     const runtime = getRuntimeAdapter(targetCfg.runtime || 'wait-queue');
-    return runtime.deliver(envelope.target, targetCfg, envelope, store);
+    return runtime.deliver(envelope.target, targetCfg, envelope, store, { awaitCompletion: false });
   };
 
   store.writeDaemonState({ pid: process.pid, started_at: Date.now() });

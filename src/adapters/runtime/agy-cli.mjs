@@ -1,0 +1,65 @@
+import { expandPath } from '../../core/config.mjs';
+import { PushRuntimeAdapter } from './push-runner.mjs';
+
+export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
+  constructor() {
+    super('agy-cli');
+  }
+
+  async buildCommand({ agentCfg, prompt }) {
+    const opts = agentCfg?.runtime_options || {};
+    const bin = opts.command ? expandPath(String(opts.command)) : 'agy';
+    const args = ['-p'];
+
+    if (opts.conversation_id) {
+      args.push('-r', String(opts.conversation_id));
+    } else if (opts.continue !== false) {
+      args.push('-c');
+    }
+    if (opts.output_format) {
+      args.push('--output-format', String(opts.output_format));
+    }
+    if (opts.sandbox) {
+      args.push('--sandbox');
+    }
+    if (opts.mode) {
+      args.push('--mode', String(opts.mode));
+    }
+    if (opts.model) {
+      args.push('--model', String(opts.model));
+    }
+    if (opts.effort) {
+      args.push('--effort', String(opts.effort));
+    }
+    if (opts.agent) {
+      args.push('--agent', String(opts.agent));
+    }
+    if (opts.project) {
+      args.push('--project', String(opts.project));
+    }
+    if (opts.settings) {
+      args.push('--settings', String(opts.settings));
+    }
+    if (opts.print_timeout) {
+      args.push('--print-timeout', String(opts.print_timeout));
+    }
+    if (Array.isArray(opts.add_dirs)) {
+      for (const dir of opts.add_dirs) {
+        if (dir) args.push('--add-dir', expandPath(String(dir)));
+      }
+    }
+    if (Array.isArray(opts.extra_args)) {
+      for (const a of opts.extra_args) {
+        if (a !== undefined && a !== null) args.push(String(a));
+      }
+    }
+    args.push('--', prompt);
+
+    return {
+      bin,
+      args,
+      cwd: opts.cwd ? expandPath(String(opts.cwd)) : process.cwd(),
+      env: opts.env && typeof opts.env === 'object' ? opts.env : undefined,
+    };
+  }
+}

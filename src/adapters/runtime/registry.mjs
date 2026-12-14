@@ -1,7 +1,13 @@
+import { AgyCliRuntimeAdapter } from './agy-cli.mjs';
+import { CodexQueueRuntimeAdapter } from './codex-queue.mjs';
+import { GrokCliRuntimeAdapter } from './grok-cli.mjs';
 import { WaitQueueRuntimeAdapter } from './wait-queue.mjs';
 
 const adapters = new Map([
   ['wait-queue', new WaitQueueRuntimeAdapter()],
+  ['agy-cli', new AgyCliRuntimeAdapter()],
+  ['grok-cli', new GrokCliRuntimeAdapter()],
+  ['codex-queue', new CodexQueueRuntimeAdapter()],
 ]);
 
 export function getRuntimeAdapter(name = 'wait-queue') {

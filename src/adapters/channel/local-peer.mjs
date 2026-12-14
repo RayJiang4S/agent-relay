@@ -45,7 +45,7 @@ export async function sendPeerMessage({
 
   const runtimeName = auth.toCfg.runtime || 'wait-queue';
   const runtime = getRuntimeAdapter(runtimeName);
-  const result = await runtime.deliver(toAgent, auth.toCfg, envelope, store);
+  const result = await runtime.deliver(toAgent, auth.toCfg, envelope, store, { awaitCompletion: true });
   store.log(
     `PEER ${fromAgent}->${toAgent} kind=${kind} hop=${hop}/${auth.effectiveMax} thread=${envelope.thread_id} delivered=${result.delivered}`
   );

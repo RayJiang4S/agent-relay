@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { DiscordChannelAdapter, extractReplyContext, groupBindingsByToken, splitPlainChunks } from '../src/adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import { createChannelAdapter, hasChannelAdapter, listChannelAdapters } from '../src/adapters/channel/registry.mjs';
+import { getRuntimeAdapter, listRuntimeAdapters } from '../src/adapters/runtime/registry.mjs';
 import {
   computeDiscordWaveform,
   probeDurationSeconds,
@@ -1317,6 +1318,305 @@ test('CLI reply --async --attach resolves relative paths to absolute and fails f
     );
     assert.equal(missing.status, 2);
     assert.match(missing.stderr, /attachment not found/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('agy-cli runtime invokes agy flags cleanly, persists health telemetry, and surfaces in status --json', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-agy-rt-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const workDir = path.join(tmp, 'sandbox');
+  const captureFile = path.join(tmp, 'captured.json');
+  const mockBin = path.join(tmp, 'mock-agy');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+const fs = require('fs');
+fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }));
+`,
+    { mode: 0o755 }
+  );
+
+  try {
+    assert.ok(listRuntimeAdapters().includes('agy-cli'));
+    const config = {
+      defaults: { max_hops: 3, peer_mesh: true },
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      agents: {
+        chief: { name: 'Chief', runtime: 'wait-queue' },
+        worker: {
+          name: 'Sandboxed Worker',
+          runtime: 'agy-cli',
+          runtime_options: {
+            command: mockBin,
+            cwd: workDir,
+            conversation_id: 'conv-123',
+            sandbox: true,
+            mode: 'accept-edits',
+            output_format: 'json',
+          },
+        },
+      },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(config));
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+    const res = await sendPeerMessage({
+      config,
+      store,
+      fromAgent: 'chief',
+      toAgent: 'worker',
+      kind: 'request',
+      body: 'Summarize policy status',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.delivered, 'executed');
+
+    const captured = JSON.parse(fs.readFileSync(captureFile, 'utf8'));
+    assert.equal(fs.realpathSync(captured.cwd), fs.realpathSync(workDir));
+    assert.equal(captured.argv.includes('-p'), true);
+    assert.equal(captured.argv[captured.argv.indexOf('-r') + 1], 'conv-123');
+    assert.equal(captured.argv.includes('--sandbox'), true);
+    assert.equal(captured.argv[captured.argv.indexOf('--mode') + 1], 'accept-edits');
+    assert.equal(captured.argv[captured.argv.indexOf('--output-format') + 1], 'json');
+    assert.match(captured.argv[captured.argv.length - 1], /Summarize policy status/);
+
+    const statusOut = JSON.parse(
+      execFileSync(process.execPath, [cli, 'status', '--json', '--config', cfgPath], { encoding: 'utf8' })
+    );
+    const workerSt = statusOut.agents.find((a) => a.id === 'worker');
+    assert.equal(workerSt.runtime, 'agy-cli');
+    assert.equal(workerSt.runtime_mode, 'push');
+    assert.equal(workerSt.listener, 'ready');
+    assert.equal(workerSt.alive, true);
+    assert.equal(workerSt.runs_total, 1);
+    assert.equal(workerSt.consecutive_failures, 0);
+    assert.equal(workerSt.last_exit_code, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('grok-cli runtime passes --prompt-file, sandbox, and tool allowlists and cleans up temp prompt file', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-grok-rt-'));
+  const stateDir = path.join(tmp, 'state');
+  const workDir = path.join(tmp, 'sandbox');
+  const captureFile = path.join(tmp, 'captured.json');
+  const mockBin = path.join(tmp, 'mock-grok');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+const fs = require('fs');
+const argv = process.argv.slice(2);
+const pf = argv[argv.indexOf('--prompt-file') + 1];
+const promptText = fs.readFileSync(pf, 'utf8');
+fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv, cwd: process.cwd(), pf, promptText }));
+`,
+    { mode: 0o755 }
+  );
+
+  try {
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const adapter = getRuntimeAdapter('grok-cli');
+    const agentCfg = {
+      name: 'Grok Worker',
+      runtime: 'grok-cli',
+      runtime_options: {
+        command: mockBin,
+        cwd: workDir,
+        session_id: 'sess-grok-9',
+        sandbox: 'enabled',
+        tools: ['Read', 'Grep'],
+        disallowed_tools: ['Bash'],
+      },
+    };
+    const env = createEnvelope({
+      channel: 'discord:#shared',
+      source_type: 'human',
+      sender: { id: 'u1', name: 'Alice', role: 'partner' },
+      target: 'grok-worker',
+      content: 'Check status',
+    });
+    const res = await adapter.deliver('grok-worker', agentCfg, env, store, { awaitCompletion: true });
+    assert.equal(res.delivered, 'executed');
+
+    const captured = JSON.parse(fs.readFileSync(captureFile, 'utf8'));
+    assert.equal(fs.realpathSync(captured.cwd), fs.realpathSync(workDir));
+    assert.equal(captured.argv[captured.argv.indexOf('-r') + 1], 'sess-grok-9');
+    assert.equal(captured.argv[captured.argv.indexOf('--sandbox') + 1], 'enabled');
+    assert.equal(captured.argv.filter((a) => a === '--tools').length, 2);
+    assert.equal(captured.argv[captured.argv.indexOf('--disallowed-tools') + 1], 'Bash');
+    assert.match(captured.promptText, /Check status/);
+    // Temp prompt file must be deleted after execution
+    assert.equal(fs.existsSync(captured.pf), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('codex-queue runtime passes --thread, --message, --resume, --cd and rejects missing thread', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-codex-rt-'));
+  const stateDir = path.join(tmp, 'state');
+  const workDir = path.join(tmp, 'sandbox');
+  const captureFile = path.join(tmp, 'captured.json');
+  const mockBin = path.join(tmp, 'mock-codex');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+const fs = require('fs');
+fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }));
+`,
+    { mode: 0o755 }
+  );
+
+  try {
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const adapter = getRuntimeAdapter('codex-queue');
+    const env = createEnvelope({
+      channel: 'peer:chief->codex',
+      source_type: 'agent',
+      sender: { id: 'chief', name: 'Chief', role: 'agent' },
+      target: 'codex-worker',
+      content: 'Run verification',
+    });
+
+    await assert.rejects(
+      () => adapter.deliver('codex-worker', { runtime: 'codex-queue', runtime_options: { command: mockBin } }, env, store, { awaitCompletion: true }),
+      /requires runtime_options\.thread/
+    );
+
+    const res = await adapter.deliver(
+      'codex-worker',
+      {
+        runtime: 'codex-queue',
+        runtime_options: { command: mockBin, thread: 'thread-abc', cd: workDir, profile: 'strict' },
+      },
+      env,
+      store,
+      { awaitCompletion: true }
+    );
+    assert.equal(res.delivered, 'executed');
+    const captured = JSON.parse(fs.readFileSync(captureFile, 'utf8'));
+    assert.equal(captured.argv[0], 'queue');
+    assert.equal(captured.argv[captured.argv.indexOf('--thread') + 1], 'thread-abc');
+    assert.equal(captured.argv.includes('--resume'), true);
+    assert.equal(captured.argv[captured.argv.indexOf('--profile') + 1], 'strict');
+    assert.match(captured.argv[captured.argv.indexOf('--message') + 1], /Run verification/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('PushRuntimeAdapter serializes concurrent deliveries without overlap, tracks failures/recovery, and is skipped by Watchdog', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-push-serial-'));
+  const stateDir = path.join(tmp, 'state');
+  const activeFile = path.join(tmp, 'active_count');
+  const failFlag = path.join(tmp, 'should_fail');
+  const logFile = path.join(tmp, 'runs.log');
+  const mockBin = path.join(tmp, 'mock-cli');
+  fs.writeFileSync(activeFile, '0');
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+const fs = require('fs');
+const activeFile = ${JSON.stringify(activeFile)};
+const failFlag = ${JSON.stringify(failFlag)};
+const logFile = ${JSON.stringify(logFile)};
+const cur = Number(fs.readFileSync(activeFile, 'utf8')) + 1;
+fs.writeFileSync(activeFile, String(cur));
+fs.appendFileSync(logFile, JSON.stringify({ concurrency: cur, prompt: process.argv[process.argv.length - 1] }) + '\\n');
+setTimeout(() => {
+  const after = Number(fs.readFileSync(activeFile, 'utf8')) - 1;
+  fs.writeFileSync(activeFile, String(after));
+  if (fs.existsSync(failFlag)) {
+    process.stderr.write('simulated cli failure');
+    process.exit(3);
+  }
+  process.exit(0);
+}, 70);
+`,
+    { mode: 0o755 }
+  );
+
+  try {
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const adapter = getRuntimeAdapter('agy-cli');
+    const agentCfg = {
+      name: 'Serial Push',
+      runtime: 'agy-cli',
+      runtime_options: { command: mockBin, debounce_ms: 40 },
+    };
+
+    // Fire 3 rapid non-blocking deliveries concurrently
+    const mkEnv = (txt, id) => createEnvelope({
+      channel: 'discord:#test',
+      source_type: 'human',
+      sender: { id: 'u1', name: 'User', role: 'owner' },
+      target: 'serial-push',
+      msg_id: id,
+      content: txt,
+    });
+    const d1 = await adapter.deliver('serial-push', agentCfg, mkEnv('msg-one', '1'), store, { awaitCompletion: false });
+    const d2 = await adapter.deliver('serial-push', agentCfg, mkEnv('msg-two', '2'), store, { awaitCompletion: false });
+    const d3 = await adapter.deliver('serial-push', agentCfg, mkEnv('msg-three', '3'), store, { awaitCompletion: false });
+    assert.equal(d1.delivered, 'dispatched');
+    assert.equal(d2.delivered, 'queued');
+    assert.equal(d3.delivered, 'queued');
+
+    // Wait for background worker to drain everything
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const st = adapter.getStatus('serial-push', agentCfg, store);
+      if (st.mode === 'ready' && st.runs_total >= 1 && store.peekCount('serial-push') === 0) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    const runs = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    for (const r of runs) {
+      assert.equal(r.concurrency, 1, 'push worker must never run concurrently for same agent');
+    }
+    const allPrompts = runs.map((r) => r.prompt).join('\n');
+    assert.match(allPrompts, /msg-one/);
+    assert.match(allPrompts, /msg-two/);
+    assert.match(allPrompts, /msg-three/);
+
+    // Watchdog never alerts on push-mode agents
+    const alerts = [];
+    const wd = new ListenerDropWatchdog({
+      config: {
+        agents: { 'serial-push': agentCfg },
+        watchdog: { enabled: true, offline_grace_ms: 1 },
+      },
+      store,
+      onAlert: async (ids) => alerts.push(ids),
+    });
+    await wd.tick(Date.now());
+    await wd.tick(Date.now() + 10_000);
+    assert.equal(alerts.length, 0);
+
+    // Failure increments consecutive_failures -> degraded(1); subsequent success resets to ready
+    fs.writeFileSync(failFlag, '1');
+    await assert.rejects(
+      () => adapter.deliver('serial-push', agentCfg, mkEnv('fail-case', '4'), store, { awaitCompletion: true }),
+      /simulated cli failure/
+    );
+    const degraded = adapter.getStatus('serial-push', agentCfg, store);
+    assert.equal(degraded.mode, 'degraded(1)');
+    assert.equal(degraded.consecutive_failures, 1);
+    assert.match(degraded.last_error, /simulated cli failure/);
+
+    fs.unlinkSync(failFlag);
+    await adapter.deliver('serial-push', agentCfg, mkEnv('recover-case', '5'), store, { awaitCompletion: true });
+    const recovered = adapter.getStatus('serial-push', agentCfg, store);
+    assert.equal(recovered.mode, 'ready');
+    assert.equal(recovered.consecutive_failures, 0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

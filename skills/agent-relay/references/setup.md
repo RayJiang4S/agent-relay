@@ -66,4 +66,13 @@ When handing the activation prompt to the user to paste into another project, **
 Please follow the global `agent-relay` skill to arm your own background `agent-relay wait` listener (processing any queued messages if present), and notify all other standing leads in this project via native `send_message` to arm theirs too.
 ```
 
-Verify live status anytime with `agent-relay status`.
+Verify live status anytime with `agent-relay status` (or `agent-relay status --json`).
+
+## 6. Optional: Headless Push Runtimes (`agy-cli` / `grok-cli` / `codex-queue`)
+
+For isolated background worker agents (running in sandboxed directories with no GUI window), set `"runtime"` in `~/.config/agent-relay/config.json` and configure `"runtime_options"`:
+- **`agy-cli`**: `{ "cwd": "/path/to/sandbox", "conversation_id": "<id>", "sandbox": true, "mode": "accept-edits" }` (omitting `conversation_id` passes `-c` unless `continue: false`).
+- **`grok-cli`**: `{ "cwd": "/path/to/sandbox", "session_id": "<id>", "sandbox": "enabled", "tools": ["Read", "Grep"], "system_prompt_file": "/path/to/prompt.md" }` (passes message via temp `--prompt-file` and cleans up automatically).
+- **`codex-queue`**: `{ "thread": "<thread_uuid_or_name>", "cd": "/path/to/sandbox", "resume": true }`.
+
+Push runtimes serialize deliveries per agent via an exclusive lockfile, skip Watchdog offline-drop alerts, and report `runs_total`, `consecutive_failures`, `last_run_at`, `last_duration_ms`, and `last_error` in `agent-relay status --json`.

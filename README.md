@@ -25,7 +25,7 @@ Most existing bridges either:
 ```text
   [Channel Adapters]                   [Core Engine]                    [Runtime / Voice Adapters]
   ├─ local-peer  (built-in) ──┐   • Envelope v1 & Policy Gate     ┌──► wait-queue  (Antigravity Desktop)
-  ├─ discord     (optional) ──┼─► • Per-Sender Debounce Queue     ├──► codex-queue / cli-resume (roadmap)
+  ├─ discord     (optional) ──┼─► • Per-Sender Debounce Queue     ├──► agy-cli / grok-cli / codex-queue (Push)
   └─ telegram / slack (ext) ──┘   • Anti-Loop Hop Guard (max=3)   └──► voice-router (Gemini TTS ⇄ edge-tts)
 ```
 

@@ -6,7 +6,7 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
     super('agy-cli');
   }
 
-  async buildCommand({ agentCfg, prompt }) {
+  async buildCommand({ agentCfg, prompt, prevState }) {
     const opts = agentCfg?.runtime_options || {};
     const bin = opts.command ? expandPath(String(opts.command)) : 'agy';
     const args = ['-p'];
@@ -14,7 +14,11 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
     if (opts.conversation_id) {
       args.push('-r', String(opts.conversation_id));
     } else if (opts.continue !== false) {
-      args.push('-c');
+      if (prevState?.session_id) {
+        args.push('-r', String(prevState.session_id));
+      } else if (Number(prevState?.runs_total || 0) > 0 && prevState?.last_exit_code === 0) {
+        args.push('-c');
+      }
     }
     if (opts.output_format) {
       args.push('--output-format', String(opts.output_format));

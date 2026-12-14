@@ -72,8 +72,14 @@ Verify live status anytime with `agent-relay status` (or `agent-relay status --j
 ## 6. Optional: Headless Push Runtimes (`agy-cli` / `grok-cli` / `codex-queue`)
 
 For isolated background worker agents (running in sandboxed directories with no GUI window), set `"runtime"` in `~/.config/agent-relay/config.json` and configure `"runtime_options"`:
-- **`agy-cli`**: `{ "cwd": "/path/to/sandbox", "conversation_id": "<id>", "sandbox": true, "mode": "accept-edits" }` (omitting `conversation_id` passes `-c` unless `continue: false`).
+- **`agy-cli`**: `{ "cwd": "/path/to/sandbox", "sandbox": true, "mode": "auto", "output_format": "json", "system_prompt_file": "/path/to/sandbox/RULES.md", "auto_reply": true }` (omitting `conversation_id` starts clean on first run, captures `session_id` from JSON output, and resumes via `-r` automatically; supports `add_dirs` for channel-scoped voice/image attachments).
 - **`grok-cli`**: `{ "cwd": "/path/to/sandbox", "session_id": "<id>", "sandbox": "enabled", "tools": ["Read", "Grep"], "system_prompt_file": "/path/to/prompt.md" }` (passes message via temp `--prompt-file` and cleans up automatically).
 - **`codex-queue`**: `{ "thread": "<thread_uuid_or_name>", "cd": "/path/to/sandbox", "resume": true }`.
+
+### Restricted / Shared Clones Best Practice
+Primary leads run as interactive `wait-queue` sessions inside their main project. Restricted or shared clones (such as family or read-only guest views) MUST NOT run as `wait-queue` conversations inside the primary project — isolate them as headless push workers:
+1. Create a dedicated projection directory (`cwd`) containing only explicitly allowed read-only snapshots/rules.
+2. Enable `sandbox: true`, set `system_prompt_file`, and scope `add_dirs` strictly to the channel's own attachment directory (e.g. `/tmp/agent-relay-attachments/<channel_id>`) when multimodal voice/image reading is needed.
+3. Enable `auto_reply: true` so the daemon delivers outbound Discord text and custom TTS voice replies (`input_mode=voice`) without giving the sandboxed worker host write access.
 
 Push runtimes serialize deliveries per agent via an exclusive lockfile, skip Watchdog offline-drop alerts, and report `runs_total`, `consecutive_failures`, `last_run_at`, `last_duration_ms`, and `last_error` in `agent-relay status --json`.

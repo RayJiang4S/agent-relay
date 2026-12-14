@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { expandPath } from '../../core/config.mjs';
 import { formatInboundBatch } from '../../core/envelope.mjs';
 import { isPidAlive } from '../../core/proc.mjs';
 import { RuntimeAdapter } from '../interfaces.mjs';
@@ -9,9 +10,94 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function appendTail(cur, chunk, maxBytes = 4096) {
+function appendTail(cur, chunk, maxBytes = 65536) {
   const next = cur + String(chunk || '');
   return next.length > maxBytes ? next.slice(next.length - maxBytes) : next;
+}
+
+function tryParseJsonObject(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractTextField(obj) {
+  for (const key of ['result', 'response', 'text', 'output', 'message']) {
+    if (typeof obj[key] === 'string' && obj[key].trim()) {
+      return obj[key].trim();
+    }
+  }
+  if (typeof obj.content === 'string' && obj.content.trim()) {
+    return obj.content.trim();
+  }
+  if (Array.isArray(obj.content)) {
+    const joined = obj.content
+      .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
+      .map((part) => part.text)
+      .join('')
+      .trim();
+    if (joined) return joined;
+  }
+  return '';
+}
+
+function extractSessionId(obj) {
+  for (const key of ['session_id', 'conversation_id', 'conversationId', 'sessionId']) {
+    if (typeof obj[key] === 'string' && obj[key].trim()) {
+      return obj[key].trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * Extract reply text and resume session ID from a headless CLI stdout payload.
+ */
+export function extractPushResult(stdout, outputFormat = '') {
+  const trimmed = String(stdout || '').trim();
+  if (!trimmed) return { replyText: '', sessionId: '' };
+
+  if (outputFormat === 'json' || trimmed.startsWith('{')) {
+    let obj = tryParseJsonObject(trimmed);
+    if (!obj) {
+      const lines = trimmed.split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim();
+        if (line.startsWith('{')) {
+          obj = tryParseJsonObject(line);
+          if (obj) break;
+        }
+      }
+    }
+    if (obj) {
+      return {
+        replyText: extractTextField(obj),
+        sessionId: extractSessionId(obj),
+      };
+    }
+  }
+
+  return { replyText: trimmed, sessionId: '' };
+}
+
+function buildSystemPromptPrefix(agentCfg) {
+  const opts = agentCfg?.runtime_options || {};
+  const parts = [];
+  if (opts.system_prompt_file) {
+    const p = expandPath(String(opts.system_prompt_file));
+    if (fs.existsSync(p)) {
+      const content = fs.readFileSync(p, 'utf8').trim();
+      if (content) parts.push(content);
+    }
+  }
+  if (opts.system_prompt_prefix) {
+    const prefix = String(opts.system_prompt_prefix).trim();
+    if (prefix) parts.push(prefix);
+  }
+  return parts.join('\n\n');
 }
 
 function healthSummary(st) {
@@ -40,6 +126,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
   constructor(name) {
     super(name, 'push');
     this._activeWorkers = new Set();
+    this._onReplyByAgent = new Map();
   }
 
   getStatus(agentId, _agentCfg, store) {
@@ -72,9 +159,13 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
 
   async deliver(agentId, agentCfg, envelope, store, opts = {}) {
     store.enqueue(agentId, envelope);
+    if (typeof opts.onReply === 'function') {
+      this._onReplyByAgent.set(agentId, opts.onReply);
+    }
+    const effectiveOnReply = typeof opts.onReply === 'function' ? opts.onReply : this._onReplyByAgent.get(agentId);
 
     if (opts.awaitCompletion) {
-      await this._drainWithLock(agentId, agentCfg, store, { debounceMs: 0, throwOnError: true });
+      await this._drainWithLock(agentId, agentCfg, store, { debounceMs: 0, throwOnError: true, onReply: effectiveOnReply });
       return {
         delivered: 'executed',
         status: this.getStatus(agentId, agentCfg, store),
@@ -88,25 +179,29 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
       };
     }
 
-    this._launchBackgroundWorker(agentId, agentCfg, store);
+    this._launchBackgroundWorker(agentId, agentCfg, store, effectiveOnReply);
     return {
       delivered: 'dispatched',
       status: this.getStatus(agentId, agentCfg, store),
     };
   }
 
-  _launchBackgroundWorker(agentId, agentCfg, store) {
+  _launchBackgroundWorker(agentId, agentCfg, store, onReply) {
     if (this._activeWorkers.has(agentId)) return;
     this._activeWorkers.add(agentId);
     const debounceMs = Number(agentCfg?.runtime_options?.debounce_ms ?? 250);
-    this._drainWithLock(agentId, agentCfg, store, { debounceMs, throwOnError: false })
+    this._drainWithLock(agentId, agentCfg, store, {
+      debounceMs,
+      throwOnError: false,
+      onReply: typeof onReply === 'function' ? onReply : this._onReplyByAgent.get(agentId),
+    })
       .catch((err) => {
         store.log(`PUSH_WORKER_ERR agent=${agentId} runtime=${this.name} ${err?.message || err}`);
       })
       .finally(() => {
         this._activeWorkers.delete(agentId);
         if (store.peekCount(agentId) > 0) {
-          setImmediate(() => this._launchBackgroundWorker(agentId, agentCfg, store));
+          setImmediate(() => this._launchBackgroundWorker(agentId, agentCfg, store, this._onReplyByAgent.get(agentId)));
         }
       });
   }
@@ -156,7 +251,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     }
   }
 
-  async _drainWithLock(agentId, agentCfg, store, { debounceMs = 0, throwOnError = false } = {}) {
+  async _drainWithLock(agentId, agentCfg, store, { debounceMs = 0, throwOnError = false, onReply = null } = {}) {
     const release = await this._acquireRunLock(agentId, store);
     let firstRound = true;
     try {
@@ -168,14 +263,16 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
         const items = store.drain(agentId);
         if (items.length === 0) break;
 
-        const prompt = formatInboundBatch(items);
+        const batchText = formatInboundBatch(items);
+        const sysPrefix = buildSystemPromptPrefix(agentCfg);
+        const prompt = sysPrefix ? `${sysPrefix}\n\n${batchText}` : batchText;
         const startedAt = Date.now();
         const prev = store.readListenerState(agentId) || {};
         let spec = null;
         let recordedResult = false;
 
         try {
-          spec = await this.buildCommand({ agentId, agentCfg, prompt, items, store });
+          spec = await this.buildCommand({ agentId, agentCfg, prompt, items, store, prevState: prev });
           const timeoutMs = Number(agentCfg?.runtime_options?.timeout_ms ?? 300_000);
           const res = await this._execCommand(spec, {
             timeoutMs,
@@ -200,6 +297,11 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
                 ? `timeout(${timeoutMs}ms)`
                 : (res.stderr.trim() || res.stdout.trim() || `exit_code=${res.code}`).split(/\r?\n/).slice(-1)[0].slice(0, 200));
 
+          const parsed = ok
+            ? extractPushResult(res.stdout, agentCfg?.runtime_options?.output_format)
+            : { replyText: '', sessionId: '' };
+          const nextSessionId = parsed.sessionId || prev.session_id || '';
+
           store.writeListenerState(agentId, {
             ...prev,
             mode: 'push',
@@ -211,12 +313,33 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
             runs_total: Number(prev.runs_total || 0) + 1,
             consecutive_failures: ok ? 0 : Number(prev.consecutive_failures || 0) + 1,
             last_error: errMsg,
+            ...(nextSessionId ? { session_id: nextSessionId } : {}),
             updated_at: finishedAt,
           });
           recordedResult = true;
 
           if (ok) {
             store.log(`PUSH_OK agent=${agentId} runtime=${this.name} items=${items.length} dur=${durationMs}ms`);
+            const effectiveOnReply = typeof onReply === 'function' ? onReply : this._onReplyByAgent.get(agentId);
+            if (
+              agentCfg?.runtime_options?.auto_reply === true &&
+              parsed.replyText &&
+              parsed.replyText !== 'NO_REPLY' &&
+              typeof effectiveOnReply === 'function'
+            ) {
+              try {
+                await effectiveOnReply({
+                  agentId,
+                  agentCfg,
+                  items,
+                  replyText: parsed.replyText,
+                  sessionId: nextSessionId,
+                  store,
+                });
+              } catch (replyErr) {
+                store.log(`PUSH_AUTOREPLY_ERR agent=${agentId} ${replyErr?.message || replyErr}`);
+              }
+            }
           } else {
             store.log(`PUSH_ERROR agent=${agentId} runtime=${this.name} code=${res.code} dur=${durationMs}ms err=${errMsg}`);
             if (throwOnError) {
@@ -238,6 +361,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
               runs_total: Number(curPrev.runs_total || 0) + 1,
               consecutive_failures: Number(curPrev.consecutive_failures || 0) + 1,
               last_error: String(err?.message || err).slice(0, 200),
+              ...(curPrev.session_id ? { session_id: curPrev.session_id } : {}),
               updated_at: finishedAt,
             });
             store.log(`PUSH_ERROR agent=${agentId} runtime=${this.name} ${err?.message || err}`);
@@ -277,8 +401,8 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
         }, 2000);
       }, timeoutMs);
 
-      child.stdout?.on('data', (chunk) => { stdout = appendTail(stdout, chunk); });
-      child.stderr?.on('data', (chunk) => { stderr = appendTail(stderr, chunk); });
+      child.stdout?.on('data', (chunk) => { stdout = appendTail(stdout, chunk, 65536); });
+      child.stderr?.on('data', (chunk) => { stderr = appendTail(stderr, chunk, 8192); });
 
       child.on('error', (err) => {
         clearTimeout(timer);

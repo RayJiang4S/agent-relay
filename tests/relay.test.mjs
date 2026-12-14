@@ -18,6 +18,7 @@ import {
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import { createChannelAdapter, hasChannelAdapter, listChannelAdapters } from '../src/adapters/channel/registry.mjs';
 import { getRuntimeAdapter, listRuntimeAdapters } from '../src/adapters/runtime/registry.mjs';
+import { extractPushResult } from '../src/adapters/runtime/push-runner.mjs';
 import {
   computeDiscordWaveform,
   probeDurationSeconds,
@@ -1826,6 +1827,142 @@ test('DiscordChannelAdapter createChannel resolves category by name, sets 64-bit
     if (prevToken === undefined) delete process.env.TEST_PROVISION_TOKEN;
     else process.env.TEST_PROVISION_TOKEN = prevToken;
     server.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('agy-cli runtime omits -c on cold start, captures session_id from JSON output, and resumes via -r on subsequent turns', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-agy-coldstart-'));
+  const stateDir = path.join(tmp, 'state');
+  const workDir = path.join(tmp, 'sandbox');
+  const mockBin = path.join(tmp, 'mock-agy-cold.mjs');
+  const captureLog = path.join(tmp, 'calls.jsonl');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }) + '\\n');
+console.log(JSON.stringify({ session_id: 'sess-42', result: 'Cold start reply ok' }));
+`,
+    { mode: 0o755 }
+  );
+
+  try {
+    const adapter = getRuntimeAdapter('agy-cli');
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const agentCfg = {
+      name: 'Sandboxed Viewer',
+      runtime: 'agy-cli',
+      runtime_options: {
+        command: mockBin,
+        cwd: workDir,
+        sandbox: true,
+        output_format: 'json',
+      },
+    };
+    const mkEnv = (id, body) =>
+      createEnvelope({
+        id,
+        thread: id,
+        channel: 'discord:#shared-room',
+        source_type: 'human',
+        sender: { id: 'u1', name: 'Member', role: 'partner' },
+        target: 'viewer',
+        kind: 'request',
+        body,
+      });
+
+    await adapter.deliver('viewer', agentCfg, mkEnv('turn-1', 'First question'), store, { awaitCompletion: true });
+    const stAfterFirst = store.readListenerState('viewer');
+    assert.equal(stAfterFirst.session_id, 'sess-42');
+
+    await adapter.deliver('viewer', agentCfg, mkEnv('turn-2', 'Follow-up question'), store, { awaitCompletion: true });
+
+    const calls = fs
+      .readFileSync(captureLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].argv.includes('-c'), false);
+    assert.equal(calls[0].argv.includes('-r'), false);
+    assert.equal(calls[1].argv.includes('-r'), true);
+    assert.equal(calls[1].argv[calls[1].argv.indexOf('-r') + 1], 'sess-42');
+    assert.equal(calls[1].argv.includes('-c'), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('PushRuntimeAdapter prepends system_prompt_file and invokes onReply with voice-mirroring context when auto_reply is enabled', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-push-autoreply-'));
+  const stateDir = path.join(tmp, 'state');
+  const workDir = path.join(tmp, 'sandbox');
+  const rulesFile = path.join(workDir, 'RULES.md');
+  const mockBin = path.join(tmp, 'mock-agy-reply.mjs');
+  const promptCapture = path.join(tmp, 'captured-prompt.txt');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(rulesFile, 'READ-ONLY POLICY: Answer balance summary only. Never access spending bills.');
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(promptCapture)}, process.argv[process.argv.length - 1]);
+console.log(JSON.stringify({ session_id: 'sess-voice-1', result: 'Summary: everything is balanced.' }));
+`,
+    { mode: 0o755 }
+  );
+
+  try {
+    const adapter = getRuntimeAdapter('agy-cli');
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const agentCfg = {
+      name: 'Voice Clone',
+      runtime: 'agy-cli',
+      runtime_options: {
+        command: mockBin,
+        cwd: workDir,
+        sandbox: true,
+        output_format: 'json',
+        system_prompt_file: rulesFile,
+        auto_reply: true,
+      },
+    };
+    const env = createEnvelope({
+      msg_id: 'voice-msg-1',
+      thread_id: 'voice-msg-1',
+      channel: 'discord:#shared-room',
+      source_type: 'human',
+      sender: { id: 'u2', name: 'Partner', role: 'partner' },
+      target: 'voice-clone',
+      kind: 'request',
+      content: '[voice message: /tmp/att/sample.ogg]',
+      attachments: ['/tmp/att/sample.ogg'],
+      meta: { input_mode: 'voice', discord_channel_id: 'ch_room' },
+    });
+
+    let capturedReply = null;
+    await adapter.deliver('voice-clone', agentCfg, env, store, {
+      awaitCompletion: true,
+      onReply: async (payload) => {
+        capturedReply = payload;
+      },
+    });
+
+    const sentPrompt = fs.readFileSync(promptCapture, 'utf8');
+    assert.match(sentPrompt, /^READ-ONLY POLICY: Answer balance summary only\./);
+    assert.match(sentPrompt, /channel=discord:#shared-room/);
+    assert.match(sentPrompt, /input_mode=voice/);
+    assert.ok(capturedReply);
+    assert.equal(capturedReply.replyText, 'Summary: everything is balanced.');
+    assert.equal(capturedReply.sessionId, 'sess-voice-1');
+    assert.equal(capturedReply.items[0].meta.input_mode, 'voice');
+    assert.equal(capturedReply.items[0].meta.discord_channel_id, 'ch_room');
+
+    const extractedFallback = extractPushResult('{"response":"Plain field"}\n', 'json');
+    assert.equal(extractedFallback.replyText, 'Plain field');
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

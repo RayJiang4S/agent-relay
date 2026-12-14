@@ -458,10 +458,44 @@ async function cmdDaemon(flags) {
   store.pruneOldAttachments();
   pruneTimer = setInterval(() => store.pruneOldAttachments(), 12 * 60 * 60 * 1000);
 
+  let triggerOutbox = () => {};
+
   const deliver = async (envelope, liveCfg = config) => {
     const targetCfg = liveCfg.agents?.[envelope.target] || { runtime: 'wait-queue' };
     const runtime = getRuntimeAdapter(targetCfg.runtime || 'wait-queue');
-    return runtime.deliver(envelope.target, targetCfg, envelope, store, { awaitCompletion: false });
+    const onReply = async ({ agentId, agentCfg, items, replyText }) => {
+      const lastHuman = [...(items || [])]
+        .reverse()
+        .find((it) => it && it.source_type === 'human' && String(it.channel || '').startsWith('discord:'));
+      if (!lastHuman) return;
+      let latestCfg = liveCfg;
+      try { latestCfg = loadConfig(config.configPath); } catch {}
+      const bindings = Array.isArray(latestCfg.channels?.discord?.bindings) ? latestCfg.channels.discord.bindings : [];
+      const matched =
+        bindings.find(
+          (b) => b && b.enabled !== false && String(b.agent) === String(agentId) && String(b.label || '') === String(lastHuman.channel)
+        ) ||
+        bindings.find((b) => b && b.enabled !== false && String(b.agent) === String(agentId));
+      const voice = Boolean(agentCfg?.runtime_options?.reply_voice || lastHuman.meta?.input_mode === 'voice');
+      const channelId = lastHuman.meta?.discord_channel_id
+        ? String(lastHuman.meta.discord_channel_id)
+        : matched?.channel_id
+          ? String(matched.channel_id)
+          : '';
+      const replyTo = lastHuman.id && lastHuman.id !== '-' ? String(lastHuman.id) : '';
+      const job = store.enqueueOutbox({
+        channel: 'discord',
+        agent: agentId,
+        channelId,
+        body: replyText,
+        replyTo,
+        voice,
+        withText: Boolean(agentCfg?.runtime_options?.reply_with_text),
+      });
+      store.log(`PUSH_AUTOREPLY_ENQUEUED id=${job.id} agent=${agentId} voice=${voice} chars=${replyText.length}`);
+      triggerOutbox();
+    };
+    return runtime.deliver(envelope.target, targetCfg, envelope, store, { awaitCompletion: false, onReply });
   };
 
   store.writeDaemonState({ pid: process.pid, started_at: Date.now() });
@@ -530,7 +564,7 @@ async function cmdDaemon(flags) {
     }
   };
   let outboxBusy = false;
-  const triggerOutbox = () => {
+  triggerOutbox = () => {
     if (outboxBusy) return;
     outboxBusy = true;
     processOutbox()

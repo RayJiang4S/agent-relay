@@ -24,6 +24,7 @@ const BOOLEAN_FLAGS = new Set([
   'json',
   'replace',
   'embed',
+  'private',
   'voice',
   'with-text',
   'async',
@@ -106,6 +107,7 @@ Usage:
   agent-relay wait <agent_id> [--replace] [--config <path>]
   agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
   agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--attach <path>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
+  agent-relay discord <guilds|channels|create-channel|grant-channel> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--type text|voice|category] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--channel-id <id>] [--topic "<text>"] [--json]
   agent-relay format-stdin
 `);
 }
@@ -758,11 +760,155 @@ async function cmdReply(flags) {
   return 0;
 }
 
-const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply']);
+function collectListFlag(flags, ...keys) {
+  const out = [];
+  for (const key of keys) {
+    const raw = flags[key];
+    if (raw === undefined) continue;
+    const arr = Array.isArray(raw) ? raw : [raw];
+    for (const item of arr) {
+      for (const part of String(item).split(',')) {
+        const trimmed = part.trim();
+        if (trimmed) out.push(trimmed);
+      }
+    }
+  }
+  return out;
+}
+
+function resolveDiscordChannelType(rawType) {
+  if (rawType === undefined || rawType === '') return 0;
+  const s = String(rawType).trim().toLowerCase();
+  if (s === 'text') return 0;
+  if (s === 'voice') return 2;
+  if (s === 'category') return 4;
+  if (/^\d+$/.test(s)) return Number(s);
+  throw new Error(`Invalid Discord channel --type: ${rawType} (expected text, voice, category, or integer)`);
+}
+
+async function cmdDiscord(positionals, flags) {
+  const [action, ...rest] = positionals;
+  if (!action) {
+    console.error('discord requires an action: guilds, channels, create-channel, or grant-channel');
+    return 2;
+  }
+
+  const cfgPath = flags.config || resolveConfigPath();
+  const config =
+    flags.config || fs.existsSync(cfgPath)
+      ? loadConfig(cfgPath)
+      : { users: {}, agents: {}, channels: { discord: { bindings: [] } } };
+  const adapter = createChannelAdapter('discord');
+  const common = {
+    config,
+    tokenRef: flags['token-ref'] || '',
+    agent: flags.agent || '',
+    ...(flags['api-base'] ? { apiBase: flags['api-base'] } : {}),
+  };
+
+  if (action === 'guilds') {
+    const guilds = await adapter.listGuilds(common);
+    if (flags.json) {
+      console.log(JSON.stringify(guilds, null, 2));
+      return 0;
+    }
+    if (!Array.isArray(guilds) || guilds.length === 0) {
+      console.log('(no guilds)');
+      return 0;
+    }
+    for (const g of guilds) {
+      console.log(`${g.id}\t${g.name}`);
+    }
+    return 0;
+  }
+
+  if (action === 'channels') {
+    const res = await adapter.listChannels({ ...common, guildId: flags.guild || '' });
+    if (flags.json) {
+      console.log(JSON.stringify({ guild_id: res.guildId, channels: res.channels }, null, 2));
+      return 0;
+    }
+    const sorted = [...res.channels].sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+    console.log(`guild=${res.guildId} count=${sorted.length}`);
+    for (const ch of sorted) {
+      console.log(`${ch.id}\ttype=${ch.type}\tparent=${ch.parent_id || '-'}\t${ch.name}`);
+    }
+    return 0;
+  }
+
+  const resolveUsers = (items) =>
+    items.map((u) => (/^\d+$/.test(u) ? u : config.users?.[u]?.discord_id ? String(config.users[u].discord_id) : u));
+
+  if (action === 'create-channel') {
+    const name = flags.name || rest[0] || '';
+    if (!name) {
+      console.error('discord create-channel requires --name <channel_name>');
+      return 2;
+    }
+    const type = resolveDiscordChannelType(flags.type);
+    const allowUsers = resolveUsers(collectListFlag(flags, 'allow-user', 'allow-users'));
+    const allowRoles = collectListFlag(flags, 'allow-role', 'allow-roles');
+    const res = await adapter.createChannel({
+      ...common,
+      guildId: flags.guild || '',
+      name,
+      type,
+      parentId: flags['parent-id'] || '',
+      category: flags.category || '',
+      topic: flags.topic || '',
+      isPrivate: Boolean(flags.private),
+      allowUsers,
+      allowRoles,
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return 0;
+    }
+    console.log(
+      `${res.created ? 'created' : 'existing'} guild=${res.guildId} channel_id=${res.channel?.id || ''} name=${res.channel?.name || name} type=${res.channel?.type ?? type} parent=${res.channel?.parent_id || '-'} private=${Boolean(flags.private)} overwrites=${res.overwrites.length}`
+    );
+    return 0;
+  }
+
+  if (action === 'grant-channel') {
+    const channelId = flags['channel-id'] || rest[0] || '';
+    if (!channelId) {
+      console.error('discord grant-channel requires --channel-id <id>');
+      return 2;
+    }
+    const allowUsers = resolveUsers(collectListFlag(flags, 'allow-user', 'allow-users'));
+    const allowRoles = collectListFlag(flags, 'allow-role', 'allow-roles');
+    if (allowUsers.length === 0 && allowRoles.length === 0) {
+      console.error('discord grant-channel requires at least one --allow-user or --allow-role');
+      return 2;
+    }
+    const res = await adapter.grantChannelAccess({
+      ...common,
+      guildId: flags.guild || '',
+      channelId,
+      allowUsers,
+      allowRoles,
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return 0;
+    }
+    console.log(`granted channel_id=${res.channelId} updates=${res.updated.length}`);
+    return 0;
+  }
+
+  console.error(`unknown discord action: ${action} (expected guilds, channels, create-channel, or grant-channel)`);
+  return 2;
+}
+
+const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply', 'discord']);
 
 async function ensureEnvProxyForNetwork(sub, flags) {
   if (!NETWORK_SUBCOMMANDS.has(sub)) return;
   if (sub === 'reply' && flags.async) return;
+  if (flags['api-base'] && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(String(flags['api-base']))) {
+    return;
+  }
   if (process.env.NODE_USE_ENV_PROXY === '1' || process.execArgv.includes('--use-env-proxy')) return;
   const hasProxy = Boolean(
     process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy
@@ -834,6 +980,7 @@ async function main() {
   if (sub === 'wait') return cmdWait(positionals, flags);
   if (sub === 'send') return cmdSend(flags);
   if (sub === 'reply') return cmdReply(flags);
+  if (sub === 'discord') return cmdDiscord(positionals, flags);
 
   console.error(`unknown subcommand: ${sub}`);
   usage();

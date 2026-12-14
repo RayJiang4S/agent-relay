@@ -13,6 +13,94 @@ const INTENTS = (1 << 0) | (1 << 9) | (1 << 15); // GUILDS | GUILD_MESSAGES | ME
 const DISCORD_VOICE_FLAG = 1 << 13; // 8192
 const USER_AGENT = 'AgentRelay/0.1';
 const RETRYABLE_HTTP = new Set([429, 500, 502, 503, 504]);
+
+// 64-bit Discord permission flags (BigInt required because SEND_VOICE_MESSAGES exceeds 32 bits)
+export const DISCORD_PERM_VIEW_CHANNEL = 1n << 10n;
+export const DISCORD_PERM_MEMBER_DEFAULT =
+  (1n << 6n) |   // ADD_REACTIONS
+  (1n << 10n) |  // VIEW_CHANNEL
+  (1n << 11n) |  // SEND_MESSAGES
+  (1n << 14n) |  // EMBED_LINKS
+  (1n << 15n) |  // ATTACH_FILES
+  (1n << 16n) |  // READ_MESSAGE_HISTORY
+  (1n << 46n);   // SEND_VOICE_MESSAGES
+
+/**
+ * Build Discord permission_overwrites for a private channel:
+ * denies @everyone VIEW_CHANNEL while granting allowRoles, allowUsers, and the bot user
+ * standard messaging + attachment + reaction + native voice-message permissions.
+ */
+export function buildPrivateChannelOverwrites({ guildId, botUserId = '', allowUsers = [], allowRoles = [] }) {
+  if (!guildId) throw new Error('buildPrivateChannelOverwrites requires guildId');
+  const gid = String(guildId).trim();
+  const memberAllow = String(DISCORD_PERM_MEMBER_DEFAULT);
+  const overwrites = [
+    {
+      id: gid,
+      type: 0,
+      allow: '0',
+      deny: String(DISCORD_PERM_VIEW_CHANNEL),
+    },
+  ];
+
+  const seenRoles = new Set([gid]);
+  for (const rawRole of allowRoles || []) {
+    const roleId = String(rawRole || '').trim();
+    if (!roleId || seenRoles.has(roleId)) continue;
+    seenRoles.add(roleId);
+    overwrites.push({
+      id: roleId,
+      type: 0,
+      allow: memberAllow,
+      deny: '0',
+    });
+  }
+
+  const seenUsers = new Set();
+  const candidates = [...(allowUsers || [])];
+  if (botUserId) candidates.push(botUserId);
+  for (const rawUser of candidates) {
+    const userId = String(rawUser || '').trim();
+    if (!userId || seenUsers.has(userId)) continue;
+    seenUsers.add(userId);
+    overwrites.push({
+      id: userId,
+      type: 1,
+      allow: memberAllow,
+      deny: '0',
+    });
+  }
+
+  return overwrites;
+}
+
+function resolveBotToken(config, { tokenRef = '', agent = '' } = {}) {
+  if (tokenRef) return resolveSecret(tokenRef);
+  const binding = resolveDiscordBinding(config, agent, '');
+  const ref = binding?.bot_token_ref || config?.channels?.discord?.bot_token_ref || '';
+  if (!ref) {
+    throw new Error('No Discord bot token configured (pass --token-ref or configure channels.discord.bindings)');
+  }
+  return resolveSecret(ref);
+}
+
+function formatDiscordHttpError(err, action) {
+  const msg = String(err?.message || err);
+  if (msg.includes('(403)')) {
+    return new Error(
+      `Discord returned 403 Forbidden during ${action}. Ensure the Bot role has "Manage Channels" and "Manage Permissions" in the target guild/category, then retry. Raw error: ${msg}`
+    );
+  }
+  return err instanceof Error ? err : new Error(msg);
+}
+
+async function discordRestJson(method, endpoint, token, body, apiBase = DISCORD_API) {
+  const res = await discordRest(method, endpoint, token, body, 3, apiBase);
+  if (!res.ok) {
+    throw new Error(`Discord ${method} ${endpoint} failed (${res.status}): ${String(res.raw || '').slice(0, 300)}`);
+  }
+  return res.data;
+}
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const ATTACHMENT_TIMEOUT_MS = 20_000;
 
@@ -713,5 +801,162 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     } finally {
       fs.rmSync(synth.workDir, { recursive: true, force: true });
     }
+  }
+
+  async getSelf({ config, tokenRef = '', agent = '', apiBase = DISCORD_API } = {}) {
+    const token = resolveBotToken(config, { tokenRef, agent });
+    return discordRestJson('GET', '/users/@me', token, undefined, apiBase);
+  }
+
+  async listGuilds({ config, tokenRef = '', agent = '', apiBase = DISCORD_API } = {}) {
+    const token = resolveBotToken(config, { tokenRef, agent });
+    return discordRestJson('GET', '/users/@me/guilds', token, undefined, apiBase);
+  }
+
+  async resolveGuildId({ config, tokenRef = '', agent = '', guildId = '', apiBase = DISCORD_API } = {}) {
+    if (guildId) return String(guildId).trim();
+    const guilds = await this.listGuilds({ config, tokenRef, agent, apiBase });
+    if (!Array.isArray(guilds) || guilds.length === 0) {
+      throw new Error('Discord bot is not a member of any guild');
+    }
+    if (guilds.length > 1) {
+      const choices = guilds.map((g) => `${g.name} (${g.id})`).join(', ');
+      throw new Error(`Multiple Discord guilds found (${choices}); specify --guild <id>`);
+    }
+    return String(guilds[0].id);
+  }
+
+  async listChannels({ config, tokenRef = '', agent = '', guildId = '', apiBase = DISCORD_API } = {}) {
+    const token = resolveBotToken(config, { tokenRef, agent });
+    const gid = await this.resolveGuildId({ config, tokenRef, agent, guildId, apiBase });
+    const channels = await discordRestJson('GET', `/guilds/${gid}/channels`, token, undefined, apiBase);
+    return { guildId: gid, channels: Array.isArray(channels) ? channels : [] };
+  }
+
+  async createChannel({
+    config,
+    tokenRef = '',
+    agent = '',
+    guildId = '',
+    name,
+    type = 0,
+    parentId = '',
+    category = '',
+    topic = '',
+    isPrivate = false,
+    allowUsers = [],
+    allowRoles = [],
+    apiBase = DISCORD_API,
+  } = {}) {
+    const cleanName = String(name || '').trim();
+    if (!cleanName) throw new Error('createChannel requires a non-empty channel name');
+    const channelType = Number(type);
+    const token = resolveBotToken(config, { tokenRef, agent });
+    const { guildId: gid, channels } = await this.listChannels({ config, tokenRef, agent, guildId, apiBase });
+
+    let resolvedParentId = String(parentId || '').trim();
+    if (!resolvedParentId && category) {
+      const catQuery = String(category).trim().toLowerCase();
+      const cats = channels.filter((c) => Number(c.type) === 4);
+      const matched =
+        cats.find((c) => String(c.id) === String(category).trim()) ||
+        cats.find((c) => String(c.name || '').trim().toLowerCase() === catQuery);
+      if (!matched) {
+        const available = cats.map((c) => `${c.name} (${c.id})`).join(', ') || 'none';
+        throw new Error(`Discord category not found: ${category} (available categories: ${available})`);
+      }
+      resolvedParentId = String(matched.id);
+    }
+
+    const existing = channels.find(
+      (c) =>
+        Number(c.type) === channelType &&
+        String(c.name || '').trim().toLowerCase() === cleanName.toLowerCase() &&
+        (!resolvedParentId || String(c.parent_id || '') === resolvedParentId)
+    );
+    if (existing) {
+      return {
+        created: false,
+        guildId: gid,
+        channel: existing,
+        overwrites: existing.permission_overwrites || [],
+      };
+    }
+
+    const payload = {
+      name: cleanName,
+      type: channelType,
+    };
+    if (resolvedParentId) payload.parent_id = resolvedParentId;
+    if (topic) payload.topic = String(topic);
+
+    let overwrites = [];
+    if (isPrivate) {
+      const self = await this.getSelf({ config, tokenRef, agent, apiBase });
+      overwrites = buildPrivateChannelOverwrites({
+        guildId: gid,
+        botUserId: self?.id || '',
+        allowUsers,
+        allowRoles,
+      });
+      payload.permission_overwrites = overwrites;
+    }
+
+    try {
+      const created = await discordRestJson('POST', `/guilds/${gid}/channels`, token, payload, apiBase);
+      return {
+        created: true,
+        guildId: gid,
+        channel: created,
+        overwrites: created?.permission_overwrites || overwrites,
+      };
+    } catch (err) {
+      throw formatDiscordHttpError(err, 'create-channel');
+    }
+  }
+
+  async grantChannelAccess({
+    config,
+    tokenRef = '',
+    agent = '',
+    channelId,
+    guildId = '',
+    allowUsers = [],
+    allowRoles = [],
+    apiBase = DISCORD_API,
+  } = {}) {
+    const cid = String(channelId || '').trim();
+    if (!cid) throw new Error('grantChannelAccess requires channelId');
+    const token = resolveBotToken(config, { tokenRef, agent });
+    const allow = String(DISCORD_PERM_MEMBER_DEFAULT);
+    const updated = [];
+
+    const seenRoles = new Set(guildId ? [String(guildId).trim()] : []);
+    for (const rawRole of allowRoles || []) {
+      const roleId = String(rawRole || '').trim();
+      if (!roleId || seenRoles.has(roleId)) continue;
+      seenRoles.add(roleId);
+      try {
+        await discordRestJson('PUT', `/channels/${cid}/permissions/${roleId}`, token, { type: 0, allow, deny: '0' }, apiBase);
+        updated.push({ id: roleId, type: 0, allow });
+      } catch (err) {
+        throw formatDiscordHttpError(err, 'grant-channel');
+      }
+    }
+
+    const seenUsers = new Set();
+    for (const rawUser of allowUsers || []) {
+      const userId = String(rawUser || '').trim();
+      if (!userId || seenUsers.has(userId)) continue;
+      seenUsers.add(userId);
+      try {
+        await discordRestJson('PUT', `/channels/${cid}/permissions/${userId}`, token, { type: 1, allow, deny: '0' }, apiBase);
+        updated.push({ id: userId, type: 1, allow });
+      } catch (err) {
+        throw formatDiscordHttpError(err, 'grant-channel');
+      }
+    }
+
+    return { channelId: cid, updated };
   }
 }

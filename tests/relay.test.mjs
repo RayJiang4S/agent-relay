@@ -1,12 +1,20 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DiscordChannelAdapter, extractReplyContext, groupBindingsByToken, splitPlainChunks } from '../src/adapters/channel/discord.mjs';
+import {
+  buildPrivateChannelOverwrites,
+  DISCORD_PERM_MEMBER_DEFAULT,
+  DISCORD_PERM_VIEW_CHANNEL,
+  DiscordChannelAdapter,
+  extractReplyContext,
+  groupBindingsByToken,
+  splitPlainChunks,
+} from '../src/adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import { createChannelAdapter, hasChannelAdapter, listChannelAdapters } from '../src/adapters/channel/registry.mjs';
 import { getRuntimeAdapter, listRuntimeAdapters } from '../src/adapters/runtime/registry.mjs';
@@ -1618,6 +1626,207 @@ setTimeout(() => {
     assert.equal(recovered.mode, 'ready');
     assert.equal(recovered.consecutive_failures, 0);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('buildPrivateChannelOverwrites deduplicates IDs and includes SEND_VOICE_MESSAGES permission bit', () => {
+  const overwrites = buildPrivateChannelOverwrites({
+    guildId: 'g1',
+    botUserId: 'bot_99',
+    allowUsers: ['u1', 'u2', 'u1', 'bot_99', ''],
+    allowRoles: ['g1', 'role_1', 'role_1'],
+  });
+
+  // 1 @everyone deny + 1 deduped role + 3 deduped users (u1, u2, bot_99)
+  assert.equal(overwrites.length, 5);
+  assert.deepEqual(overwrites[0], {
+    id: 'g1',
+    type: 0,
+    allow: '0',
+    deny: String(DISCORD_PERM_VIEW_CHANNEL),
+  });
+  const roleOw = overwrites.find((o) => o.type === 0 && o.id === 'role_1');
+  assert.ok(roleOw);
+  assert.equal(roleOw.allow, String(DISCORD_PERM_MEMBER_DEFAULT));
+
+  const botOw = overwrites.find((o) => o.type === 1 && o.id === 'bot_99');
+  assert.ok(botOw);
+  const allowBits = BigInt(botOw.allow);
+  assert.notEqual(allowBits & (1n << 10n), 0n); // VIEW_CHANNEL
+  assert.notEqual(allowBits & (1n << 11n), 0n); // SEND_MESSAGES
+  assert.notEqual(allowBits & (1n << 46n), 0n); // SEND_VOICE_MESSAGES (64-bit)
+});
+
+test('DiscordChannelAdapter createChannel resolves category by name, sets 64-bit private voice-enabled overwrites, enforces idempotency, and reports 403 clearly', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-discord-provision-'));
+  const prevToken = process.env.TEST_PROVISION_TOKEN;
+  process.env.TEST_PROVISION_TOKEN = 'mock-provision-token';
+
+  const channelsState = [
+    { id: 'cat_1', name: 'Shared Family', type: 4, position: 1, parent_id: null },
+    { id: 'ch_existing', name: 'general', type: 0, position: 0, parent_id: null },
+  ];
+  const requests = [];
+  let force403 = false;
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    const jsonBody = rawBody ? JSON.parse(rawBody) : null;
+    requests.push({ method: req.method, url: req.url, body: jsonBody });
+
+    if (req.url === '/users/@me' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'bot_99', username: 'relay-bot' }));
+      return;
+    }
+    if (req.url === '/users/@me/guilds' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 'g1', name: 'Test Guild' }]));
+      return;
+    }
+    if (req.url === '/guilds/g1/channels' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(channelsState));
+      return;
+    }
+    if (req.url === '/guilds/g1/channels' && req.method === 'POST') {
+      if (force403) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Missing Permissions', code: 50013 }));
+        return;
+      }
+      const created = {
+        id: `ch_${channelsState.length + 1}`,
+        name: jsonBody.name,
+        type: jsonBody.type,
+        parent_id: jsonBody.parent_id || null,
+        permission_overwrites: jsonBody.permission_overwrites || [],
+      };
+      channelsState.push(created);
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(created));
+      return;
+    }
+    if (req.url?.startsWith('/channels/') && req.url?.includes('/permissions/') && req.method === 'PUT') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const apiBase = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const adapter = new DiscordChannelAdapter();
+    const cfg = { users: {}, agents: {}, channels: { discord: { bindings: [] } } };
+
+    // 1. Create private channel resolving category case-insensitively
+    const first = await adapter.createChannel({
+      config: cfg,
+      tokenRef: 'env:TEST_PROVISION_TOKEN',
+      name: 'family-budget',
+      category: 'shared family',
+      isPrivate: true,
+      allowUsers: ['u1', 'u2'],
+      allowRoles: ['role_1'],
+      apiBase,
+    });
+    assert.equal(first.created, true);
+    assert.equal(first.guildId, 'g1');
+    assert.equal(first.channel.parent_id, 'cat_1');
+    assert.equal(first.overwrites.length, 5);
+    assert.notEqual(BigInt(first.overwrites.find((o) => o.id === 'u2').allow) & (1n << 46n), 0n);
+
+    // 2. Idempotent second call must not issue POST /guilds/g1/channels
+    const postsBefore = requests.filter((r) => r.method === 'POST').length;
+    const second = await adapter.createChannel({
+      config: cfg,
+      tokenRef: 'env:TEST_PROVISION_TOKEN',
+      name: 'family-budget',
+      category: 'Shared Family',
+      isPrivate: true,
+      allowUsers: ['u1'],
+      apiBase,
+    });
+    assert.equal(second.created, false);
+    assert.equal(second.channel.id, first.channel.id);
+    assert.equal(requests.filter((r) => r.method === 'POST').length, postsBefore);
+
+    // 3. Grant additional access via PUT /channels/:id/permissions/:target
+    const granted = await adapter.grantChannelAccess({
+      config: cfg,
+      tokenRef: 'env:TEST_PROVISION_TOKEN',
+      channelId: first.channel.id,
+      allowUsers: ['u3'],
+      apiBase,
+    });
+    assert.equal(granted.updated.length, 1);
+    assert.equal(requests.some((r) => r.method === 'PUT' && r.url === `/channels/${first.channel.id}/permissions/u3`), true);
+
+    // 4. End-to-end CLI smoke test without existing config.json (async execFile so local HTTP server event loop runs)
+    const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+    const cliOut = await new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [
+          cliPath,
+          'discord',
+          'create-channel',
+          '--token-ref',
+          'env:TEST_PROVISION_TOKEN',
+          '--api-base',
+          apiBase,
+          '--category',
+          'shared family',
+          '--name',
+          'cli-private-room',
+          '--private',
+          '--allow-user',
+          'u1',
+          '--json',
+        ],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, AGENT_RELAY_CONFIG: path.join(tmp, 'missing-config.json') },
+        },
+        (err, stdout, stderr) => {
+          if (err) {
+            err.message += `\nstderr: ${stderr}`;
+            return reject(err);
+          }
+          resolve(stdout);
+        }
+      );
+    });
+    const cliJson = JSON.parse(cliOut);
+    assert.equal(cliJson.created, true);
+    assert.equal(cliJson.channel.name, 'cli-private-room');
+    assert.equal(cliJson.channel.parent_id, 'cat_1');
+
+    // 5. 403 permission error surfaces actionable Manage Channels + Manage Permissions hint
+    force403 = true;
+    await assert.rejects(
+      adapter.createChannel({
+        config: cfg,
+        tokenRef: 'env:TEST_PROVISION_TOKEN',
+        name: 'blocked-room',
+        isPrivate: true,
+        allowUsers: ['u1'],
+        apiBase,
+      }),
+      /Manage Channels.*Manage Permissions/
+    );
+  } finally {
+    if (prevToken === undefined) delete process.env.TEST_PROVISION_TOKEN;
+    else process.env.TEST_PROVISION_TOKEN = prevToken;
+    server.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

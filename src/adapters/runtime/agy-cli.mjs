@@ -47,6 +47,9 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
     if (opts.print_timeout) {
       args.push('--print-timeout', String(opts.print_timeout));
     }
+    if (opts.disable_slash_commands === true) {
+      args.push('--disable-slash-commands');
+    }
     if (Array.isArray(opts.add_dirs)) {
       for (const dir of opts.add_dirs) {
         if (dir) args.push('--add-dir', expandPath(String(dir)));

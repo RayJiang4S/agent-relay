@@ -16,6 +16,20 @@ export function buildDropAlertBody(droppedAgents, liveCfg) {
   );
 }
 
+export function buildPushFailureAlertBody(failedAgents, liveCfg) {
+  const lines = failedAgents.map((f) => {
+    const nm = liveCfg?.agents?.[f.id]?.name;
+    const label = nm ? `${nm} (\`${f.id}\`)` : `\`${f.id}\``;
+    const errPart = f.last_error ? ` · 错误: \`${String(f.last_error).slice(0, 140)}\`` : '';
+    return `- ${label} · runtime=\`${f.runtime}\` · 连续失败 ${f.consecutive_failures} 次${errPart}`;
+  });
+  return (
+    `检测到以下后台 Push Runtime 分身运行异常：\n` +
+    lines.join('\n') +
+    `\n\n可执行 \`agent-relay status --json\` 或 \`agent-relay test-push <agent_id>\` 排查验证；恢复成功 1 次后告警会自动解除。`
+  );
+}
+
 /**
  * Execute an external watchdog notifier command, passing structured JSON via stdin
  * and summary fields via AGENT_RELAY_* environment variables.
@@ -93,11 +107,12 @@ export function runNotifyCommand(notifyCmd, payload, { timeoutMs = 15_000 } = {}
  * ONE consolidated notification without spamming.
  */
 export class ListenerDropWatchdog {
-  constructor({ config, store, onAlert }) {
+  constructor({ config, store, onAlert, onPushFailure = null }) {
     this.config = config;
     this.configPath = config.configPath || null;
     this.store = store;
     this.onAlert = onAlert;
+    this.onPushFailure = onPushFailure;
     this.stateFile = path.join(store.stateDir, 'watchdog-seen.json');
     this.offlineGraceMs = Number(config.watchdog?.offline_grace_ms ?? 120_000);
     this.state = this._loadState();
@@ -114,7 +129,7 @@ export class ListenerDropWatchdog {
 
   _loadState() {
     if (!fs.existsSync(this.stateFile)) {
-      return { ever_online: {}, dropped_since: {}, alerted: {} };
+      return { ever_online: {}, dropped_since: {}, alerted: {}, push_alerted: {} };
     }
     try {
       const parsed = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
@@ -122,9 +137,10 @@ export class ListenerDropWatchdog {
         ever_online: parsed.ever_online || {},
         dropped_since: parsed.dropped_since || {},
         alerted: parsed.alerted || {},
+        push_alerted: parsed.push_alerted || {},
       };
     } catch {
-      return { ever_online: {}, dropped_since: {}, alerted: {} };
+      return { ever_online: {}, dropped_since: {}, alerted: {}, push_alerted: {} };
     }
   }
 
@@ -140,14 +156,16 @@ export class ListenerDropWatchdog {
   async tick(now = Date.now()) {
     const liveCfg = this._liveConfig();
     const graceMs = Number(liveCfg.watchdog?.offline_grace_ms ?? this.offlineGraceMs);
+    const pushThreshold = Math.max(1, Number(liveCfg.watchdog?.push_failure_threshold ?? 1));
     const configuredIds = new Set(Object.keys(liveCfg.agents || {}));
-    for (const map of [this.state.ever_online, this.state.dropped_since, this.state.alerted]) {
+    for (const map of [this.state.ever_online, this.state.dropped_since, this.state.alerted, this.state.push_alerted]) {
       for (const id of Object.keys(map)) {
         if (!configuredIds.has(id)) delete map[id];
       }
     }
 
     const newlyAlertable = [];
+    const newlyFailedPush = [];
     for (const agentId of configuredIds) {
       const agentCfg = liveCfg.agents?.[agentId] || {};
       let runtime = null;
@@ -158,6 +176,20 @@ export class ListenerDropWatchdog {
         delete this.state.ever_online[agentId];
         delete this.state.dropped_since[agentId];
         delete this.state.alerted[agentId];
+        const pst = runtime.getStatus(agentId, agentCfg, this.store);
+        const failCount = Number(pst?.consecutive_failures || 0);
+        if (failCount >= pushThreshold) {
+          if (!this.state.push_alerted[agentId]) {
+            newlyFailedPush.push({
+              id: agentId,
+              runtime: runtime.name,
+              consecutive_failures: failCount,
+              last_error: pst?.last_error || '',
+            });
+          }
+        } else {
+          delete this.state.push_alerted[agentId];
+        }
         continue;
       }
       const st = this.store.getListenerStatus(agentId);
@@ -192,6 +224,22 @@ export class ListenerDropWatchdog {
           this.state.alerted[id] = now;
         }
         this.store.log(`WATCHDOG_ALERTED agents=[${newlyAlertable.join(',')}]`);
+      }
+    }
+
+    if (newlyFailedPush.length > 0 && typeof this.onPushFailure === 'function') {
+      let deliveredPush = false;
+      try {
+        await this.onPushFailure(newlyFailedPush, liveCfg);
+        deliveredPush = true;
+      } catch (err) {
+        this.store.log(`WATCHDOG_PUSH_ALERT_ERR agents=[${newlyFailedPush.map((f) => f.id).join(',')}] ${err?.message || err}`);
+      }
+      if (deliveredPush) {
+        for (const f of newlyFailedPush) {
+          this.state.push_alerted[f.id] = now;
+        }
+        this.store.log(`WATCHDOG_PUSH_ALERTED agents=[${newlyFailedPush.map((f) => f.id).join(',')}]`);
       }
     }
 

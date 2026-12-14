@@ -53,12 +53,15 @@ function extractSessionId(obj) {
   return '';
 }
 
+export const AUTO_REPLY_DIRECTIVE =
+  '[RELAY_AUTO_REPLY]: Output ONLY your final reply text directly. Do NOT call agent-relay reply or send commands yourself (the daemon delivers text/voice automatically). If input_mode=voice, inspect the attached audio file first and answer concisely in natural spoken phrasing.';
+
 /**
- * Extract reply text and resume session ID from a headless CLI stdout payload.
+ * Extract reply text, resume session ID, and structured error from a headless CLI stdout payload.
  */
 export function extractPushResult(stdout, outputFormat = '') {
   const trimmed = String(stdout || '').trim();
-  if (!trimmed) return { replyText: '', sessionId: '' };
+  if (!trimmed) return { replyText: '', sessionId: '', error: '' };
 
   if (outputFormat === 'json' || trimmed.startsWith('{')) {
     let obj = tryParseJsonObject(trimmed);
@@ -73,14 +76,21 @@ export function extractPushResult(stdout, outputFormat = '') {
       }
     }
     if (obj) {
+      let error = '';
+      if (typeof obj.error === 'string' && obj.error.trim()) {
+        error = obj.error.trim();
+      } else if (typeof obj.status === 'string' && obj.status.trim().toUpperCase() === 'ERROR') {
+        error = 'runtime returned status=ERROR';
+      }
       return {
         replyText: extractTextField(obj),
         sessionId: extractSessionId(obj),
+        error,
       };
     }
   }
 
-  return { replyText: trimmed, sessionId: '' };
+  return { replyText: trimmed, sessionId: '', error: '' };
 }
 
 function buildSystemPromptPrefix(agentCfg) {
@@ -265,7 +275,8 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
 
         const batchText = formatInboundBatch(items);
         const sysPrefix = buildSystemPromptPrefix(agentCfg);
-        const prompt = sysPrefix ? `${sysPrefix}\n\n${batchText}` : batchText;
+        const autoReplyPrefix = agentCfg?.runtime_options?.auto_reply === true ? AUTO_REPLY_DIRECTIVE : '';
+        const prompt = [sysPrefix, autoReplyPrefix, batchText].filter(Boolean).join('\n\n');
         const startedAt = Date.now();
         const prev = store.readListenerState(agentId) || {};
         let spec = null;
@@ -290,16 +301,18 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
 
           const finishedAt = Date.now();
           const durationMs = finishedAt - startedAt;
-          const ok = res.code === 0 && !res.timedOut;
+          const parsed =
+            res.code === 0 && !res.timedOut
+              ? extractPushResult(res.stdout, agentCfg?.runtime_options?.output_format)
+              : { replyText: '', sessionId: '', error: '' };
+          const ok = res.code === 0 && !res.timedOut && !parsed.error;
           const errMsg = ok
             ? ''
-            : (res.timedOut
-                ? `timeout(${timeoutMs}ms)`
-                : (res.stderr.trim() || res.stdout.trim() || `exit_code=${res.code}`).split(/\r?\n/).slice(-1)[0].slice(0, 200));
-
-          const parsed = ok
-            ? extractPushResult(res.stdout, agentCfg?.runtime_options?.output_format)
-            : { replyText: '', sessionId: '' };
+            : res.timedOut
+              ? `timeout(${timeoutMs}ms)`
+              : parsed.error
+                ? parsed.error.slice(0, 200)
+                : (res.stderr.trim() || res.stdout.trim() || `exit_code=${res.code}`).split(/\r?\n/).slice(-1)[0].slice(0, 200);
           const nextSessionId = parsed.sessionId || prev.session_id || '';
 
           store.writeListenerState(agentId, {

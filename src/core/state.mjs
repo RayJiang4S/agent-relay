@@ -15,7 +15,7 @@ function assertSafeAgentId(agentId) {
 }
 
 export class RelayStateStore {
-  constructor({ stateDir, attachmentDir, attachmentRetentionDays = 7 }) {
+  constructor({ stateDir, attachmentDir, attachmentRetentionDays = 7, quietStdout = false }) {
     this.stateDir = stateDir;
     this.queueDir = path.join(stateDir, 'queues');
     this.listenerDir = path.join(stateDir, 'listeners');
@@ -24,6 +24,7 @@ export class RelayStateStore {
     this.logFile = path.join(stateDir, 'relay.log');
     this.attachmentDir = attachmentDir;
     this.attachmentRetentionMs = attachmentRetentionDays * 24 * 60 * 60 * 1000;
+    this.quietStdout = Boolean(quietStdout);
     this.ensureDirs();
   }
 
@@ -222,9 +223,11 @@ export class RelayStateStore {
         fs.renameSync(tmp, this.logFile);
       }
     } catch {}
-    try {
-      fs.writeSync(1, line);
-    } catch {}
+    if (!this.quietStdout) {
+      try {
+        fs.writeSync(1, line);
+      } catch {}
+    }
   }
 
   pruneOldAttachments() {

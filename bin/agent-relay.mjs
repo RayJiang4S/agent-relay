@@ -5,10 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_CONFIG_PATH, expandPath, loadConfig, resolveConfigPath, updateConfigFile } from '../src/core/config.mjs';
-import { formatInboundBatch } from '../src/core/envelope.mjs';
+import { createEnvelope, formatInboundBatch } from '../src/core/envelope.mjs';
 import { isAgentRelayProcess, terminateAndWait } from '../src/core/proc.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
-import { buildDropAlertBody, ListenerDropWatchdog, runNotifyCommand } from '../src/core/watchdog.mjs';
+import { buildDropAlertBody, buildPushFailureAlertBody, ListenerDropWatchdog, runNotifyCommand } from '../src/core/watchdog.mjs';
 import { createChannelAdapter, hasChannelAdapter } from '../src/adapters/channel/registry.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import { getRuntimeAdapter, listRuntimeAdapters } from '../src/adapters/runtime/registry.mjs';
@@ -107,6 +107,7 @@ Usage:
   agent-relay wait <agent_id> [--replace] [--config <path>]
   agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
   agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--attach <path>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
+  agent-relay test-push <agent_id> [--body "<text>"] [--voice-file <path>] [--json] [--config <path>]
   agent-relay discord <guilds|channels|create-channel|grant-channel> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--type text|voice|category] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--channel-id <id>] [--topic "<text>"] [--json]
   agent-relay format-stdin
 `);
@@ -200,11 +201,12 @@ async function cmdInstallSkill(flags) {
   return 0;
 }
 
-function makeStore(config) {
+function makeStore(config, opts = {}) {
   return new RelayStateStore({
     stateDir: config.state_dir,
     attachmentDir: config.attachment_dir,
     attachmentRetentionDays: config.defaults.attachment_retention_days,
+    quietStdout: Boolean(opts.quietStdout),
   });
 }
 
@@ -228,7 +230,7 @@ function safeRuntimeStatus(id, agent, store) {
 
 async function cmdDirectory(positionals, flags) {
   const config = loadConfig(flags.config);
-  const store = makeStore(config);
+  const store = makeStore(config, { quietStdout: Boolean(flags.json) });
   const query = (positionals[0] || '').trim().toLowerCase();
 
   const rows = Object.entries(config.agents).map(([id, agent]) => {
@@ -330,7 +332,7 @@ async function cmdUnregister(flags) {
 
 async function cmdStatus(flags) {
   const config = loadConfig(flags.config);
-  const store = makeStore(config);
+  const store = makeStore(config, { quietStdout: Boolean(flags.json) });
   const agents = Object.entries(config.agents).map(([id, agent]) => {
     const { runtimeName, runtimeMode, status: st } = safeRuntimeStatus(id, agent, store);
     const queued = store.peekCount(id);
@@ -413,7 +415,7 @@ async function cmdStatus(flags) {
 
 async function cmdDaemon(flags) {
   const config = loadConfig(flags.config);
-  const store = makeStore(config);
+  const store = makeStore(config, { quietStdout: Boolean(flags.json) });
   const existing = store.getDaemonStatus();
   if (existing.alive && existing.pid !== process.pid && isAgentRelayProcess(existing.pid)) {
     if (!flags.replace) {
@@ -584,45 +586,67 @@ async function cmdDaemon(flags) {
 
   if (config.watchdog?.enabled) {
     const checkMs = Number(config.watchdog.check_interval_ms ?? 60_000);
+    const dispatchWatchdogNotification = async (payload, logLine, liveCfg = config) => {
+      const notifyAgent = liveCfg.watchdog?.notify_agent || payload.dropped_agents?.[0] || payload.failed_agents?.[0]?.id;
+      const explicitChannel = liveCfg.watchdog?.notify_channel;
+      const notifyChannel = String(
+        explicitChannel || (liveCfg.watchdog?.notify_cmd ? 'cmd' : (liveCfg.channels?.discord?.enabled ? 'discord' : 'log'))
+      ).toLowerCase();
+      if (notifyChannel === 'discord') {
+        const discordAdapter = activeChannels.get('discord') || createChannelAdapter('discord');
+        await discordAdapter.send({
+          config: liveCfg,
+          agent: notifyAgent,
+          plain: false,
+          title: payload.title,
+          body: payload.body,
+        });
+      } else if (notifyChannel === 'cmd') {
+        if (!liveCfg.watchdog?.notify_cmd) {
+          throw new Error('watchdog notify_channel=cmd requires watchdog.notify_cmd');
+        }
+        await runNotifyCommand(liveCfg.watchdog.notify_cmd, payload, {
+          timeoutMs: Number(liveCfg.watchdog?.notify_timeout_ms ?? 15_000),
+        });
+      } else if (notifyChannel === 'log' || notifyChannel === 'none') {
+        store.log(logLine);
+      } else {
+        throw new Error(`unsupported watchdog notify_channel: ${notifyChannel}`);
+      }
+    };
+
     const watchdog = new ListenerDropWatchdog({
       config,
       store,
       onAlert: async (droppedAgents, liveCfg = config) => {
-        const notifyAgent = liveCfg.watchdog?.notify_agent || droppedAgents[0];
-        const explicitChannel = liveCfg.watchdog?.notify_channel;
-        const notifyChannel = String(
-          explicitChannel || (liveCfg.watchdog?.notify_cmd ? 'cmd' : (liveCfg.channels?.discord?.enabled ? 'discord' : 'log'))
-        ).toLowerCase();
         const body = buildDropAlertBody(droppedAgents, liveCfg);
-        const payload = {
-          event: 'listener_drop',
-          ts: new Date().toISOString(),
-          dropped_agents: droppedAgents,
-          agents: droppedAgents.map((id) => ({ id, name: liveCfg.agents?.[id]?.name || id })),
-          title: '⚠️ Agent Relay 监听掉线汇总',
-          body,
-        };
-        if (notifyChannel === 'discord') {
-          const discordAdapter = activeChannels.get('discord') || createChannelAdapter('discord');
-          await discordAdapter.send({
-            config: liveCfg,
-            agent: notifyAgent,
-            plain: false,
-            title: payload.title,
+        await dispatchWatchdogNotification(
+          {
+            event: 'listener_drop',
+            ts: new Date().toISOString(),
+            dropped_agents: droppedAgents,
+            agents: droppedAgents.map((id) => ({ id, name: liveCfg.agents?.[id]?.name || id })),
+            title: '⚠️ Agent Relay 监听掉线汇总',
             body,
-          });
-        } else if (notifyChannel === 'cmd') {
-          if (!liveCfg.watchdog?.notify_cmd) {
-            throw new Error('watchdog notify_channel=cmd requires watchdog.notify_cmd');
-          }
-          await runNotifyCommand(liveCfg.watchdog.notify_cmd, payload, {
-            timeoutMs: Number(liveCfg.watchdog?.notify_timeout_ms ?? 15_000),
-          });
-        } else if (notifyChannel === 'log' || notifyChannel === 'none') {
-          store.log(`WATCHDOG_DROP agents=[${droppedAgents.join(',')}]`);
-        } else {
-          throw new Error(`unsupported watchdog notify_channel: ${notifyChannel}`);
-        }
+          },
+          `WATCHDOG_DROP agents=[${droppedAgents.join(',')}]`,
+          liveCfg
+        );
+      },
+      onPushFailure: async (failedAgents, liveCfg = config) => {
+        const body = buildPushFailureAlertBody(failedAgents, liveCfg);
+        await dispatchWatchdogNotification(
+          {
+            event: 'push_failure',
+            ts: new Date().toISOString(),
+            failed_agents: failedAgents,
+            agents: failedAgents.map((f) => ({ ...f, name: liveCfg.agents?.[f.id]?.name || f.id })),
+            title: '⚠️ Agent Relay 后台分身运行异常',
+            body,
+          },
+          `WATCHDOG_PUSH_FAIL agents=[${failedAgents.map((f) => f.id).join(',')}]`,
+          liveCfg
+        );
       },
     });
     watchdog.tick().catch(() => {});
@@ -647,13 +671,13 @@ async function cmdWait(positionals, flags) {
     console.error(`unknown agent_id in config: ${agentId}`);
     return 2;
   }
-  const store = makeStore(config);
+  const store = makeStore(config, { quietStdout: Boolean(flags.json) });
   return await runWaitLoop({ agentId, config, store, replace: Boolean(flags.replace) });
 }
 
 async function cmdSend(flags) {
   const config = loadConfig(flags.config);
-  const store = makeStore(config);
+  const store = makeStore(config, { quietStdout: Boolean(flags.json) });
   const fromAgent = flags.from;
   const toAgent = flags.to;
   const body = flags['body-file']
@@ -699,7 +723,7 @@ async function cmdSend(flags) {
 
 async function cmdReply(flags) {
   const config = loadConfig(flags.config);
-  const store = makeStore(config);
+  const store = makeStore(config, { quietStdout: Boolean(flags.json) });
   const channel = flags.channel || 'discord';
   const agent = flags.agent;
   const body = flags['body-file']
@@ -941,7 +965,89 @@ async function cmdDiscord(positionals, flags) {
   return 2;
 }
 
-const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply', 'discord']);
+async function cmdTestPush(positionals, flags) {
+  const agentId = positionals[0] || flags.agent || '';
+  if (!agentId) {
+    console.error('test-push requires <agent_id>');
+    return 2;
+  }
+  const config = loadConfig(flags.config);
+  const agentCfg = config.agents?.[agentId];
+  if (!agentCfg) {
+    console.error(`agent not found in config: ${agentId}`);
+    return 2;
+  }
+  const runtime = getRuntimeAdapter(agentCfg.runtime || 'wait-queue');
+  if (runtime.mode !== 'push') {
+    console.error(`agent "${agentId}" uses runtime="${agentCfg.runtime || 'wait-queue'}" (${runtime.mode}); test-push only supports headless push runtimes`);
+    return 2;
+  }
+
+  const attachments = [];
+  const meta = {};
+  if (flags['voice-file']) {
+    const voicePath = path.resolve(expandPath(String(flags['voice-file'])));
+    if (!fs.existsSync(voicePath)) {
+      console.error(`voice file not found: ${flags['voice-file']} (resolved: ${voicePath})`);
+      return 2;
+    }
+    attachments.push(voicePath);
+    meta.input_mode = 'voice';
+  }
+
+  const body =
+    flags.body !== undefined
+      ? String(flags.body)
+      : meta.input_mode === 'voice'
+        ? `[voice probe: ${attachments[0]}]`
+        : 'Health check: reply briefly confirming your workspace rules and active boundaries.';
+
+  const env = createEnvelope({
+    channel: 'discord:#test-push',
+    source_type: 'human',
+    sender: { id: 'test-probe', name: 'Test Probe', role: 'owner' },
+    target: agentId,
+    kind: 'request',
+    content: body,
+    attachments,
+    meta,
+  });
+
+  const store = makeStore(config, { quietStdout: Boolean(flags.json) });
+  let capturedReply = null;
+  await runtime.deliver(agentId, agentCfg, env, store, {
+    awaitCompletion: true,
+    onReply: async (payload) => {
+      capturedReply = payload;
+    },
+  });
+
+  const status = runtime.getStatus(agentId, agentCfg, store);
+  const state = store.readListenerState(agentId) || {};
+  const result = {
+    ok: status.consecutive_failures === 0,
+    agent: agentId,
+    runtime: runtime.name,
+    duration_ms: status.last_duration_ms ?? null,
+    session_id: state.session_id || capturedReply?.sessionId || '',
+    auto_reply_captured: Boolean(capturedReply?.replyText),
+    reply_text: capturedReply?.replyText || '',
+    status,
+  };
+
+  if (flags.json) {
+    console.log(JSON.stringify(result, null, 2));
+    return 0;
+  }
+  const preview = result.reply_text ? result.reply_text.replace(/\s+/g, ' ').slice(0, 120) : '(none)';
+  console.log(
+    `test_push ok agent=${agentId} runtime=${runtime.name} dur=${result.duration_ms ?? '-'}ms session_id=${result.session_id || '-'} reply_chars=${result.reply_text.length}`
+  );
+  console.log(`preview: ${preview}`);
+  return 0;
+}
+
+const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply', 'discord', 'test-push']);
 
 async function ensureEnvProxyForNetwork(sub, flags) {
   if (!NETWORK_SUBCOMMANDS.has(sub)) return;
@@ -1020,6 +1126,7 @@ async function main() {
   if (sub === 'wait') return cmdWait(positionals, flags);
   if (sub === 'send') return cmdSend(flags);
   if (sub === 'reply') return cmdReply(flags);
+  if (sub === 'test-push') return cmdTestPush(positionals, flags);
   if (sub === 'discord') return cmdDiscord(positionals, flags);
 
   console.error(`unknown subcommand: ${sub}`);

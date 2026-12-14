@@ -1966,3 +1966,220 @@ console.log(JSON.stringify({ session_id: 'sess-voice-1', result: 'Summary: every
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('PushRuntimeAdapter injects auto-reply anti-double-reply directive and treats JSON status=ERROR as failure', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-push-guard-'));
+  const stateDir = path.join(tmp, 'state');
+  const workDir = path.join(tmp, 'sandbox');
+  const errFlag = path.join(tmp, 'return-json-error');
+  const promptLog = path.join(tmp, 'prompt.txt');
+  const mockBin = path.join(tmp, 'mock-agy-err.mjs');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(errFlag, '1');
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(promptLog)}, process.argv[process.argv.length - 1]);
+if (fs.existsSync(${JSON.stringify(errFlag)})) {
+  console.log(JSON.stringify({ conversation_id: 'c-err', status: 'ERROR', error: 'sandbox denied' }));
+} else {
+  console.log(JSON.stringify({ conversation_id: 'c-ok', status: 'SUCCESS', response: 'Safe answer' }));
+}
+`,
+    { mode: 0o755 }
+  );
+
+  try {
+    const adapter = getRuntimeAdapter('agy-cli');
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const agentCfg = {
+      name: 'Guarded Clone',
+      runtime: 'agy-cli',
+      runtime_options: {
+        command: mockBin,
+        cwd: workDir,
+        output_format: 'json',
+        auto_reply: true,
+        disable_slash_commands: true,
+      },
+    };
+    const mkEnv = (id) =>
+      createEnvelope({
+        msg_id: id,
+        channel: 'discord:#shared-room',
+        source_type: 'human',
+        sender: { id: 'u1', name: 'Partner', role: 'partner' },
+        target: 'guarded',
+        kind: 'request',
+        content: 'Check status',
+      });
+
+    let replyCount = 0;
+    await assert.rejects(
+      () =>
+        adapter.deliver('guarded', agentCfg, mkEnv('m1'), store, {
+          awaitCompletion: true,
+          onReply: async () => {
+            replyCount += 1;
+          },
+        }),
+      /sandbox denied/
+    );
+    assert.equal(replyCount, 0);
+    assert.match(fs.readFileSync(promptLog, 'utf8'), /\[RELAY_AUTO_REPLY\]/);
+    const stErr = adapter.getStatus('guarded', agentCfg, store);
+    assert.equal(stErr.consecutive_failures, 1);
+    assert.equal(stErr.last_error, 'sandbox denied');
+
+    fs.unlinkSync(errFlag);
+    let captured = null;
+    await adapter.deliver('guarded', agentCfg, mkEnv('m2'), store, {
+      awaitCompletion: true,
+      onReply: async (p) => {
+        captured = p;
+        replyCount += 1;
+      },
+    });
+    assert.equal(replyCount, 1);
+    assert.equal(captured.replyText, 'Safe answer');
+    const stOk = adapter.getStatus('guarded', agentCfg, store);
+    assert.equal(stOk.consecutive_failures, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ListenerDropWatchdog alerts once on push consecutive failures and resets after recovery', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-wd-push-'));
+  const stateDir = path.join(tmp, 'state');
+  try {
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const cfg = {
+      agents: {
+        clone: { name: 'Clone Worker', runtime: 'agy-cli' },
+      },
+      watchdog: { enabled: true, offline_grace_ms: 10, push_failure_threshold: 1 },
+    };
+
+    store.writeListenerState('clone', {
+      mode: 'push',
+      runtime: 'agy-cli',
+      running_pid: 0,
+      runs_total: 1,
+      consecutive_failures: 1,
+      last_error: 'mock crash',
+    });
+
+    const pushAlerts = [];
+    const wd = new ListenerDropWatchdog({
+      config: cfg,
+      store,
+      onAlert: async () => {
+        throw new Error('offline alert should not fire for push agent');
+      },
+      onPushFailure: async (failed) => {
+        pushAlerts.push(failed);
+      },
+    });
+
+    await wd.tick(Date.now());
+    await wd.tick(Date.now() + 1000);
+    assert.equal(pushAlerts.length, 1);
+    assert.equal(pushAlerts[0][0].id, 'clone');
+    assert.equal(pushAlerts[0][0].consecutive_failures, 1);
+    assert.equal(pushAlerts[0][0].last_error, 'mock crash');
+
+    // Recover -> reset alert latch -> fail again -> second alert fires cleanly
+    store.writeListenerState('clone', {
+      mode: 'push',
+      runtime: 'agy-cli',
+      running_pid: 0,
+      runs_total: 2,
+      consecutive_failures: 0,
+      last_error: '',
+    });
+    await wd.tick(Date.now() + 2000);
+
+    store.writeListenerState('clone', {
+      mode: 'push',
+      runtime: 'agy-cli',
+      running_pid: 0,
+      runs_total: 3,
+      consecutive_failures: 1,
+      last_error: 'second crash',
+    });
+    await wd.tick(Date.now() + 3000);
+    assert.equal(pushAlerts.length, 2);
+    assert.equal(pushAlerts[1][0].last_error, 'second crash');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI test-push dry-runs a push agent without posting to Discord and returns captured reply JSON', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-cli-test-push-'));
+  const stateDir = path.join(tmp, 'state');
+  const workDir = path.join(tmp, 'sandbox');
+  const cfgPath = path.join(tmp, 'config.json');
+  const voiceFile = path.join(tmp, 'sample.ogg');
+  const mockBin = path.join(tmp, 'mock-agy-probe.mjs');
+  const promptOut = path.join(tmp, 'probe-prompt.txt');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(voiceFile, 'OggS-mock');
+  fs.writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(promptOut)}, process.argv[process.argv.length - 1]);
+console.log(JSON.stringify({ conversation_id: 'probe-1', status: 'SUCCESS', response: 'Dry run ok' }));
+`,
+    { mode: 0o755 }
+  );
+
+  try {
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schema_version: 1,
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        agents: {
+          probe: {
+            name: 'Probe Agent',
+            runtime: 'agy-cli',
+            runtime_options: {
+              command: mockBin,
+              cwd: workDir,
+              output_format: 'json',
+              auto_reply: true,
+            },
+          },
+        },
+        users: {},
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+
+    const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+    const out = execFileSync(
+      process.execPath,
+      [cliPath, 'test-push', 'probe', '--voice-file', voiceFile, '--config', cfgPath, '--json'],
+      { encoding: 'utf8' }
+    );
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.agent, 'probe');
+    assert.equal(parsed.runtime, 'agy-cli');
+    assert.equal(parsed.session_id, 'probe-1');
+    assert.equal(parsed.auto_reply_captured, true);
+    assert.equal(parsed.reply_text, 'Dry run ok');
+
+    const promptText = fs.readFileSync(promptOut, 'utf8');
+    assert.match(promptText, /\[RELAY_AUTO_REPLY\]/);
+    assert.match(promptText, /input_mode=voice/);
+    assert.match(promptText, /sample\.ogg/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

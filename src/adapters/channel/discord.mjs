@@ -54,7 +54,7 @@ export function splitPlainChunks(text, limit = 1900) {
   return chunks;
 }
 
-async function discordRest(method, endpoint, token, body, maxAttempts = 3) {
+async function discordRest(method, endpoint, token, body, maxAttempts = 3, apiBase = DISCORD_API) {
   let lastErr;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const controller = new AbortController();
@@ -70,7 +70,7 @@ async function discordRest(method, endpoint, token, body, maxAttempts = 3) {
         headers['Content-Type'] = 'application/json';
         payload = JSON.stringify(body);
       }
-      const resp = await fetch(`${DISCORD_API}${endpoint}`, {
+      const resp = await fetch(`${apiBase}${endpoint}`, {
         method,
         headers,
         body: payload,
@@ -178,7 +178,7 @@ export function groupBindingsByToken(bindings, secretResolver = resolveSecret) {
   return [...byToken.values()];
 }
 
-async function discordRestMultipart(method, endpoint, token, payloadObj, filePaths, maxAttempts = 3) {
+async function discordRestMultipart(method, endpoint, token, payloadObj, filePaths, maxAttempts = 3, apiBase = DISCORD_API) {
   const fileEntries = [];
   for (let i = 0; i < filePaths.length; i++) {
     const filePath = path.resolve(String(filePaths[i]));
@@ -214,7 +214,7 @@ async function discordRestMultipart(method, endpoint, token, payloadObj, filePat
       for (const f of fileEntries) {
         form.append(`files[${f.id}]`, new Blob([f.buf]), f.filename);
       }
-      const resp = await fetch(`${DISCORD_API}${endpoint}`, {
+      const resp = await fetch(`${apiBase}${endpoint}`, {
         method,
         headers: {
           Authorization: `Bot ${token}`,
@@ -523,7 +523,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     connect();
   }
 
-  async send({ config, agent, channelId = '', body = '', replyTo, react, plain = true, title = '', attachments = [] }) {
+  async send({ config, agent, channelId = '', body = '', replyTo, react, plain = true, title = '', attachments = [], apiBase = DISCORD_API }) {
     const binding = resolveDiscordBinding(config, agent, channelId);
     if (!binding) {
       throw new Error(`no Discord binding configured for agent=${agent}${channelId ? ` channel_id=${channelId}` : ''}`);
@@ -534,9 +534,9 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
     const postMsg = async (payload, files) => {
       if (files && files.length > 0) {
-        return discordRestMultipart('POST', `/channels/${resolvedChannelId}/messages`, token, payload, files);
+        return discordRestMultipart('POST', `/channels/${resolvedChannelId}/messages`, token, payload, files, 3, apiBase);
       }
-      return discordRest('POST', `/channels/${resolvedChannelId}/messages`, token, payload);
+      return discordRest('POST', `/channels/${resolvedChannelId}/messages`, token, payload, 3, apiBase);
     };
 
     const sentIds = [];
@@ -574,7 +574,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     let reacted = '';
     if (react && replyTo) {
       const emoji = encodeURIComponent(react);
-      const r = await discordRest('PUT', `/channels/${resolvedChannelId}/messages/${replyTo}/reactions/${emoji}/@me`, token, undefined, 2);
+      const r = await discordRest('PUT', `/channels/${resolvedChannelId}/messages/${replyTo}/reactions/${emoji}/@me`, token, undefined, 2, apiBase);
       reacted = r.ok ? react : `FAILED(HTTP ${r.status})`;
     }
     return { ok: true, channel_id: resolvedChannelId, msg_ids: sentIds, reacted };

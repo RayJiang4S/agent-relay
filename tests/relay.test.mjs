@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { extractReplyContext, groupBindingsByToken, splitPlainChunks } from '../src/adapters/channel/discord.mjs';
+import { DiscordChannelAdapter, extractReplyContext, groupBindingsByToken, splitPlainChunks } from '../src/adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import { createChannelAdapter, hasChannelAdapter, listChannelAdapters } from '../src/adapters/channel/registry.mjs';
 import {
@@ -1195,6 +1196,127 @@ test('CLI status --json returns structured agent, queue, and daemon telemetry', 
     assert.equal(alpha.queued, 1);
     assert.equal(out.channels.discord.enabled, true);
     assert.equal(out.channels.discord.enabled_bindings, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('DiscordChannelAdapter.send() uploads multipart attachments, retries 429, and adds reactions against live HTTP server', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-http-e2e-'));
+  const attPath = path.join(tmp, 'report.txt');
+  fs.writeFileSync(attPath, 'HELLO_MULTIPART_ATTACHMENT_BODY\n');
+
+  let postAttempts = 0;
+  let capturedPostBody = '';
+  let capturedPostHeaders = null;
+  let capturedReactionUrl = '';
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks).toString('utf8');
+
+    if (req.method === 'POST' && req.url === '/channels/ch123/messages') {
+      postAttempts++;
+      if (postAttempts === 1) {
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '0.5' });
+        res.end(JSON.stringify({ message: 'rate limited', retry_after: 0.5 }));
+        return;
+      }
+      capturedPostBody = body;
+      capturedPostHeaders = req.headers;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'msg_999' }));
+      return;
+    }
+
+    if (req.method === 'PUT' && req.url?.startsWith('/channels/ch123/messages/m_orig/reactions/')) {
+      capturedReactionUrl = req.url;
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const apiBase = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    process.env.__AGENT_RELAY_HTTP_TOKEN = 'test-bot-token';
+    const adapter = new DiscordChannelAdapter();
+    const config = {
+      channels: {
+        discord: {
+          enabled: true,
+          bindings: [{ agent: 'alpha', channel_id: 'ch123', bot_token_ref: 'env:__AGENT_RELAY_HTTP_TOKEN', enabled: true }],
+        },
+      },
+    };
+    const result = await adapter.send({
+      config,
+      agent: 'alpha',
+      body: 'See attached report',
+      replyTo: 'm_orig',
+      react: '✅',
+      attachments: [attPath],
+      apiBase,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(postAttempts, 2);
+    assert.equal(result.msg_ids[0], 'msg_999');
+    assert.equal(result.reacted, '✅');
+    assert.equal(capturedPostHeaders.authorization, 'Bot test-bot-token');
+    assert.match(capturedPostHeaders['content-type'], /^multipart\/form-data/);
+    assert.match(capturedPostBody, /See attached report/);
+    assert.match(capturedPostBody, /"message_id":"m_orig"/);
+    assert.match(capturedPostBody, /report\.txt/);
+    assert.match(capturedPostBody, /HELLO_MULTIPART_ATTACHMENT_BODY/);
+    assert.match(capturedReactionUrl, /reactions\/%E2%9C%85\/@me$/);
+  } finally {
+    delete process.env.__AGENT_RELAY_HTTP_TOKEN;
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI reply --async --attach resolves relative paths to absolute and fails fast on missing files', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-reply-att-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      agents: { alpha: { name: 'Alpha', runtime: 'wait-queue' } },
+      channels: { discord: { enabled: true, bindings: [{ agent: 'alpha', channel_id: 'c1', bot_token_ref: 'env:DUMMY' }] } },
+    }));
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    store.writeDaemonState({ pid: process.pid, started_at: Date.now() });
+
+    fs.writeFileSync(path.join(tmp, 'sample.txt'), 'ok');
+    const ok = spawnSync(
+      process.execPath,
+      [cli, 'reply', '--config', cfgPath, '--channel', 'discord', '--agent', 'alpha', '--body', 'chart', '--attach', './sample.txt', '--async'],
+      { cwd: tmp, encoding: 'utf8' }
+    );
+    assert.equal(ok.status, 0, ok.stderr);
+    const claimed = store.claimOutboxJobs();
+    assert.equal(claimed.length, 1);
+    assert.equal(fs.realpathSync(claimed[0].job.attachments[0]), fs.realpathSync(path.join(tmp, 'sample.txt')));
+    fs.unlinkSync(claimed[0].file);
+
+    const missing = spawnSync(
+      process.execPath,
+      [cli, 'reply', '--config', cfgPath, '--channel', 'discord', '--agent', 'alpha', '--body', 'chart', '--attach', './missing.txt', '--async'],
+      { cwd: tmp, encoding: 'utf8' }
+    );
+    assert.equal(missing.status, 2);
+    assert.match(missing.stderr, /attachment not found/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

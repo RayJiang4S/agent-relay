@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRuntimeAdapter } from '../adapters/runtime/registry.mjs';
 import { loadConfig } from './config.mjs';
 
 export function buildDropAlertBody(droppedAgents, liveCfg) {
@@ -148,6 +149,17 @@ export class ListenerDropWatchdog {
 
     const newlyAlertable = [];
     for (const agentId of configuredIds) {
+      const agentCfg = liveCfg.agents?.[agentId] || {};
+      let runtime = null;
+      try {
+        runtime = getRuntimeAdapter(agentCfg.runtime || 'wait-queue');
+      } catch {}
+      if (runtime?.mode === 'push') {
+        delete this.state.ever_online[agentId];
+        delete this.state.dropped_since[agentId];
+        delete this.state.alerted[agentId];
+        continue;
+      }
       const st = this.store.getListenerStatus(agentId);
       if (st.alive) {
         this.state.ever_online[agentId] = now;

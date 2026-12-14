@@ -206,13 +206,31 @@ function makeStore(config) {
   });
 }
 
+function safeRuntimeStatus(id, agent, store) {
+  const runtimeName = agent?.runtime || 'wait-queue';
+  try {
+    const runtime = getRuntimeAdapter(runtimeName);
+    return {
+      runtimeName,
+      runtimeMode: runtime.mode || 'pull',
+      status: runtime.getStatus(id, agent, store),
+    };
+  } catch {
+    return {
+      runtimeName,
+      runtimeMode: 'unknown',
+      status: store.getListenerStatus(id),
+    };
+  }
+}
+
 async function cmdDirectory(positionals, flags) {
   const config = loadConfig(flags.config);
   const store = makeStore(config);
   const query = (positionals[0] || '').trim().toLowerCase();
 
   const rows = Object.entries(config.agents).map(([id, agent]) => {
-    const st = store.getListenerStatus(id);
+    const { runtimeName, runtimeMode, status: st } = safeRuntimeStatus(id, agent, store);
     const aliases = Array.isArray(agent.aliases) ? agent.aliases : [];
     return {
       id,
@@ -221,7 +239,8 @@ async function cmdDirectory(positionals, flags) {
       scope: agent.scope || '-',
       aliases,
       status: st.mode,
-      runtime: agent.runtime || 'wait-queue',
+      runtime: runtimeName,
+      runtime_mode: runtimeMode,
     };
   }).filter((row) => {
     if (!query) return true;
@@ -311,15 +330,13 @@ async function cmdStatus(flags) {
   const config = loadConfig(flags.config);
   const store = makeStore(config);
   const agents = Object.entries(config.agents).map(([id, agent]) => {
-    const runtimeName = agent.runtime || 'wait-queue';
-    const runtime = getRuntimeAdapter(runtimeName);
-    const st = runtime.getStatus(id, agent, store);
+    const { runtimeName, runtimeMode, status: st } = safeRuntimeStatus(id, agent, store);
     const queued = store.peekCount(id);
     return {
       id,
       name: agent.name || id,
       runtime: runtimeName,
-      runtime_mode: runtime.mode,
+      runtime_mode: runtimeMode,
       listener: st.mode,
       alive: Boolean(st.alive),
       ...(st.pid ? { pid: st.pid } : {}),
@@ -611,8 +628,8 @@ async function cmdSend(flags) {
     console.error(`error: --max-hops must be a positive integer (got: ${flags['max-hops']})`);
     return 2;
   }
-  const attachments = flags.attach
-    ? (Array.isArray(flags.attach) ? flags.attach : [flags.attach])
+  const sendAttachments = flags.attach
+    ? (Array.isArray(flags.attach) ? flags.attach : [flags.attach]).map((p) => path.resolve(expandPath(String(p))))
     : [];
   const res = await sendPeerMessage({
     config,
@@ -624,7 +641,7 @@ async function cmdSend(flags) {
     threadId: flags.thread || '',
     hop: flags.hop !== undefined ? Number(flags.hop) : 0,
     maxHops: flags['max-hops'] !== undefined ? Number(flags['max-hops']) : 0,
-    attachments,
+    attachments: sendAttachments,
   });
   if (!res.ok) {
     console.error(`agent-relay send rejected: ${res.error}`);
@@ -645,7 +662,7 @@ async function cmdReply(flags) {
     ? fs.readFileSync(flags['body-file'], 'utf8')
     : String(flags.body || '');
   const attachments = flags.attach
-    ? (Array.isArray(flags.attach) ? flags.attach : [flags.attach])
+    ? (Array.isArray(flags.attach) ? flags.attach : [flags.attach]).map((p) => path.resolve(expandPath(String(p))))
     : [];
   if (!agent || (!body.trim() && (flags.voice || attachments.length === 0))) {
     console.error('usage: agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--attach <path>] [--voice] [--async]');
@@ -654,6 +671,16 @@ async function cmdReply(flags) {
   if (!hasChannelAdapter(channel)) {
     console.error(`unsupported reply channel: ${channel}`);
     return 2;
+  }
+  for (const attPath of attachments) {
+    if (!fs.existsSync(attPath)) {
+      console.error(`attachment not found: ${attPath}`);
+      return 2;
+    }
+    if (!fs.statSync(attPath).isFile()) {
+      console.error(`attachment is not a file: ${attPath}`);
+      return 2;
+    }
   }
 
   // Queue into the persistent daemon outbox so slow TTS/uploads never block a 2nd LLM turn

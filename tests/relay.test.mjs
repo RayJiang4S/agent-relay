@@ -3683,3 +3683,68 @@ test('doctor exits cleanly for local-bus-only configs without ffmpeg/daemon, and
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('CLI register --link and --conversation-id persist optional session links and surface cleanly in directory', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-link-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    execFileSync(process.execPath, [cli, 'init', '--empty', '--config', cfgPath], { encoding: 'utf8' });
+
+    // Agent A: explicit custom deep link via --link
+    const outA = execFileSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'lead-a', '--name', 'Lead A', '--project', 'app-a', '--link', 'vscode://workspace/session-1'],
+      { encoding: 'utf8' }
+    );
+    assert.match(outA, /link=vscode:\/\/workspace\/session-1/);
+
+    // Re-registering without --link preserves existing link
+    execFileSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'lead-a', '--scope', 'Updated scope'],
+      { encoding: 'utf8' }
+    );
+
+    // Agent B: --conversation-id auto-normalizes conversation:// link
+    execFileSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'lead-b', '--name', 'Lead B', '--project', 'app-b', '--conversation-id', 'conv-uuid-42'],
+      { encoding: 'utf8' }
+    );
+
+    // Agent C: no link registered
+    execFileSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'lead-c', '--name', 'Lead C', '--project', 'app-c'],
+      { encoding: 'utf8' }
+    );
+
+    // Agent D: manual config entry with only conversation_id
+    const rawCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    rawCfg.agents['lead-d'] = { name: 'Lead D', runtime: 'wait-queue', conversation_id: 'manual-uuid-99' };
+    fs.writeFileSync(cfgPath, JSON.stringify(rawCfg, null, 2));
+
+    const textAll = execFileSync(process.execPath, [cli, 'directory', '--config', cfgPath], { encoding: 'utf8' });
+    assert.match(textAll, /lead-a \(Lead A\).*\| link=vscode:\/\/workspace\/session-1/);
+    assert.match(textAll, /lead-b \(Lead B\).*\| link=conversation:\/\/conv-uuid-42/);
+    assert.match(textAll, /lead-d \(Lead D\).*\| link=conversation:\/\/manual-uuid-99/);
+    const lineC = textAll.split('\n').find((l) => l.includes('lead-c'));
+    assert.equal(lineC.includes('link='), false);
+
+    // Querying by conversation_id returns matching agent
+    const qJson = JSON.parse(execFileSync(process.execPath, [cli, 'directory', 'conv-uuid-42', '--json', '--config', cfgPath], { encoding: 'utf8' }));
+    assert.equal(qJson.agents.length, 1);
+    assert.equal(qJson.agents[0].id, 'lead-b');
+    assert.equal(qJson.agents[0].conversation_id, 'conv-uuid-42');
+    assert.equal(qJson.agents[0].link, 'conversation://conv-uuid-42');
+
+    // Agent C omits link and conversation_id completely
+    const allJson = JSON.parse(execFileSync(process.execPath, [cli, 'directory', '--json', '--config', cfgPath], { encoding: 'utf8' }));
+    const rowC = allJson.agents.find((a) => a.id === 'lead-c');
+    assert.equal('link' in rowC, false);
+    assert.equal('conversation_id' in rowC, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

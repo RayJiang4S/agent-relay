@@ -72,7 +72,7 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
 - **Cascade arm / re-arm**: When asked to arm or restore the relay listener (e.g. after an app restart), arm your own `agent-relay wait <my_agent_id>` first, then notify any standing peer leads in the **same project** via native `send_message` to arm theirs too.
 - **New standing leads vs temporary sub-leads**: Whenever spawning a new **permanent/standing** lead conversation, register it immediately so every other project can discover it, then arm its listener:
   ```bash
-  agent-relay register --id <id> --name "<display_name>" --project "<project>" --scope "<1-line scope>" --aliases "<a,b>"
+  agent-relay register --id <id> --name "<display_name>" --project "<project>" --scope "<1-line scope>" [--aliases "<a,b>"] [--link "<uri>"]
   ```
   Do **not** register short-lived single-task sub-leads (they report via native `send_message` and archive).
 - **Check live queue & listener status**:

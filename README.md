@@ -92,7 +92,7 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 
 - `agent-relay init [--empty] [--force] [--config <path>]` — Create config (`--empty` starts with zero sample agents/bindings)
 - `agent-relay install-skill [--target antigravity|agents|codex] [--dir <path>] [--force]` — Symlink `skills/agent-relay`
-- `agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-exec|codex-queue]`
+- `agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-exec|codex-queue] [--link "<uri>"] [--conversation-id "<id>"]`
 - `agent-relay unregister --id <id>` — Remove an agent from config
 - `agent-relay directory [query] [--json]` — Discover peers across projects and live listener state
 - `agent-relay status` — Show registered agents, live listener PIDs, queue depth, daemon, and voice usage

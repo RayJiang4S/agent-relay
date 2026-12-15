@@ -109,7 +109,7 @@ Usage:
   agent-relay doctor [--json] [--config <path>]
   agent-relay quota [--json] [--engine agy,codex,grok] [--timeout-ms <ms>]  (alias: usage)
   agent-relay directory [query] [--config <path>]
-  agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-queue|codex-exec]
+  agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-queue|codex-exec] [--link "<uri>"] [--conversation-id "<id>"]
   agent-relay unregister --id <id> [--config <path>]
   agent-relay daemon [--replace] [--quiet] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]
@@ -250,19 +250,29 @@ async function cmdDirectory(positionals, flags) {
   const rows = Object.entries(config.agents).map(([id, agent]) => {
     const { runtimeName, runtimeMode, status: st } = safeRuntimeStatus(id, agent, store);
     const aliases = Array.isArray(agent.aliases) ? agent.aliases : [];
+    const conversationId = agent.conversation_id ? String(agent.conversation_id).trim() : '';
+    const link = agent.link
+      ? String(agent.link).trim()
+      : conversationId
+        ? `conversation://${conversationId}`
+        : '';
     return {
       id,
       name: agent.name || id,
       project: agent.project || '-',
       scope: agent.scope || '-',
       aliases,
+      ...(link ? { link } : {}),
+      ...(conversationId ? { conversation_id: conversationId } : {}),
       status: st.mode,
       runtime: runtimeName,
       runtime_mode: runtimeMode,
     };
   }).filter((row) => {
     if (!query) return true;
-    const hay = [row.id, row.name, row.project, row.scope, ...row.aliases].join(' ').toLowerCase();
+    const hay = [row.id, row.name, row.project, row.scope, ...row.aliases, row.link || '', row.conversation_id || '']
+      .join(' ')
+      .toLowerCase();
     return hay.includes(query);
   });
 
@@ -276,7 +286,8 @@ async function cmdDirectory(positionals, flags) {
   }
   for (const r of rows) {
     const aliasStr = r.aliases.length ? ` | aliases=[${r.aliases.join(', ')}]` : '';
-    console.log(`- ${r.id} (${r.name}) [${r.status}] | project=${r.project} | scope=${r.scope}${aliasStr}`);
+    const linkStr = r.link ? ` | link=${r.link}` : '';
+    console.log(`- ${r.id} (${r.name}) [${r.status}] | project=${r.project} | scope=${r.scope}${aliasStr}${linkStr}`);
   }
   return 0;
 }
@@ -305,7 +316,23 @@ async function cmdRegister(flags) {
       : (Array.isArray(existing.aliases) ? existing.aliases : []);
     const runtime = flags.runtime ? String(flags.runtime).trim() : (existing.runtime || 'wait-queue');
 
-    raw.agents[id] = {
+    let conversationId = '';
+    if (flags['conversation-id'] !== undefined) {
+      conversationId = String(flags['conversation-id']).trim().replace(/^conversation:\/\//i, '');
+    } else if (existing.conversation_id) {
+      conversationId = String(existing.conversation_id).trim();
+    }
+
+    let link = '';
+    if (flags.link !== undefined) {
+      link = String(flags.link).trim();
+    } else if (flags['conversation-id'] !== undefined) {
+      link = conversationId ? `conversation://${conversationId}` : '';
+    } else if (existing.link) {
+      link = String(existing.link).trim();
+    }
+
+    const nextEntry = {
       ...existing,
       name: flags.name ? String(flags.name).trim() : (existing.name || id),
       runtime,
@@ -313,10 +340,16 @@ async function cmdRegister(flags) {
       ...(flags.scope || existing.scope ? { scope: String(flags.scope || existing.scope).trim() } : {}),
       ...(aliases.length ? { aliases } : {}),
     };
+    if (link) nextEntry.link = link;
+    else delete nextEntry.link;
+    if (conversationId) nextEntry.conversation_id = conversationId;
+    else delete nextEntry.conversation_id;
+
+    raw.agents[id] = nextEntry;
     return raw.agents[id];
   });
 
-  console.log(`registered agent=${id} name=${saved.name} project=${saved.project || '-'}`);
+  console.log(`registered agent=${id} name=${saved.name} project=${saved.project || '-'}${saved.link ? ` link=${saved.link}` : ''}`);
   return 0;
 }
 

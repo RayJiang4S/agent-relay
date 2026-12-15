@@ -8,6 +8,7 @@ import { DEFAULT_CONFIG_PATH, expandPath, loadConfig, resolveConfigPath, updateC
 import { createEnvelope, formatInboundBatch } from '../src/core/envelope.mjs';
 import { isAgentRelayProcess, terminateAndWait } from '../src/core/proc.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
+import { runDoctor } from '../src/core/doctor.mjs';
 import { buildDropAlertBody, buildPushFailureAlertBody, ListenerDropWatchdog, runNotifyCommand } from '../src/core/watchdog.mjs';
 import { createChannelAdapter, hasChannelAdapter } from '../src/adapters/channel/registry.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
@@ -23,6 +24,7 @@ const BOOLEAN_FLAGS = new Set([
   'force',
   'json',
   'replace',
+  'quiet',
   'embed',
   'private',
   'stdin',
@@ -101,10 +103,11 @@ Usage:
   agent-relay init [--empty] [--force] [--config <path>]
   agent-relay install-skill [--target antigravity|agents|codex] [--dir <path>] [--force]
   agent-relay status [--json] [--config <path>]
+  agent-relay doctor [--json] [--config <path>]
   agent-relay directory [query] [--config <path>]
   agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-queue]
   agent-relay unregister --id <id> [--config <path>]
-  agent-relay daemon [--replace] [--config <path>]
+  agent-relay daemon [--replace] [--quiet] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]
   agent-relay send --from <agent> --to <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
   agent-relay reply --channel discord --agent <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
@@ -416,7 +419,9 @@ async function cmdStatus(flags) {
 
 async function cmdDaemon(flags) {
   const config = loadConfig(flags.config);
-  const store = makeStore(config, { quietStdout: Boolean(flags.json) });
+  const store = makeStore(config, {
+    quietStdout: Boolean(flags.quiet || flags.json || process.env.AGENT_RELAY_QUIET_STDOUT === '1'),
+  });
   const existing = store.getDaemonStatus();
   if (existing.alive && existing.pid !== process.pid && isAgentRelayProcess(existing.pid)) {
     if (!flags.replace) {
@@ -1063,7 +1068,32 @@ async function cmdTestPush(positionals, flags) {
   return 0;
 }
 
-const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply', 'discord', 'test-push']);
+async function cmdDoctor(flags) {
+  const cfgPath = resolveConfigPath(flags.config);
+  const config = loadConfig(cfgPath);
+  const result = await runDoctor({
+    config,
+    configPath: cfgPath,
+    repoRoot: REPO_ROOT,
+    ...(flags['api-base'] ? { apiBase: String(flags['api-base']) } : {}),
+  });
+
+  if (flags.json) {
+    console.log(JSON.stringify(result, null, 2));
+    return result.ok ? 0 : 1;
+  }
+
+  const icon = (s) => (s === 'ok' ? '✔' : s === 'warn' ? '⚠' : '✖');
+  for (const c of result.checks) {
+    console.log(`${icon(c.status)} [${c.category}] ${c.id}: ${c.detail}`);
+  }
+  console.log(
+    `\ndoctor summary: ok=${result.summary.ok} warn=${result.summary.warn} fail=${result.summary.fail}`
+  );
+  return result.ok ? 0 : 1;
+}
+
+const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply', 'discord', 'test-push', 'doctor']);
 
 async function ensureEnvProxyForNetwork(sub, flags) {
   if (!NETWORK_SUBCOMMANDS.has(sub)) return;
@@ -1143,6 +1173,7 @@ async function main() {
   if (sub === 'send') return cmdSend(flags);
   if (sub === 'reply') return cmdReply(flags);
   if (sub === 'test-push') return cmdTestPush(positionals, flags);
+  if (sub === 'doctor') return cmdDoctor(flags);
   if (sub === 'discord') return cmdDiscord(positionals, flags);
 
   console.error(`unknown subcommand: ${sub}`);

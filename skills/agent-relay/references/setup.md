@@ -42,9 +42,10 @@ Register standing conversations in `~/.config/agent-relay/config.json` (or via C
    - Set `"require_mention": true` for shared multi-person channels so the bot only responds when `@mentioned` or directly replied to; optionally set `"bypass_mention_for_roles": ["..."]` or `"bypass_mention_for_users": ["..."]` to exempt specific roles/users from `@mention`, and `"allowed_roles": ["..."]` to lock private channels to specific roles.
    - Multiple bindings sharing the same `bot_token_ref` automatically share a single Gateway WebSocket connection and route by `channel_id`.
    - Replies default to `"ping_on_reply": true` so mobile/iPad Discord icons show red numeric badges on replies (set `"ping_on_reply": false` on a binding to mute reply pings). Proactive pushes (without `--reply-to`) trigger mobile red badges via `--mention <user_id_or_alias>` or binding-level `"default_mention_users": ["<user_id>"]`.
-   - Outbound replies support `--attach <path>` (repeatable) and status inspection supports `agent-relay status --json`.
+   - Outbound replies support `--attach <path>` (repeatable) and status inspection supports `agent-relay status --json` and `agent-relay doctor [--json]` (verifies Bot intents, 64-bit channel permissions including `SEND_VOICE_MESSAGES`, voice binaries/keys, and skill symlinks).
+   - Inbound attachments are automatically pruned after `defaults.attachment_retention_days` (default `7` days, including empty channel subdirectories).
    - Discord channel provisioning (requires Bot role `Manage Channels` + `Manage Permissions`): inspect guilds/channels with `agent-relay discord guilds` and `agent-relay discord channels --agent <id>`, create private voice-enabled channels idempotently with `agent-relay discord create-channel --agent <id> --category "<category>" --name "<name>" --private --allow-user <user_id>`, and add members later with `agent-relay discord grant-channel --agent <id> --channel-id <id> --allow-user <user_id>`.
-4. Run `agent-relay daemon` persistently via macOS LaunchAgent (`~/Library/LaunchAgents/com.agent-relay.daemon.plist`) or Linux `systemd --user`.
+4. Run `agent-relay daemon --quiet` persistently via macOS LaunchAgent (`~/Library/LaunchAgents/com.agent-relay.daemon.plist`) or Linux `systemd --user` (`--quiet` keeps rotating logs in `state/relay.log` only, preventing duplicate unrotated `stdout.log` growth).
 
 ## 4. Optional: Dual-Tier Voice Replies (`VoiceAdapter`)
 
@@ -53,6 +54,7 @@ Register standing conversations in `~/.config/agent-relay/config.json` (or via C
 When the agent calls `agent-relay reply --voice`, `DualTierVoiceRouter` synthesizes a native Discord Voice Message (OGG/Opus + 256-bin waveform):
 - **Zero-cost default (`edge-tts`)**: Works with no paid API key (requires `ffmpeg`/`ffprobe` and `edge-tts` or `uvx edge-tts`).
 - **Optional premium tier (`gemini-3.8-flash-tts`)**: Set `voice.premium.api_key_ref` (e.g. `env:GEMINI_API_KEY` or `keychain:...`) and `voice.premium.daily_char_limit`. In `mode: "auto"`, missing keys, budget limits, or transient API errors seamlessly fall back to `edge-tts`. Per-agent voice overrides go under `agents.<id>.voice`.
+- **Style language consistency tip**: Write `voice.premium.style` in the **same language** as the target spoken output (e.g., use natural Chinese pacing/tone cues for Chinese voices rather than English words like `deliberate`, which can introduce a slight English accent or overly slow pacing).
 
 ## 5. Arm Standing Conversations
 

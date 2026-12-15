@@ -14,16 +14,86 @@ const DISCORD_VOICE_FLAG = 1 << 13; // 8192
 const USER_AGENT = 'AgentRelay/0.1';
 const RETRYABLE_HTTP = new Set([429, 500, 502, 503, 504]);
 
-// 64-bit Discord permission flags (BigInt required because SEND_VOICE_MESSAGES exceeds 32 bits)
+// 64-bit Discord permission & application flags (BigInt required because SEND_VOICE_MESSAGES exceeds 32 bits)
+export const DISCORD_APP_FLAG_MESSAGE_CONTENT = 1 << 18;
+export const DISCORD_APP_FLAG_MESSAGE_CONTENT_LIMITED = 1 << 19;
+export const DISCORD_PERM_ADMIN = 1n << 3n;
 export const DISCORD_PERM_VIEW_CHANNEL = 1n << 10n;
+export const DISCORD_PERM_SEND_VOICE = 1n << 46n;
+export const DISCORD_REQUIRED_TEXT_PERMS = {
+  VIEW_CHANNEL: 1n << 10n,
+  SEND_MESSAGES: 1n << 11n,
+  READ_MESSAGE_HISTORY: 1n << 16n,
+  ATTACH_FILES: 1n << 15n,
+  EMBED_LINKS: 1n << 14n,
+  ADD_REACTIONS: 1n << 6n,
+};
 export const DISCORD_PERM_MEMBER_DEFAULT =
-  (1n << 6n) |   // ADD_REACTIONS
-  (1n << 10n) |  // VIEW_CHANNEL
-  (1n << 11n) |  // SEND_MESSAGES
-  (1n << 14n) |  // EMBED_LINKS
-  (1n << 15n) |  // ATTACH_FILES
-  (1n << 16n) |  // READ_MESSAGE_HISTORY
-  (1n << 46n);   // SEND_VOICE_MESSAGES
+  DISCORD_REQUIRED_TEXT_PERMS.ADD_REACTIONS |
+  DISCORD_REQUIRED_TEXT_PERMS.VIEW_CHANNEL |
+  DISCORD_REQUIRED_TEXT_PERMS.SEND_MESSAGES |
+  DISCORD_REQUIRED_TEXT_PERMS.EMBED_LINKS |
+  DISCORD_REQUIRED_TEXT_PERMS.ATTACH_FILES |
+  DISCORD_REQUIRED_TEXT_PERMS.READ_MESSAGE_HISTORY |
+  DISCORD_PERM_SEND_VOICE;
+
+/**
+ * Compute effective 64-bit BigInt channel permissions for a bot member following Discord's overwrite precedence.
+ */
+export function computeChannelPermissions({ guildId, botUserId = '', botRoleIds = [], guildRoles = [], overwrites = [] }) {
+  const gid = String(guildId || '').trim();
+  const uid = String(botUserId || '').trim();
+  const rolePerms = new Map();
+  for (const r of guildRoles || []) {
+    if (r && r.id !== undefined) {
+      rolePerms.set(String(r.id), BigInt(r.permissions || '0'));
+    }
+  }
+
+  let base = rolePerms.get(gid) ?? 0n;
+  const botRoleSet = new Set((botRoleIds || []).map((id) => String(id)));
+  for (const rid of botRoleSet) {
+    base |= rolePerms.get(rid) ?? 0n;
+  }
+  if ((base & DISCORD_PERM_ADMIN) === DISCORD_PERM_ADMIN) {
+    return ~0n;
+  }
+
+  let perms = base;
+  const owList = Array.isArray(overwrites) ? overwrites : [];
+  const everyoneOw = owList.find((o) => String(o?.id) === gid);
+  if (everyoneOw) {
+    perms = (perms & ~BigInt(everyoneOw.deny || '0')) | BigInt(everyoneOw.allow || '0');
+  }
+
+  let roleDeny = 0n;
+  let roleAllow = 0n;
+  for (const ow of owList) {
+    if (Number(ow?.type) === 0 && botRoleSet.has(String(ow?.id)) && String(ow?.id) !== gid) {
+      roleDeny |= BigInt(ow.deny || '0');
+      roleAllow |= BigInt(ow.allow || '0');
+    }
+  }
+  perms = (perms & ~roleDeny) | roleAllow;
+
+  if (uid) {
+    const memberOw = owList.find((o) => Number(o?.type) === 1 && String(o?.id) === uid);
+    if (memberOw) {
+      perms = (perms & ~BigInt(memberOw.deny || '0')) | BigInt(memberOw.allow || '0');
+    }
+  }
+  return perms;
+}
+
+export function missingChannelPermissions(effectiveBits, { checkVoice = true } = {}) {
+  const bits = BigInt(effectiveBits ?? 0n);
+  const missingRequired = [];
+  for (const [name, mask] of Object.entries(DISCORD_REQUIRED_TEXT_PERMS)) {
+    if ((bits & mask) !== mask) missingRequired.push(name);
+  }
+  const missingVoice = checkVoice ? (bits & DISCORD_PERM_SEND_VOICE) !== DISCORD_PERM_SEND_VOICE : false;
+  return { missingRequired, missingVoice };
+}
 
 /**
  * Build Discord permission_overwrites for a private channel:
@@ -466,6 +536,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
     let ws = null;
     let hb = null;
+    let hbInitTimer = null;
     let reconnectTimer = null;
     let stopped = false;
     let seq = null;
@@ -476,6 +547,10 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     let retryMs = 2000;
 
     const stopHb = () => {
+      if (hbInitTimer) {
+        clearTimeout(hbInitTimer);
+        hbInitTimer = null;
+      }
       if (hb) {
         clearInterval(hb);
         hb = null;
@@ -509,7 +584,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
             const interval = payload.d?.heartbeat_interval || 41250;
             stopHb();
             awaitingAck = false;
-            hb = setInterval(() => {
+            const sendBeat = () => {
               if (!ws || ws.readyState !== WebSocket.OPEN) return;
               if (awaitingAck) {
                 store.log(`DISCORD_ZOMBIE_HEARTBEAT bindings=[${groupTags}] closing_ws`);
@@ -519,7 +594,13 @@ export class DiscordChannelAdapter extends ChannelAdapter {
               }
               awaitingAck = true;
               ws.send(JSON.stringify({ op: 1, d: seq }));
-            }, interval);
+            };
+            const jitterMs = Math.max(1000, Math.floor(interval * (0.2 + 0.6 * Math.random())));
+            hbInitTimer = setTimeout(() => {
+              hbInitTimer = null;
+              sendBeat();
+              hb = setInterval(sendBeat, interval);
+            }, jitterMs);
             if (sessionId && seq !== null) {
               ws.send(JSON.stringify({
                 op: 6,
@@ -883,6 +964,33 @@ export class DiscordChannelAdapter extends ChannelAdapter {
   async getSelf({ config, tokenRef = '', agent = '', apiBase = DISCORD_API } = {}) {
     const token = resolveBotToken(config, { tokenRef, agent });
     return discordRestJson('GET', '/users/@me', token, undefined, apiBase);
+  }
+
+  async getApplication({ config, tokenRef = '', agent = '', apiBase = DISCORD_API } = {}) {
+    const token = resolveBotToken(config, { tokenRef, agent });
+    return discordRestJson('GET', '/applications/@me', token, undefined, apiBase);
+  }
+
+  async getChannel({ config, tokenRef = '', agent = '', channelId, apiBase = DISCORD_API } = {}) {
+    const cid = String(channelId || '').trim();
+    if (!cid) throw new Error('getChannel requires channelId');
+    const token = resolveBotToken(config, { tokenRef, agent });
+    return discordRestJson('GET', `/channels/${cid}`, token, undefined, apiBase);
+  }
+
+  async getGuildRoles({ config, tokenRef = '', agent = '', guildId, apiBase = DISCORD_API } = {}) {
+    const gid = String(guildId || '').trim();
+    if (!gid) throw new Error('getGuildRoles requires guildId');
+    const token = resolveBotToken(config, { tokenRef, agent });
+    return discordRestJson('GET', `/guilds/${gid}/roles`, token, undefined, apiBase);
+  }
+
+  async getGuildMember({ config, tokenRef = '', agent = '', guildId, userId, apiBase = DISCORD_API } = {}) {
+    const gid = String(guildId || '').trim();
+    const uid = String(userId || '').trim();
+    if (!gid || !uid) throw new Error('getGuildMember requires guildId and userId');
+    const token = resolveBotToken(config, { tokenRef, agent });
+    return discordRestJson('GET', `/guilds/${gid}/members/${uid}`, token, undefined, apiBase);
   }
 
   async listGuilds({ config, tokenRef = '', agent = '', apiBase = DISCORD_API } = {}) {

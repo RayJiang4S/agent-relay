@@ -246,6 +246,11 @@ export class RelayStateStore {
           }
         } catch {}
       }
+      if (dir !== this.attachmentDir) {
+        try {
+          if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+        } catch {}
+      }
     };
     try {
       walk(this.attachmentDir);

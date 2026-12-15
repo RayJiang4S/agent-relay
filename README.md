@@ -85,9 +85,10 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 - `agent-relay unregister --id <id>` — Remove an agent from config
 - `agent-relay directory [query] [--json]` — Discover peers across projects and live listener state
 - `agent-relay status` — Show registered agents, live listener PIDs, queue depth, daemon, and voice usage
+- `agent-relay doctor [--json]` — Read-only diagnostics for config, runtime CLIs, voice toolchain, and Discord intents/permissions
 - `agent-relay wait <agent_id>` — Arm standing background listener (`0% CPU` while idle)
-- `agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>]`
-- `agent-relay daemon` / `agent-relay reply` — Optional IM channel daemon & outbound reply (see [setup guide](skills/agent-relay/references/setup.md))
+- `agent-relay send --from <agent> --to <agent> --body <text|-> [--kind request|reply|notify] [--thread <id>] [--hop <n>]`
+- `agent-relay daemon [--quiet]` / `agent-relay reply` — Optional IM channel daemon & outbound reply (see [setup guide](skills/agent-relay/references/setup.md))
 
 ## Optional: Discord & Voice Setup
 

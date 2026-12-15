@@ -8,11 +8,15 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   buildPrivateChannelOverwrites,
+  computeChannelPermissions,
+  DISCORD_PERM_ADMIN,
   DISCORD_PERM_MEMBER_DEFAULT,
+  DISCORD_PERM_SEND_VOICE,
   DISCORD_PERM_VIEW_CHANNEL,
   DiscordChannelAdapter,
   extractReplyContext,
   groupBindingsByToken,
+  missingChannelPermissions,
   resolveMentionUserIds,
   splitPlainChunks,
 } from '../src/adapters/channel/discord.mjs';
@@ -2374,6 +2378,189 @@ test('CLI send and reply read literal backticks and $VARS from stdin via --body 
     assert.equal(outboxJobs[0].job.body, literalMarkdown);
     assert.equal(outboxJobs[1].job.body, literalMarkdown);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('computeChannelPermissions handles role base bits, ADMINISTRATOR bypass, and 64-bit SEND_VOICE_MESSAGES overwrites', () => {
+  const textBits = String(
+    (1n << 10n) | (1n << 11n) | (1n << 14n) | (1n << 15n) | (1n << 16n) | (1n << 6n)
+  );
+  // Base grants text only; user overwrite adds 64-bit SEND_VOICE_MESSAGES
+  const permsWithVoice = computeChannelPermissions({
+    guildId: 'g1',
+    botUserId: 'bot1',
+    botRoleIds: ['r_bot'],
+    guildRoles: [
+      { id: 'g1', permissions: '0' },
+      { id: 'r_bot', permissions: textBits },
+    ],
+    overwrites: [
+      { id: 'g1', type: 0, allow: '0', deny: String(DISCORD_PERM_VIEW_CHANNEL) },
+      { id: 'bot1', type: 1, allow: String(DISCORD_PERM_VIEW_CHANNEL | DISCORD_PERM_SEND_VOICE), deny: '0' },
+    ],
+  });
+  assert.deepEqual(missingChannelPermissions(permsWithVoice, { checkVoice: true }), {
+    missingRequired: [],
+    missingVoice: false,
+  });
+
+  // Missing SEND_VOICE_MESSAGES without user overwrite
+  const permsNoVoice = computeChannelPermissions({
+    guildId: 'g1',
+    botUserId: 'bot1',
+    botRoleIds: ['r_bot'],
+    guildRoles: [
+      { id: 'g1', permissions: '0' },
+      { id: 'r_bot', permissions: textBits },
+    ],
+    overwrites: [],
+  });
+  assert.deepEqual(missingChannelPermissions(permsNoVoice, { checkVoice: true }), {
+    missingRequired: [],
+    missingVoice: true,
+  });
+
+  // ADMINISTRATOR bypasses channel denies
+  const adminPerms = computeChannelPermissions({
+    guildId: 'g1',
+    botUserId: 'bot1',
+    botRoleIds: ['r_admin'],
+    guildRoles: [
+      { id: 'g1', permissions: '0' },
+      { id: 'r_admin', permissions: String(DISCORD_PERM_ADMIN) },
+    ],
+    overwrites: [{ id: 'g1', type: 0, allow: '0', deny: String(DISCORD_PERM_VIEW_CHANNEL) }],
+  });
+  assert.deepEqual(missingChannelPermissions(adminPerms, { checkVoice: true }), {
+    missingRequired: [],
+    missingVoice: false,
+  });
+});
+
+test('pruneOldAttachments deletes expired files and removes empty channel subdirectories without removing root', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-att-prune-'));
+  const stateDir = path.join(tmp, 'state');
+  const attDir = path.join(tmp, 'att');
+  const chEmpty = path.join(attDir, 'ch_expired');
+  const chKeep = path.join(attDir, 'ch_active');
+  fs.mkdirSync(chEmpty, { recursive: true });
+  fs.mkdirSync(chKeep, { recursive: true });
+
+  const oldFile = path.join(chEmpty, 'old.ogg');
+  const freshFile = path.join(chKeep, 'fresh.ogg');
+  fs.writeFileSync(oldFile, 'old');
+  fs.writeFileSync(freshFile, 'fresh');
+
+  const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(oldFile, tenDaysAgo, tenDaysAgo);
+
+  try {
+    const store = new RelayStateStore({ stateDir, attachmentDir: attDir, attachmentRetentionDays: 7, quietStdout: true });
+    const deleted = store.pruneOldAttachments();
+    assert.equal(deleted, 1);
+    assert.equal(fs.existsSync(attDir), true);
+    assert.equal(fs.existsSync(chEmpty), false);
+    assert.equal(fs.existsSync(freshFile), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI doctor verifies Bot MESSAGE_CONTENT intent, 64-bit channel permissions, and fails cleanly when intent is missing', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-doctor-'));
+  const stateDir = path.join(tmp, 'state');
+  const cfgPath = path.join(tmp, 'config.json');
+  const prevTok = process.env.TEST_DOC_BOT_TOKEN;
+  process.env.TEST_DOC_BOT_TOKEN = 'mock-doc-token';
+  let appFlags = 1 << 18; // MESSAGE_CONTENT
+
+  const allNeeded = String(DISCORD_PERM_MEMBER_DEFAULT);
+  const server = http.createServer((req, res) => {
+    if (req.url === '/users/@me' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'bot1', username: 'doc-bot' }));
+      return;
+    }
+    if (req.url === '/applications/@me' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'bot1', flags: appFlags }));
+      return;
+    }
+    if (req.url === '/channels/ch1' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'ch1',
+          guild_id: 'g1',
+          name: 'room-1',
+          permission_overwrites: [{ id: 'bot1', type: 1, allow: allNeeded, deny: '0' }],
+        })
+      );
+      return;
+    }
+    if (req.url === '/guilds/g1/roles' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 'g1', permissions: '0' }]));
+      return;
+    }
+    if (req.url === '/guilds/g1/members/bot1' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ user: { id: 'bot1' }, roles: [] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const apiBase = `http://127.0.0.1:${server.address().port}`;
+  const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+
+  try {
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schema_version: 1,
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        agents: { chief: { name: 'Chief', runtime: 'wait-queue' } },
+        users: { u1: { name: 'Owner', role: 'owner', allowed_agents: ['*'] } },
+        channels: {
+          discord: {
+            enabled: true,
+            bindings: [{ agent: 'chief', channel_id: 'ch1', bot_token_ref: 'env:TEST_DOC_BOT_TOKEN', enabled: true }],
+          },
+        },
+        voice: { enabled: true, mode: 'free' },
+      })
+    );
+
+    const runCli = () =>
+      new Promise((resolve) => {
+        execFile(
+          process.execPath,
+          [cliPath, 'doctor', '--api-base', apiBase, '--config', cfgPath, '--json'],
+          { encoding: 'utf8' },
+          (err, stdout) => resolve({ code: err ? err.code || 1 : 0, json: JSON.parse(stdout) })
+        );
+      });
+
+    const okRes = await runCli();
+    assert.equal(okRes.code, 0);
+    assert.equal(okRes.json.ok, true);
+    assert.equal(okRes.json.checks.find((c) => c.id === 'discord.intent.bot1').status, 'ok');
+    assert.equal(okRes.json.checks.find((c) => c.id === 'discord.channel.chief').status, 'ok');
+
+    appFlags = 0;
+    const failRes = await runCli();
+    assert.equal(failRes.code, 1);
+    assert.equal(failRes.json.ok, false);
+    assert.equal(failRes.json.checks.find((c) => c.id === 'discord.intent.bot1').status, 'fail');
+  } finally {
+    if (prevTok === undefined) delete process.env.TEST_DOC_BOT_TOKEN;
+    else process.env.TEST_DOC_BOT_TOKEN = prevTok;
+    server.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

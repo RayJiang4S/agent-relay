@@ -3322,6 +3322,8 @@ if (promptText.includes('TRIGGER_IS_ERROR')) {
     assert.equal(replies[1], 'Resumed grok reply');
 
     const captures = fs.readFileSync(captureLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(captures[0].argv.includes('-p'), false);
+    assert.equal(captures[0].argv.includes('--single'), false);
     assert.equal(captures[0].argv.includes('-c'), false);
     assert.equal(captures[0].argv.includes('-r'), false);
     assert.equal(captures[0].argv.includes('--no-memory'), true);
@@ -3581,4 +3583,26 @@ console.log(JSON.stringify({
     }
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('summarizeProcessError extracts root error line instead of trailing clap help hints', async () => {
+  const { summarizeProcessError } = await import('../src/adapters/runtime/push-runner.mjs');
+  const clapStderr = [
+    "error: the argument '--single [<PROMPT>]' cannot be used with '--prompt-file <PATH>'",
+    '',
+    'Usage: grok [OPTIONS] [PROMPT]... [COMMAND]',
+    '',
+    "For more information, try '--help'.",
+  ].join('\n');
+  assert.equal(
+    summarizeProcessError(clapStderr, '', 2),
+    "error: the argument '--single [<PROMPT>]' cannot be used with '--prompt-file <PATH>'"
+  );
+
+  const errorWithCause = 'warning line\nerror: authentication failed\ncheck your token\nFor more information, try \'--help\'.';
+  assert.equal(summarizeProcessError(errorWithCause, '', 1), 'error: authentication failed | check your token');
+
+  const plainMulti = 'line one detail\nline two detail\nline three detail';
+  assert.equal(summarizeProcessError(plainMulti, '', 1), 'line one detail | line two detail');
+  assert.equal(summarizeProcessError('', '', 7), 'exit_code=7');
 });

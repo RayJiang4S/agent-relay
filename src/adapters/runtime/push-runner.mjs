@@ -15,6 +15,37 @@ function appendTail(cur, chunk, maxBytes = 65536) {
   return next.length > maxBytes ? next.slice(next.length - maxBytes) : next;
 }
 
+const CLI_ERR_NOISE_RE = /^(for more information\b|usage:|try ['"`]?--help)/i;
+
+/**
+ * Extract a concise, informative error summary from multi-line CLI stderr/stdout,
+ * preferring explicit `error:`/`fatal:` lines over trailing clap help hints.
+ */
+export function summarizeProcessError(stderr, stdout, exitCode = 1) {
+  const raw = String(stderr || '').trim() || String(stdout || '').trim();
+  if (!raw) return `exit_code=${exitCode}`;
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return `exit_code=${exitCode}`;
+
+  const errIdx = lines.findIndex((l) => /^(error|fatal|exception)\b[:\s]/i.test(l));
+  if (errIdx >= 0) {
+    const picked = [lines[errIdx]];
+    if (errIdx + 1 < lines.length && !CLI_ERR_NOISE_RE.test(lines[errIdx + 1])) {
+      picked.push(lines[errIdx + 1]);
+    }
+    return picked.join(' | ').slice(0, 200);
+  }
+
+  const meaningful = lines.filter((l) => !CLI_ERR_NOISE_RE.test(l));
+  if (meaningful.length > 0) {
+    return meaningful.slice(0, 2).join(' | ').slice(0, 200);
+  }
+  return lines[lines.length - 1].slice(0, 200);
+}
+
 function tryParseJsonObject(raw) {
   try {
     const parsed = JSON.parse(raw);
@@ -421,7 +452,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
               ? `timeout(${timeoutMs}ms)`
               : parsed.error
                 ? parsed.error.slice(0, 200)
-                : (res.stderr.trim() || res.stdout.trim() || `exit_code=${res.code}`).split(/\r?\n/).slice(-1)[0].slice(0, 200);
+                : summarizeProcessError(res.stderr, res.stdout, res.code);
           const isEphemeral = spec.ephemeral === true;
           const nextSessionId = isEphemeral ? (prev.session_id || '') : (parsed.sessionId || prev.session_id || '');
           let nextThreadSessions = prev.thread_sessions && typeof prev.thread_sessions === 'object' ? { ...prev.thread_sessions } : undefined;

@@ -162,7 +162,7 @@ export function resolveGrokCliOverrides(agentCfg, items = []) {
 }
 
 /**
- * Push RuntimeAdapter for headless Grok Build CLI (`grok -p --prompt-file ... --output-format json`).
+ * Push RuntimeAdapter for headless Grok Build CLI (`grok --prompt-file ... --output-format json`).
  */
 export class GrokCliRuntimeAdapter extends PushRuntimeAdapter {
   constructor() {
@@ -220,7 +220,7 @@ export class GrokCliRuntimeAdapter extends PushRuntimeAdapter {
     fs.writeFileSync(promptFile, prompt, { mode: 0o600 });
 
     const outputFormat = String(opts.output_format || 'json');
-    const args = ['-p', '--prompt-file', promptFile];
+    const args = ['--prompt-file', promptFile];
 
     if (resumeSessionId) {
       args.push('-r', resumeSessionId);

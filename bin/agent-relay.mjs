@@ -143,6 +143,10 @@ async function cmdInit(flags) {
       ...(raw.watchdog || {}),
       enabled: false,
     };
+    raw.voice = {
+      ...(raw.voice || {}),
+      enabled: false,
+    };
     const tmp = `${dest}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, dest);

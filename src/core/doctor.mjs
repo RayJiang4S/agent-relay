@@ -40,7 +40,7 @@ const DEFAULT_PUSH_BIN = {
 /**
  * Run non-destructive, read-only diagnostics across config, daemon, runtimes, skills, voice, and Discord bots/channels.
  */
-export async function runDoctor({ config, configPath, repoRoot, apiBase, skillCandidates = DEFAULT_SKILL_CANDIDATES } = {}) {
+export async function runDoctor({ config, configPath, repoRoot, apiBase, skillCandidates = DEFAULT_SKILL_CANDIDATES, commandExistsFn = commandExists } = {}) {
   const checks = [];
   const push = (id, category, status, detail) => {
     checks.push({ id, category, status, detail });
@@ -67,12 +67,25 @@ export async function runDoctor({ config, configPath, repoRoot, apiBase, skillCa
   );
 
   // 2. Daemon & Runtimes
+  const hasExternalChannel = Boolean(config.channels?.discord?.enabled);
+  const hasPushAgent = Object.values(config.agents || {}).some((agentCfg) => {
+    try {
+      return getRuntimeAdapter(agentCfg?.runtime || 'wait-queue').mode === 'push';
+    } catch {
+      return false;
+    }
+  });
+  const needsDaemon = hasExternalChannel || Boolean(config.watchdog?.enabled) || hasPushAgent;
   const daemonSt = store.getDaemonStatus();
   push(
     'daemon.status',
     'runtime',
-    daemonSt.alive ? 'ok' : 'warn',
-    daemonSt.alive ? `running (pid=${daemonSt.pid})` : 'offline (run `agent-relay daemon`)'
+    daemonSt.alive ? 'ok' : needsDaemon ? 'warn' : 'ok',
+    daemonSt.alive
+      ? `running (pid=${daemonSt.pid})`
+      : needsDaemon
+        ? 'offline (run `agent-relay daemon`)'
+        : 'not required (local peer-bus mode)'
   );
 
   let pullListening = 0;
@@ -88,7 +101,7 @@ export async function runDoctor({ config, configPath, repoRoot, apiBase, skillCa
     }
     if (runtime.mode === 'push') {
       const bin = agentCfg?.runtime_options?.command || DEFAULT_PUSH_BIN[rtName] || '';
-      const hasBin = commandExists(bin);
+      const hasBin = commandExistsFn(bin);
       const pst = runtime.getStatus(agentId, agentCfg, store);
       const failNote = pst.consecutive_failures > 0 ? ` consecutive_failures=${pst.consecutive_failures}` : '';
       push(
@@ -140,14 +153,15 @@ export async function runDoctor({ config, configPath, repoRoot, apiBase, skillCa
   if (config.voice?.enabled === false) {
     push('voice.config', 'voice', 'ok', 'disabled');
   } else {
-    const hasFfmpeg = commandExists('ffmpeg');
-    const hasFfprobe = commandExists('ffprobe');
-    const hasEdge = commandExists('edge-tts') || commandExists('uvx');
+    const hasFfmpeg = commandExistsFn('ffmpeg');
+    const hasFfprobe = commandExistsFn('ffprobe');
+    const hasEdge = commandExistsFn('edge-tts') || commandExistsFn('uvx');
+    const binariesOk = hasFfmpeg && hasFfprobe;
     push(
       'voice.binaries',
       'voice',
-      hasFfmpeg && hasFfprobe ? (hasEdge ? 'ok' : 'warn') : 'fail',
-      `ffmpeg=${hasFfmpeg ? 'ok' : 'missing'} ffprobe=${hasFfprobe ? 'ok' : 'missing'} edge-tts/uvx=${hasEdge ? 'ok' : 'missing'}`
+      binariesOk ? (hasEdge ? 'ok' : 'warn') : hasExternalChannel ? 'fail' : 'warn',
+      `ffmpeg=${hasFfmpeg ? 'ok' : 'missing'} ffprobe=${hasFfprobe ? 'ok' : 'missing'} edge-tts/uvx=${hasEdge ? 'ok' : 'missing'}${!hasExternalChannel && !binariesOk ? ' (no IM channel enabled; voice unused)' : ''}`
     );
 
     const voiceMode = String(config.voice?.mode || 'auto').toLowerCase();
@@ -158,13 +172,13 @@ export async function runDoctor({ config, configPath, repoRoot, apiBase, skillCa
         push(
           'voice.premium_key',
           'voice',
-          secret ? 'ok' : 'fail',
+          secret ? 'ok' : hasExternalChannel ? 'fail' : 'warn',
           secret
             ? `resolved (${apiKeyRef.split(':')[0]}) model=${config.voice?.premium?.model || 'gemini-3.8-flash-tts'}`
             : `resolved empty key (${apiKeyRef})`
         );
       } catch (err) {
-        push('voice.premium_key', 'voice', 'fail', `failed to resolve ${apiKeyRef}: ${err?.message || err}`);
+        push('voice.premium_key', 'voice', hasExternalChannel ? 'fail' : 'warn', `failed to resolve ${apiKeyRef}: ${err?.message || err}`);
       }
     } else if (voiceMode !== 'free') {
       push('voice.premium_key', 'voice', 'warn', 'no premium api_key_ref configured (mode=auto will fall back to edge-tts)');

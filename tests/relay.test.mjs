@@ -561,6 +561,7 @@ test('CLI init --empty creates clean agent registry and supports register + unre
     assert.equal(parsed.channels.discord.enabled, false);
     assert.deepEqual(parsed.channels.discord.bindings, []);
     assert.equal(parsed.watchdog.enabled, false);
+    assert.equal(parsed.voice.enabled, false);
 
     execFileSync(
       process.execPath,
@@ -2532,7 +2533,7 @@ test('CLI doctor verifies Bot MESSAGE_CONTENT intent, 64-bit channel permissions
             bindings: [{ agent: 'chief', channel_id: 'ch1', bot_token_ref: 'env:TEST_DOC_BOT_TOKEN', enabled: true }],
           },
         },
-        voice: { enabled: true, mode: 'free' },
+        voice: { enabled: false, mode: 'free' },
       })
     );
 
@@ -3605,4 +3606,77 @@ test('summarizeProcessError extracts root error line instead of trailing clap he
   const plainMulti = 'line one detail\nline two detail\nline three detail';
   assert.equal(summarizeProcessError(plainMulti, '', 1), 'line one detail | line two detail');
   assert.equal(summarizeProcessError('', '', 7), 'exit_code=7');
+});
+
+test('doctor exits cleanly for local-bus-only configs without ffmpeg/daemon, and enforces fail when Discord voice lacks ffmpeg', async () => {
+  const { runDoctor } = await import('../src/core/doctor.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-doc-local-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const cfgPath = path.join(tmp, 'config.json');
+    const skillDir = path.join(tmp, 'skill');
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '# stub\n');
+
+    // Local-bus-only setup with legacy voice.enabled: true and missing ffmpeg/daemon
+    const localCfg = {
+      schema_version: 1,
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      agents: { chief: { name: 'Chief', runtime: 'wait-queue' } },
+      users: {},
+      channels: { discord: { enabled: false, bindings: [] } },
+      watchdog: { enabled: false },
+      voice: { enabled: true, mode: 'free' },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(localCfg));
+
+    const localDoc = await runDoctor({
+      config: localCfg,
+      configPath: cfgPath,
+      repoRoot: path.resolve('.'),
+      skillCandidates: [skillDir],
+      commandExistsFn: () => false,
+    });
+    assert.equal(localDoc.ok, true);
+    assert.equal(localDoc.checks.find((c) => c.id === 'daemon.status').status, 'ok');
+    assert.match(localDoc.checks.find((c) => c.id === 'daemon.status').detail, /not required/);
+    assert.equal(localDoc.checks.find((c) => c.id === 'voice.binaries').status, 'warn');
+
+    // Discord enabled + voice enabled without ffmpeg must hard-fail
+    const discordCfg = {
+      ...localCfg,
+      channels: { discord: { enabled: true, bindings: [] } },
+    };
+    const discordDoc = await runDoctor({
+      config: discordCfg,
+      configPath: cfgPath,
+      repoRoot: path.resolve('.'),
+      skillCandidates: [skillDir],
+      commandExistsFn: () => false,
+    });
+    assert.equal(discordDoc.ok, false);
+    assert.equal(discordDoc.checks.find((c) => c.id === 'daemon.status').status, 'warn');
+    assert.equal(discordDoc.checks.find((c) => c.id === 'voice.binaries').status, 'fail');
+
+    // Local push agent requires daemon so offline daemon warns
+    const pushCfg = {
+      ...localCfg,
+      agents: {
+        chief: { name: 'Chief', runtime: 'wait-queue' },
+        worker: { name: 'Worker', runtime: 'codex-exec', runtime_options: { command: 'codex' } },
+      },
+      voice: { enabled: false },
+    };
+    const pushDoc = await runDoctor({
+      config: pushCfg,
+      configPath: cfgPath,
+      repoRoot: path.resolve('.'),
+      skillCandidates: [skillDir],
+      commandExistsFn: () => false,
+    });
+    assert.equal(pushDoc.checks.find((c) => c.id === 'daemon.status').status, 'warn');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

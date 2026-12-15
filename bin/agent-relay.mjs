@@ -9,6 +9,7 @@ import { createEnvelope, formatInboundBatch } from '../src/core/envelope.mjs';
 import { isAgentRelayProcess, terminateAndWait } from '../src/core/proc.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
 import { runDoctor } from '../src/core/doctor.mjs';
+import { collectQuota, formatQuotaHuman } from '../src/core/quota.mjs';
 import { buildDropAlertBody, buildPushFailureAlertBody, ListenerDropWatchdog, runNotifyCommand } from '../src/core/watchdog.mjs';
 import { createChannelAdapter, hasChannelAdapter } from '../src/adapters/channel/registry.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
@@ -106,6 +107,7 @@ Usage:
   agent-relay install-skill [--target antigravity|agents|codex] [--dir <path>] [--force]
   agent-relay status [--json] [--config <path>]
   agent-relay doctor [--json] [--config <path>]
+  agent-relay quota [--json] [--engine agy,codex,grok] [--timeout-ms <ms>]  (alias: usage)
   agent-relay directory [query] [--config <path>]
   agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-queue|codex-exec]
   agent-relay unregister --id <id> [--config <path>]
@@ -1220,7 +1222,31 @@ async function cmdDoctor(flags) {
   return result.ok ? 0 : 1;
 }
 
-const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply', 'discord', 'test-push', 'doctor']);
+const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply', 'discord', 'test-push', 'doctor', 'quota', 'usage']);
+
+async function cmdQuota(flags) {
+  if (flags['timeout-ms'] !== undefined && !/^[1-9]\d*$/.test(String(flags['timeout-ms']))) {
+    console.error(`error: --timeout-ms must be a positive integer (got: ${flags['timeout-ms']})`);
+    return 2;
+  }
+  const timeoutMs = flags['timeout-ms'] !== undefined ? Number(flags['timeout-ms']) : undefined;
+  let report;
+  try {
+    report = await collectQuota({
+      engines: flags.engine,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    });
+  } catch (err) {
+    console.error(`agent-relay quota: ${err.message}`);
+    return 2;
+  }
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(formatQuotaHuman(report));
+  }
+  return 0;
+}
 
 async function ensureEnvProxyForNetwork(sub, flags) {
   if (!NETWORK_SUBCOMMANDS.has(sub)) return;
@@ -1301,6 +1327,7 @@ async function main() {
   if (sub === 'reply') return cmdReply(flags);
   if (sub === 'test-push') return cmdTestPush(positionals, flags);
   if (sub === 'doctor') return cmdDoctor(flags);
+  if (sub === 'quota' || sub === 'usage') return cmdQuota(flags);
   if (sub === 'discord') return cmdDiscord(positionals, flags);
 
   console.error(`unknown subcommand: ${sub}`);

@@ -3004,3 +3004,237 @@ process.exit(2);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('collectQuota parses agy JSON, picks newest codex rate_limits by timestamp, and aggregates grok 24h/7d turns', async () => {
+  const { collectQuota, formatQuotaHuman } = await import('../src/core/quota.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-quota-'));
+  try {
+    const mockAgy = path.join(tmp, 'mock-agy.mjs');
+    const mockGrok = path.join(tmp, 'mock-grok.mjs');
+    const codexHome = path.join(tmp, 'codex-home');
+    const grokHome = path.join(tmp, 'grok-home');
+    const now = Date.parse('2026-12-15T12:00:00Z');
+
+    fs.writeFileSync(
+      mockAgy,
+      `#!/usr/bin/env node
+console.log(JSON.stringify({
+  status: 'SUCCESS',
+  command: {
+    name: 'usage',
+    data: {
+      groups: [
+        {
+          name: 'Group A',
+          buckets: [
+            { id: 'a-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.7532, reset_time: '2026-12-20T00:00:00Z' },
+            { id: 'a-5h', name: '5h', window: '5h', remaining_fraction: 0.91, reset_time: '2026-12-15T16:00:00Z' }
+          ]
+        }
+      ]
+    }
+  }
+}));
+`,
+      { mode: 0o755 }
+    );
+
+    fs.writeFileSync(
+      mockGrok,
+      `#!/usr/bin/env node
+console.log("Error: 'grok usage' can't show your plan's usage here yet. Run /usage inside grok instead.");
+`,
+      { mode: 0o755 }
+    );
+
+    const oldRollout = path.join(codexHome, 'sessions', '9999', '12', '31', 'rollout-zzzz.jsonl');
+    const newRollout = path.join(codexHome, 'sessions', '2026', '12', '15', 'rollout-aaaa.jsonl');
+    fs.mkdirSync(path.dirname(oldRollout), { recursive: true });
+    fs.mkdirSync(path.dirname(newRollout), { recursive: true });
+    fs.writeFileSync(
+      oldRollout,
+      JSON.stringify({
+        timestamp: '2026-12-10T10:00:00Z',
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          rate_limits: {
+            limit_id: 'codex',
+            plan_type: 'pro',
+            primary: { used_percent: 40, window_minutes: 10080, resets_at: 1797260000 },
+            secondary: null,
+            credits: { has_credits: true, unlimited: false, balance: '100.0' },
+          },
+        },
+      }) + '\n'
+    );
+    fs.writeFileSync(
+      newRollout,
+      JSON.stringify({
+        timestamp: '2026-12-15T11:50:00Z',
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          rate_limits: {
+            limit_id: 'codex',
+            plan_type: 'pro',
+            primary: { used_percent: 12, window_minutes: 10080, resets_at: 1797900000 },
+            secondary: { used_percent: 5, window_minutes: 300, resets_at: 1797350000 },
+            credits: { has_credits: true, unlimited: false, balance: '123.45' },
+          },
+        },
+      }) + '\n'
+    );
+
+    const grokSessionDir = path.join(grokHome, 'sessions', 'proj-1', 'sess-1');
+    fs.mkdirSync(grokSessionDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(grokSessionDir, 'usage.json'),
+      JSON.stringify({
+        sessionId: 'sess-1',
+        updatedAt: '2026-12-15T10:00:00Z',
+        turns: [
+          {
+            turnNumber: 1,
+            endedAt: '2026-12-01T10:00:00Z',
+            totalTokens: 9999,
+            modelCalls: 9,
+            costUsdTicks: 9000,
+            modelUsage: { 'model-old': { totalTokens: 9999, modelCalls: 9 } },
+          },
+          {
+            turnNumber: 2,
+            endedAt: '2026-12-12T10:00:00Z',
+            totalTokens: 500,
+            inputTokens: 400,
+            outputTokens: 100,
+            modelCalls: 2,
+            costUsdTicks: 5000000,
+            modelUsage: { 'model-a': { totalTokens: 500, modelCalls: 2 } },
+          },
+          {
+            turnNumber: 3,
+            endedAt: '2026-12-15T10:00:00Z',
+            totalTokens: 200,
+            inputTokens: 150,
+            outputTokens: 50,
+            modelCalls: 1,
+            costUsdTicks: 2000000,
+            modelUsage: { 'model-a': { totalTokens: 200, modelCalls: 1 } },
+          },
+        ],
+      })
+    );
+
+    const report = await collectQuota({
+      agyBin: mockAgy,
+      grokBin: mockGrok,
+      codexHome,
+      grokHome,
+      now,
+    });
+
+    assert.equal(report.engines.agy.status, 'ok');
+    assert.equal(report.engines.agy.groups[0].buckets[0].remaining_percent, 75.3);
+    assert.equal(report.engines.codex.status, 'ok');
+    assert.equal(report.engines.codex.age_seconds, 600);
+    assert.equal(report.engines.codex.windows.length, 2);
+    assert.equal(report.engines.codex.windows[0].remaining_percent, 88);
+    assert.equal(report.engines.codex.windows[1].remaining_percent, 95);
+    assert.equal(report.engines.codex.credits.balance, '123.45');
+    assert.equal(report.engines.grok.status, 'ok');
+    assert.equal(report.engines.grok.live_status, 'unsupported');
+    assert.equal(report.engines.grok.plan_remaining_available, false);
+    assert.equal(report.engines.grok.last_24h.sessions, 1);
+    assert.equal(report.engines.grok.last_24h.turns, 1);
+    assert.equal(report.engines.grok.last_24h.total_tokens, 200);
+    assert.equal(report.engines.grok.last_24h.cost_usd_ticks, 2000000);
+    assert.equal(report.engines.grok.last_7d.turns, 2);
+    assert.equal(report.engines.grok.last_7d.total_tokens, 700);
+    assert.equal(report.engines.grok.last_7d.models['model-a'].model_calls, 3);
+
+    const text = formatQuotaHuman(report);
+    assert.match(text, /\[agy\] ok/);
+    assert.match(text, /\[codex\] ok plan=pro/);
+    assert.match(text, /88% remaining/);
+    assert.match(text, /\[grok\] ok live=unsupported/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('collectQuota handles missing binaries/telemetry gracefully and captures grok live_plan JSON when available', async () => {
+  const { collectQuota } = await import('../src/core/quota.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-quota-miss-'));
+  try {
+    const mockGrokLive = path.join(tmp, 'mock-grok-live.mjs');
+    fs.writeFileSync(
+      mockGrokLive,
+      `#!/usr/bin/env node
+console.log(JSON.stringify({ remaining_percent: 64.5, window: 'weekly' }));
+`,
+      { mode: 0o755 }
+    );
+
+    const report = await collectQuota({
+      agyBin: path.join(tmp, 'no-such-agy'),
+      grokBin: mockGrokLive,
+      codexHome: path.join(tmp, 'empty-codex'),
+      grokHome: path.join(tmp, 'empty-grok'),
+    });
+
+    assert.equal(report.engines.agy.status, 'unavailable');
+    assert.equal(report.engines.codex.status, 'unavailable');
+    assert.equal(report.engines.grok.status, 'ok');
+    assert.equal(report.engines.grok.live_status, 'ok');
+    assert.equal(report.engines.grok.plan_remaining_available, true);
+    assert.equal(report.engines.grok.live_plan.remaining_percent, 64.5);
+
+    await assert.rejects(() => collectQuota({ engines: 'invalid_engine' }), /unknown quota engine/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI agent-relay quota --json and usage alias work end-to-end with --engine', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-quota-cli-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const codexHome = path.join(tmp, 'codex-home');
+    const cli = path.resolve('bin/agent-relay.mjs');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(binDir, 'agy'),
+      `#!/usr/bin/env node
+console.log(JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [] } } }));
+`,
+      { mode: 0o755 }
+    );
+    const rollout = path.join(codexHome, 'sessions', '2026', '12', '15', 'rollout-1.jsonl');
+    fs.mkdirSync(path.dirname(rollout), { recursive: true });
+    fs.writeFileSync(
+      rollout,
+      JSON.stringify({
+        timestamp: '2026-12-15T12:00:00Z',
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          rate_limits: { plan_type: 'pro', primary: { used_percent: 25, window_minutes: 10080, resets_at: 1797900000 } },
+        },
+      }) + '\n'
+    );
+
+    const env = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}`, CODEX_HOME: codexHome };
+    const jsonOut = JSON.parse(
+      execFileSync(process.execPath, [cli, 'quota', '--json', '--engine', 'agy,codex'], { encoding: 'utf8', env })
+    );
+    assert.equal(jsonOut.engines.agy.status, 'ok');
+    assert.equal(jsonOut.engines.codex.windows[0].remaining_percent, 75);
+    assert.equal(jsonOut.engines.grok, undefined);
+
+    const textOut = execFileSync(process.execPath, [cli, 'usage', '--engine', 'codex'], { encoding: 'utf8', env });
+    assert.match(textOut, /75% remaining/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

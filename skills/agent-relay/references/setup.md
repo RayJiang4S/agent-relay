@@ -90,3 +90,17 @@ Primary leads run as interactive `wait-queue` sessions inside their main project
 3. Enable `auto_reply: true` so the daemon delivers outbound Discord text and custom TTS voice replies (`input_mode=voice`) without giving the sandboxed worker host write access (`agent-relay` injects `[RELAY_AUTO_REPLY]` so the worker outputs its reply directly rather than calling `agent-relay reply`).
 
 Verify any headless push agent offline without posting to Discord using `agent-relay test-push <agent_id> [--json]`. Push runtimes serialize deliveries per agent via an exclusive lockfile, skip offline-drop checks, alert via Watchdog when consecutive failures reach `watchdog.push_failure_threshold` (default `1`) and clear automatically on recovery, and report `runs_total`, `consecutive_failures`, `last_run_at`, `last_duration_ms`, and `last_error` in `agent-relay status --json`.
+
+## 7. Cross-Engine Quota Check (`agent-relay quota [--json]`)
+
+Inspect remaining quota and recent local usage across `agy`, `codex`, and `grok` (alias `agent-relay usage`) before dispatching heavy jobs:
+
+```bash
+agent-relay quota
+agent-relay quota --json --engine agy,codex
+```
+
+Data sources (zero scraping/bypass):
+- **`agy`**: `agy usage --json` live bucket fractions & reset timestamps.
+- **`codex`**: latest `rate_limits` snapshot (`primary`/`secondary` windows, `credits`, `plan_type`, `observed_at`, `age_seconds`) from `~/.codex/sessions/**/rollout-*.jsonl` (selected by newest event timestamp).
+- **`grok`**: tries `grok usage --json` first (captures `live_plan` when supported upstream) and aggregates 24h/7d turn telemetry (`sessions`, `turns`, `model_calls`, `total_tokens`, raw `cost_usd_ticks`, per-model breakdown) from `~/.grok/sessions/**/usage.json`.

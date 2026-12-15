@@ -86,6 +86,7 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 - `agent-relay directory [query] [--json]` — Discover peers across projects and live listener state
 - `agent-relay status` — Show registered agents, live listener PIDs, queue depth, daemon, and voice usage
 - `agent-relay doctor [--json]` — Read-only diagnostics for config, runtime CLIs, voice toolchain, and Discord intents/permissions
+- `agent-relay quota [--json] [--engine agy,codex,grok]` — Unified quota & telemetry across Antigravity, Codex, and Grok Build (alias: `usage`)
 - `agent-relay wait <agent_id>` — Arm standing background listener (`0% CPU` while idle)
 - `agent-relay send --from <agent> --to <agent> --body <text|-> [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]`
 - `agent-relay daemon [--quiet]` / `agent-relay reply` — Optional IM & push-runtime daemon (`codex-exec`, `agy-cli`, `grok-cli`, peer auto-reply) & outbound reply (see [setup guide](skills/agent-relay/references/setup.md))

@@ -332,7 +332,145 @@ function addEntryToBucket(bucket, entry, isSessionFallback) {
   accumulateModelUsage(bucket, entry?.modelUsage, entry?.primaryModelId, entry?.totalTokens, entry?.modelCalls);
 }
 
-export async function collectGrokQuota({ grokBin = 'grok', grokHome, timeoutMs = 10_000, now = Date.now() } = {}) {
+function parseResetTimestampMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const n = Number(raw.trim());
+    if (Number.isFinite(n)) return n > 1e12 ? n : n * 1000;
+    return Date.parse(raw.trim());
+  }
+  return NaN;
+}
+
+function sanitizeByProduct(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const num = Number(v);
+    if (k && Number.isFinite(num)) {
+      out[String(k)] = Math.round(num * 100) / 100;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Read a standardized external quota cache JSON file (client-agnostic, zero-browser).
+ * Supports both `{ windows: [...] }` and flat single-window shorthand.
+ */
+export function readExternalQuotaCache(filePath, { now = Date.now(), maxAgeSeconds = 86_400 } = {}) {
+  if (!filePath || typeof filePath !== 'string') {
+    return { ok: false, error: 'missing cache file path' };
+  }
+  const expanded = expandPath(filePath.trim());
+  if (!fs.existsSync(expanded)) {
+    return { ok: false, error: `cache file not found: ${expanded}` };
+  }
+  let stat;
+  let data;
+  try {
+    stat = fs.statSync(expanded);
+    data = JSON.parse(fs.readFileSync(expanded, 'utf8'));
+  } catch (err) {
+    return { ok: false, error: `invalid cache JSON (${err.message})` };
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { ok: false, error: 'cache JSON must be an object' };
+  }
+
+  const parsedObservedMs = data.observed_at ? Date.parse(String(data.observed_at)) : NaN;
+  const observedMs = Number.isFinite(parsedObservedMs) ? parsedObservedMs : stat.mtimeMs;
+  const ageSeconds = Math.max(0, Math.round((now - observedMs) / 1000));
+  const rawMaxAge = Number(maxAgeSeconds);
+  const effectiveMaxAge = Number.isFinite(rawMaxAge) && rawMaxAge > 0 ? rawMaxAge : 86_400;
+
+  const rawWindows = Array.isArray(data.windows)
+    ? data.windows
+    : data.remaining_percent !== undefined || data.used_percent !== undefined || data.reset_time !== undefined
+      ? [data]
+      : [];
+
+  if (rawWindows.length === 0) {
+    return { ok: false, error: 'cache JSON has no quota windows' };
+  }
+
+  const windows = rawWindows.map((w, idx) => {
+    let remaining = Number.isFinite(Number(w?.remaining_percent)) ? Number(w.remaining_percent) : null;
+    let used = Number.isFinite(Number(w?.used_percent)) ? Number(w.used_percent) : null;
+    if (remaining === null && used !== null) remaining = 100 - used;
+    if (used === null && remaining !== null) used = 100 - remaining;
+    if (remaining !== null) remaining = Math.min(100, Math.max(0, Math.round(remaining * 100) / 100));
+    if (used !== null) used = Math.min(100, Math.max(0, Math.round(used * 100) / 100));
+
+    const resetMs = parseResetTimestampMs(w?.reset_time);
+    const periodStartMs = w?.period_start ? Date.parse(String(w.period_start)) : NaN;
+    const explicitWinSec = Number(w?.window_seconds);
+    const explicitWinMin = Number(w?.window_minutes);
+    let windowSeconds = null;
+    if (Number.isFinite(explicitWinSec) && explicitWinSec > 0) {
+      windowSeconds = Math.round(explicitWinSec);
+    } else if (Number.isFinite(explicitWinMin) && explicitWinMin > 0) {
+      windowSeconds = Math.round(explicitWinMin * 60);
+    } else if (Number.isFinite(resetMs) && Number.isFinite(periodStartMs) && resetMs > periodStartMs) {
+      windowSeconds = Math.round((resetMs - periodStartMs) / 1000);
+    } else {
+      windowSeconds = inferWindowSeconds(w?.window || w?.id);
+    }
+
+    const pacing = computeWindowPacing({
+      remainingPercent: remaining,
+      resetMs,
+      windowSeconds,
+      now,
+    });
+    const byProduct = sanitizeByProduct(w?.by_product ?? data.by_product);
+    const windowMinutes = pacing.window_seconds ? Math.round((pacing.window_seconds / 60) * 10) / 10 : null;
+
+    return {
+      id: String(w?.id || w?.window || (idx === 0 ? 'primary' : `window_${idx + 1}`)),
+      ...(w?.window ? { window: String(w.window) } : {}),
+      window_minutes: windowMinutes,
+      used_percent: used,
+      remaining_percent: remaining,
+      ...(Number.isFinite(periodStartMs) ? { period_start: new Date(periodStartMs).toISOString() } : {}),
+      reset_time: Number.isFinite(resetMs) ? new Date(resetMs).toISOString() : null,
+      ...pacing,
+      ...(byProduct ? { by_product: byProduct } : {}),
+    };
+  });
+
+  const anyResetPassed = windows.some((w) => w.reset_passed === true);
+  let stale = false;
+  let staleReason = null;
+  if (anyResetPassed) {
+    stale = true;
+    staleReason = 'reset_passed';
+  } else if (ageSeconds > effectiveMaxAge) {
+    stale = true;
+    staleReason = 'age_exceeded';
+  }
+
+  return {
+    ok: true,
+    observed_at: new Date(observedMs).toISOString(),
+    age_seconds: ageSeconds,
+    stale,
+    stale_reason: staleReason,
+    plan_type: data.plan_type ? String(data.plan_type) : null,
+    windows,
+  };
+}
+
+export async function collectGrokQuota({
+  grokBin = 'grok',
+  grokHome,
+  cacheFile,
+  cacheMaxAgeSeconds = 86_400,
+  timeoutMs = 10_000,
+  now = Date.now(),
+} = {}) {
   const res = await runCliCommand(grokBin, ['usage', '--json'], timeoutMs);
   let livePlan = null;
   let liveStatus = 'error';
@@ -413,23 +551,44 @@ export async function collectGrokQuota({ grokBin = 'grok', grokHome, timeoutMs =
     }
   }
 
-  const status = livePlan || parsedAnyFile ? 'ok' : 'unavailable';
+  let cached = null;
+  if (!livePlan && cacheFile) {
+    cached = readExternalQuotaCache(cacheFile, { now, maxAgeSeconds: cacheMaxAgeSeconds });
+  }
+
+  const hasCachedPlan = Boolean(cached && cached.ok);
+  const status = livePlan || hasCachedPlan || parsedAnyFile ? 'ok' : 'unavailable';
   const sources = [];
   if (livePlan) sources.push('cli:grok usage --json');
+  if (hasCachedPlan) sources.push('cache:file');
   if (parsedAnyFile) sources.push('local:grok-sessions');
   const note =
-    liveStatus === 'unsupported'
-      ? 'grok plan remaining % requires interactive /usage; local session telemetry reported'
-      : liveStatus === 'unavailable'
-        ? 'grok binary not found'
-        : undefined;
+    !livePlan && !hasCachedPlan
+      ? liveStatus === 'unsupported'
+        ? 'grok plan remaining % requires interactive /usage (or quota.cache_files.grok); local session telemetry reported'
+        : liveStatus === 'unavailable'
+          ? 'grok binary not found'
+          : undefined
+      : undefined;
 
   return {
     status,
     source: sources.join('+') || 'local:grok-sessions',
-    plan_remaining_available: Boolean(livePlan),
+    plan_remaining_available: Boolean(livePlan || hasCachedPlan),
     live_status: liveStatus,
-    ...(livePlan ? { live_plan: livePlan } : {}),
+    ...(livePlan ? { live_plan: livePlan, plan_source: 'cli' } : {}),
+    ...(hasCachedPlan
+      ? {
+          plan_source: 'cache_file',
+          plan_type: cached.plan_type,
+          plan_observed_at: cached.observed_at,
+          plan_age_seconds: cached.age_seconds,
+          stale: cached.stale,
+          ...(cached.stale_reason ? { stale_reason: cached.stale_reason } : {}),
+          windows: cached.windows,
+        }
+      : {}),
+    ...(cacheFile && cached && !cached.ok ? { cache_error: cached.error } : {}),
     ...(note ? { note } : {}),
     ...(latestMs > 0 ? { observed_at: new Date(latestMs).toISOString() } : {}),
     last_24h: last24h,
@@ -443,6 +602,8 @@ export async function collectQuota({
   grokBin = 'grok',
   codexHome,
   grokHome,
+  cacheFiles = {},
+  cacheMaxAgeSeconds = 86_400,
   now = Date.now(),
   timeoutMs = 10_000,
 } = {}) {
@@ -460,15 +621,44 @@ export async function collectQuota({
     }
   }
 
+  const safeCacheFiles = cacheFiles && typeof cacheFiles === 'object' ? cacheFiles : {};
+  const applyGenericCacheFallback = (primary, engineName) => {
+    const pathRef = safeCacheFiles[engineName];
+    if (primary.status === 'ok' || !pathRef) return primary;
+    const cached = readExternalQuotaCache(pathRef, { now, maxAgeSeconds: cacheMaxAgeSeconds });
+    if (!cached.ok) {
+      return { ...primary, cache_error: cached.error };
+    }
+    return {
+      status: 'ok',
+      source: 'cache:file',
+      plan_type: cached.plan_type,
+      observed_at: cached.observed_at,
+      age_seconds: cached.age_seconds,
+      stale: cached.stale,
+      ...(cached.stale_reason ? { stale_reason: cached.stale_reason } : {}),
+      windows: cached.windows,
+    };
+  };
+
   const results = {};
   await Promise.all(
     selected.map(async (name) => {
       if (name === 'agy') {
-        results.agy = await collectAgyQuota({ agyBin, timeoutMs, now });
+        const res = await collectAgyQuota({ agyBin, timeoutMs, now });
+        results.agy = applyGenericCacheFallback(res, 'agy');
       } else if (name === 'codex') {
-        results.codex = await collectCodexQuota({ codexHome, now });
+        const res = await collectCodexQuota({ codexHome, now });
+        results.codex = applyGenericCacheFallback(res, 'codex');
       } else if (name === 'grok') {
-        results.grok = await collectGrokQuota({ grokBin, grokHome, timeoutMs, now });
+        results.grok = await collectGrokQuota({
+          grokBin,
+          grokHome,
+          cacheFile: safeCacheFiles.grok,
+          cacheMaxAgeSeconds,
+          timeoutMs,
+          now,
+        });
       }
     })
   );
@@ -518,6 +708,23 @@ function formatResetSummary(item) {
   return `resets_in=${countdown} (${timeDetail})${paceStr}`;
 }
 
+function formatWindowsLines(lines, windows) {
+  for (const w of windows || []) {
+    const winLabel = w.window_minutes ? `${w.window_minutes}m` : w.window || w.id;
+    const resetInfo = formatResetSummary(w);
+    const pct = w.remaining_percent !== null && w.remaining_percent !== undefined ? `${w.remaining_percent}%` : '?';
+    const usedPart = w.used_percent !== null && w.used_percent !== undefined ? `${w.used_percent}% used` : '';
+    const paren = [usedPart, resetInfo].filter(Boolean).join(', ');
+    lines.push(`  - ${w.id} (${winLabel}): ${pct} remaining${paren ? ` (${paren})` : ''}`);
+    if (w.by_product && typeof w.by_product === 'object') {
+      const prodStr = Object.entries(w.by_product)
+        .map(([k, v]) => `${k}=${v}%`)
+        .join(', ');
+      if (prodStr) lines.push(`    by_product: ${prodStr}`);
+    }
+  }
+}
+
 export function formatQuotaHuman(report) {
   const lines = [`Quota Summary (${report.checked_at})`];
   const eng = report.engines || {};
@@ -526,6 +733,12 @@ export function formatQuotaHuman(report) {
     const a = eng.agy;
     if (a.status !== 'ok') {
       lines.push(`[agy] ${a.status}: ${a.error || a.note || '-'}`);
+    } else if (Array.isArray(a.windows)) {
+      const staleTag = a.stale ? ` [STALE: ${a.stale_reason}]` : '';
+      lines.push(
+        `[agy] ok (${a.source}) plan=${a.plan_type || '-'} observed=${formatAge(a.age_seconds)} (${a.observed_at})${staleTag}`
+      );
+      formatWindowsLines(lines, a.windows);
     } else {
       lines.push(`[agy] ok (${a.source})`);
       for (const g of a.groups || []) {
@@ -544,16 +757,11 @@ export function formatQuotaHuman(report) {
     if (c.status !== 'ok') {
       lines.push(`[codex] ${c.status}: ${c.note || c.error || '-'}`);
     } else {
+      const staleTag = c.stale ? ` [STALE: ${c.stale_reason}]` : '';
       lines.push(
-        `[codex] ok plan=${c.plan_type || '-'} observed=${formatAge(c.age_seconds)} (${c.observed_at})`
+        `[codex] ok${c.source === 'cache:file' ? ' (cache:file)' : ''} plan=${c.plan_type || '-'} observed=${formatAge(c.age_seconds)} (${c.observed_at})${staleTag}`
       );
-      for (const w of c.windows || []) {
-        const winLabel = w.window_minutes ? `${w.window_minutes}m` : w.id;
-        const resetInfo = formatResetSummary(w);
-        lines.push(
-          `  - ${w.id} (${winLabel}): ${w.remaining_percent}% remaining (${w.used_percent}% used${resetInfo ? `, ${resetInfo}` : ''})`
-        );
-      }
+      formatWindowsLines(lines, c.windows);
       if (c.credits) {
         lines.push(
           `  - credits: balance=${c.credits.balance ?? '-'} has_credits=${c.credits.has_credits} unlimited=${c.credits.unlimited}`
@@ -567,9 +775,15 @@ export function formatQuotaHuman(report) {
     if (g.status !== 'ok') {
       lines.push(`[grok] ${g.status}: ${g.note || g.error || '-'}`);
     } else {
+      const planMeta = g.plan_source === 'cache_file'
+        ? ` plan=${g.plan_type || '-'} plan_observed=${formatAge(g.plan_age_seconds)} (${g.plan_observed_at})${g.stale ? ` [STALE: ${g.stale_reason}]` : ''}`
+        : '';
       lines.push(
-        `[grok] ok live=${g.live_status} plan_remaining_available=${g.plan_remaining_available}${g.observed_at ? ` observed=${g.observed_at}` : ''}`
+        `[grok] ok live=${g.live_status} plan_remaining_available=${g.plan_remaining_available}${planMeta}${g.observed_at ? ` telemetry_observed=${g.observed_at}` : ''}`
       );
+      if (Array.isArray(g.windows)) {
+        formatWindowsLines(lines, g.windows);
+      }
       for (const [label, bucket] of [
         ['24h', g.last_24h],
         ['7d', g.last_7d],

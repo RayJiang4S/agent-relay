@@ -52,6 +52,7 @@ export function loadConfig(explicitPath) {
     channels: parsed.channels || {},
     voice: parsed.voice || {},
     watchdog: parsed.watchdog || { enabled: false },
+    quota: parsed.quota && typeof parsed.quota === 'object' && !Array.isArray(parsed.quota) ? parsed.quota : {},
   };
 }
 

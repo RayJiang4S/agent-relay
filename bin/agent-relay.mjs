@@ -107,7 +107,7 @@ Usage:
   agent-relay install-skill [--target antigravity|agents|codex] [--dir <path>] [--force]
   agent-relay status [--json] [--config <path>]
   agent-relay doctor [--json] [--config <path>]
-  agent-relay quota [--json] [--engine agy,codex,grok] [--timeout-ms <ms>]  (alias: usage)
+  agent-relay quota [--json] [--engine agy,codex,grok] [--timeout-ms <ms>] [--config <path>]  (alias: usage)
   agent-relay directory [query] [--config <path>]
   agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-queue|codex-exec] [--link "<uri>"] [--conversation-id "<id>"]
   agent-relay unregister --id <id> [--config <path>]
@@ -1269,10 +1269,19 @@ async function cmdQuota(flags) {
     return 2;
   }
   const timeoutMs = flags['timeout-ms'] !== undefined ? Number(flags['timeout-ms']) : undefined;
+  let cfgQuota = {};
+  const explicitCfg = flags.config;
+  const candidateCfg = resolveConfigPath(explicitCfg);
+  if (explicitCfg || fs.existsSync(candidateCfg)) {
+    const cfg = loadConfig(explicitCfg);
+    cfgQuota = cfg.quota || {};
+  }
   let report;
   try {
     report = await collectQuota({
       engines: flags.engine,
+      cacheFiles: cfgQuota.cache_files,
+      ...(cfgQuota.cache_max_age_seconds !== undefined ? { cacheMaxAgeSeconds: cfgQuota.cache_max_age_seconds } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     });
   } catch (err) {

@@ -106,3 +106,13 @@ Data sources (zero scraping/bypass):
 - **`agy`**: `agy usage --json` live bucket fractions & reset timestamps plus objective pacing metrics (`resets_in_seconds`, `window_seconds`, `window_remaining_percent`, `pace_ratio`, `reset_passed`).
 - **`codex`**: latest `rate_limits` snapshot (`primary`/`secondary` windows with objective `resets_in_seconds`/`window_seconds`/`window_remaining_percent`/`pace_ratio`/`reset_passed`, `credits`, `plan_type`, `observed_at`, `age_seconds`) from `~/.codex/sessions/**/rollout-*.jsonl` (selected by newest event timestamp).
 - **`grok`**: tries `grok usage --json` first (captures `live_plan` when supported upstream) and aggregates 24h/7d turn telemetry (`sessions`, `turns`, `model_calls`, `total_tokens`, raw `cost_usd_ticks`, per-model breakdown) from `~/.grok/sessions/**/usage.json`.
+- **Optional External Cache (`quota.cache_files`)**: Any engine whose native CLI does not expose live plan limits non-interactively (or when local CLI telemetry is absent) can read an externally refreshed JSON cache configured in `config.json`:
+  ```json
+  "quota": {
+    "cache_max_age_seconds": 86400,
+    "cache_files": {
+      "grok": "~/.local/share/agent-relay/grok-quota-cache.json"
+    }
+  }
+  ```
+  Cache JSON contract (`schema_version: 1`): `{ "schema_version": 1, "observed_at": "<ISO>", "plan_type": "<plan>", "windows": [{ "id": "weekly", "remaining_percent": 91.53, "period_start": "<ISO>", "reset_time": "<ISO>", "by_product": { "product-a": 4.5 } }] }`. `agent-relay quota` derives `window_seconds` (via `window_seconds`, `window_minutes`, `reset_time - period_start`, or `id`), runs `computeWindowPacing`, and flags `stale: true` if `reset_passed` or `age_seconds > cache_max_age_seconds`.

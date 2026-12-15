@@ -3801,3 +3801,173 @@ test('CLI register --link and --conversation-id persist optional session links a
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('collectQuota loads external grok cache_file, computes window pacing from period_start/reset_time, and flags stale caches', async () => {
+  const { collectQuota, formatQuotaHuman } = await import('../src/core/quota.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-quota-cache-'));
+  try {
+    const cachePath = path.join(tmp, 'grok-cache.json');
+    const mockGrok = path.join(tmp, 'mock-grok.mjs');
+    fs.writeFileSync(
+      mockGrok,
+      `#!/usr/bin/env node
+console.log("Error: 'grok usage' can't show your plan's usage here yet. Run /usage inside grok instead.");
+`,
+      { mode: 0o755 }
+    );
+
+    // Week window: period_start Dec 9 12:00Z -> reset_time Dec 16 12:00Z (604800s).
+    // At now = Dec 15 12:00Z, 86400s remain (14.3% window_remaining), remaining_percent = 91.53 -> pace = 6.4.
+    const now = Date.parse('2026-12-15T12:00:00Z');
+    fs.writeFileSync(
+      cachePath,
+      JSON.stringify({
+        schema_version: 1,
+        observed_at: '2026-12-15T10:00:00Z',
+        plan_type: 'ultra',
+        windows: [
+          {
+            id: 'weekly',
+            remaining_percent: 91.53,
+            period_start: '2026-12-09T12:00:00Z',
+            reset_time: '2026-12-16T12:00:00Z',
+            by_product: { 'web-chat': 4.5, 'cli-build': 3.4 },
+          },
+        ],
+      })
+    );
+
+    const fresh = await collectQuota({
+      engines: ['grok'],
+      grokBin: mockGrok,
+      grokHome: path.join(tmp, 'no-grok-home'),
+      cacheFiles: { grok: cachePath },
+      cacheMaxAgeSeconds: 21_600,
+      now,
+    });
+    const g = fresh.engines.grok;
+    assert.equal(g.status, 'ok');
+    assert.equal(g.source, 'cache:file');
+    assert.equal(g.plan_remaining_available, true);
+    assert.equal(g.plan_source, 'cache_file');
+    assert.equal(g.plan_type, 'ultra');
+    assert.equal(g.plan_age_seconds, 7200);
+    assert.equal(g.stale, false);
+    assert.equal(g.windows[0].remaining_percent, 91.53);
+    assert.equal(g.windows[0].used_percent, 8.47);
+    assert.equal(g.windows[0].window_seconds, 604800);
+    assert.equal(g.windows[0].resets_in_seconds, 86400);
+    assert.equal(g.windows[0].window_remaining_percent, 14.3);
+    assert.equal(g.windows[0].pace_ratio, 6.4);
+    assert.deepEqual(g.windows[0].by_product, { 'web-chat': 4.5, 'cli-build': 3.4 });
+
+    const human = formatQuotaHuman(fresh);
+    assert.match(human, /\[grok\] ok live=unsupported plan_remaining_available=true plan=ultra plan_observed=2h ago/);
+    assert.match(human, /91\.53% remaining \(8\.47% used, resets_in=1d/);
+    assert.match(human, /by_product: web-chat=4\.5%, cli-build=3\.4%/);
+
+    // Age exceeded -> stale: true, stale_reason: 'age_exceeded'
+    const aged = await collectQuota({
+      engines: ['grok'],
+      grokBin: mockGrok,
+      grokHome: path.join(tmp, 'no-grok-home'),
+      cacheFiles: { grok: cachePath },
+      cacheMaxAgeSeconds: 3600,
+      now,
+    });
+    assert.equal(aged.engines.grok.stale, true);
+    assert.equal(aged.engines.grok.stale_reason, 'age_exceeded');
+    assert.match(formatQuotaHuman(aged), /\[STALE: age_exceeded\]/);
+
+    // Reset passed -> stale: true, stale_reason: 'reset_passed'
+    const passed = await collectQuota({
+      engines: ['grok'],
+      grokBin: mockGrok,
+      grokHome: path.join(tmp, 'no-grok-home'),
+      cacheFiles: { grok: cachePath },
+      cacheMaxAgeSeconds: 999_999,
+      now: Date.parse('2026-12-16T13:00:00Z'),
+    });
+    assert.equal(passed.engines.grok.stale, true);
+    assert.equal(passed.engines.grok.stale_reason, 'reset_passed');
+    assert.equal(passed.engines.grok.windows[0].pace_ratio, null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI agent-relay quota --config reads quota.cache_files for grok and generic fallback engines', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-quota-cfg-'));
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const cfgPath = path.join(tmp, 'config.json');
+    const grokCache = path.join(tmp, 'grok-cache.json');
+    const codexCache = path.join(tmp, 'codex-cache.json');
+    const cli = path.resolve('bin/agent-relay.mjs');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(binDir, 'grok'),
+      `#!/usr/bin/env node
+console.log("Error: 'grok usage' can't show your plan's usage here yet. Run /usage inside grok instead.");
+`,
+      { mode: 0o755 }
+    );
+
+    const nowIso = new Date().toISOString();
+    const futureReset = new Date(Date.now() + 86_400_000).toISOString();
+    fs.writeFileSync(
+      grokCache,
+      JSON.stringify({
+        schema_version: 1,
+        observed_at: nowIso,
+        plan_type: 'ultra',
+        windows: [{ id: 'weekly', remaining_percent: 82.5, reset_time: futureReset }],
+      })
+    );
+    fs.writeFileSync(
+      codexCache,
+      JSON.stringify({
+        schema_version: 1,
+        observed_at: nowIso,
+        plan_type: 'pro',
+        windows: [{ id: 'primary', window_minutes: 10080, remaining_percent: 90, reset_time: futureReset }],
+      })
+    );
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schema_version: 1,
+        state_dir: path.join(tmp, 'state'),
+        agents: {},
+        quota: {
+          cache_max_age_seconds: 86400,
+          cache_files: {
+            grok: grokCache,
+            codex: codexCache,
+          },
+        },
+      })
+    );
+
+    const env = {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH || ''}`,
+      CODEX_HOME: path.join(tmp, 'empty-codex'),
+      GROK_HOME: path.join(tmp, 'empty-grok'),
+    };
+    const out = JSON.parse(
+      execFileSync(process.execPath, [cli, 'quota', '--json', '--engine', 'codex,grok', '--config', cfgPath], {
+        encoding: 'utf8',
+        env,
+      })
+    );
+    assert.equal(out.engines.grok.status, 'ok');
+    assert.equal(out.engines.grok.plan_source, 'cache_file');
+    assert.equal(out.engines.grok.windows[0].remaining_percent, 82.5);
+    assert.equal(out.engines.codex.status, 'ok');
+    assert.equal(out.engines.codex.source, 'cache:file');
+    assert.equal(out.engines.codex.windows[0].remaining_percent, 90);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

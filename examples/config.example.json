@@ -78,7 +78,7 @@
   "watchdog": {
     "enabled": false,
     "check_interval_ms": 60000,
-    "offline_grace_ms": 120000,
+    "offline_grace_ms": 300000,
     "notify_channel": "discord",
     "notify_agent": "chief"
   }

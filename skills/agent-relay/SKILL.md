@@ -21,7 +21,8 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
 
 **When a message arrives:**
 1. **Re-arm immediately at the start of the turn** (in parallel with your first action) so follow-up messages from the same user can steer you mid-turn.
-2. **Check the envelope header**:
+2. **Auto-recover after server/app restart**: If notified that background tasks stopped due to a server/app restart, immediately re-arm `agent-relay wait <my_agent_id>` first; if same-project standing peers still show `offline` in `agent-relay status`, wake them via native `send_message`.
+3. **Check the envelope header**:
    - `[INBOUND | channel=discord:... | from=<name> (<role>, uid=...) | msg_id=... | reply_to=...]` → human message from IM.
    - `[INBOUND_PEER | channel=peer:... | from=<name> (agent:<id>) | kind=request|reply|notify | thread=... | hop=n/m]` → peer agent message.
    - `[MULTI_SENDER_BATCH | count=N]` → multiple distinct senders arrived together; handle and reply to **each block independently** via its own `msg_id` / `sender`.

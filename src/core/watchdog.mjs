@@ -114,7 +114,7 @@ export class ListenerDropWatchdog {
     this.onAlert = onAlert;
     this.onPushFailure = onPushFailure;
     this.stateFile = path.join(store.stateDir, 'watchdog-seen.json');
-    this.offlineGraceMs = Number(config.watchdog?.offline_grace_ms ?? 120_000);
+    this.offlineGraceMs = Number(config.watchdog?.offline_grace_ms ?? 300_000);
     this.state = this._loadState();
   }
 

@@ -3238,3 +3238,347 @@ console.log(JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('grok-cli defaults to --no-memory without -c, extracts result/session_id/is_error, and resumes by thread_id', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-grok-thread-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const workDir = path.join(tmp, 'work');
+    const captureLog = path.join(tmp, 'captures.jsonl');
+    const mockBin = path.join(tmp, 'mock-grok.mjs');
+    fs.mkdirSync(workDir, { recursive: true });
+
+    fs.writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const argv = process.argv.slice(2);
+const pf = argv[argv.indexOf('--prompt-file') + 1];
+const promptText = fs.readFileSync(pf, 'utf8');
+fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify({ argv, promptText }) + '\\n');
+if (promptText.includes('TRIGGER_IS_ERROR')) {
+  console.log(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'quota limit reached', session_id: 'grok-sess-err' }));
+} else {
+  const isResume = argv.includes('-r');
+  console.log(JSON.stringify({
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    text: isResume ? 'Resumed grok reply' : 'Initial grok reply',
+    result: isResume ? 'Resumed grok reply' : 'Initial grok reply',
+    session_id: 'grok-sess-55',
+    sessionId: 'grok-sess-55'
+  }));
+}
+`,
+      { mode: 0o755 }
+    );
+
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const adapter = getRuntimeAdapter('grok-cli');
+    const agentCfg = {
+      name: 'Grok Thread Worker',
+      runtime: 'grok-cli',
+      runtime_options: {
+        command: mockBin,
+        cwd: workDir,
+        sandbox: 'enabled',
+        model: 'grok-default',
+        reasoning_effort: 'high',
+        auto_reply: true,
+      },
+    };
+
+    const replies = [];
+    const env1 = createEnvelope({
+      channel: 'peer:chief->grok-worker',
+      source_type: 'agent',
+      sender: { id: 'chief', name: 'Chief', role: 'agent' },
+      target: 'grok-worker',
+      kind: 'request',
+      thread_id: 'grok-th-1',
+      content: 'First grok task',
+    });
+    await adapter.deliver('grok-worker', agentCfg, env1, store, {
+      awaitCompletion: true,
+      onReply: async (p) => replies.push(p.replyText),
+    });
+    assert.equal(replies[0], 'Initial grok reply');
+    assert.equal(store.readListenerState('grok-worker').thread_sessions['grok-th-1'].session_id, 'grok-sess-55');
+
+    const env2 = createEnvelope({
+      channel: 'peer:chief->grok-worker',
+      source_type: 'agent',
+      sender: { id: 'chief', name: 'Chief', role: 'agent' },
+      target: 'grok-worker',
+      kind: 'request',
+      thread_id: 'grok-th-1',
+      content: 'Follow up grok task',
+    });
+    await adapter.deliver('grok-worker', agentCfg, env2, store, {
+      awaitCompletion: true,
+      onReply: async (p) => replies.push(p.replyText),
+    });
+    assert.equal(replies[1], 'Resumed grok reply');
+
+    const captures = fs.readFileSync(captureLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(captures[0].argv.includes('-c'), false);
+    assert.equal(captures[0].argv.includes('-r'), false);
+    assert.equal(captures[0].argv.includes('--no-memory'), true);
+    assert.equal(captures[0].argv[captures[0].argv.indexOf('--output-format') + 1], 'json');
+    assert.equal(captures[0].argv[captures[0].argv.indexOf('-m') + 1], 'grok-default');
+    assert.equal(captures[0].argv[captures[0].argv.indexOf('--reasoning-effort') + 1], 'high');
+    assert.equal(captures[1].argv[captures[1].argv.indexOf('-r') + 1], 'grok-sess-55');
+    assert.equal(captures[1].argv.includes('-c'), false);
+
+    const errEnv = createEnvelope({
+      channel: 'peer:chief->grok-worker',
+      source_type: 'agent',
+      sender: { id: 'chief', name: 'Chief', role: 'agent' },
+      target: 'grok-worker',
+      kind: 'request',
+      thread_id: 'grok-th-err',
+      content: 'TRIGGER_IS_ERROR',
+    });
+    await assert.rejects(
+      () => adapter.deliver('grok-worker', agentCfg, errEnv, store, { awaitCompletion: true }),
+      /quota limit reached/
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('grok-cli enforces non-privilege-escalating overrides and ephemeral stateless isolation', async () => {
+  const { GrokCliRuntimeAdapter, resolveGrokCliOverrides } = await import('../src/adapters/runtime/grok-cli.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-grok-ovr-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const rootA = path.join(tmp, 'rootA');
+    const rootB = path.join(tmp, 'rootB');
+    const subB = path.join(rootB, 'sub');
+    const evilSibling = path.join(tmp, 'rootB-evil');
+    const mockBin = path.join(tmp, 'mock-grok.mjs');
+    fs.mkdirSync(rootA, { recursive: true });
+    fs.mkdirSync(subB, { recursive: true });
+    fs.mkdirSync(evilSibling, { recursive: true });
+
+    fs.writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'clean grok answer', session_id: 'ephem-grok-1' }));
+`,
+      { mode: 0o755 }
+    );
+
+    const scopedCfg = {
+      name: 'Scoped Grok',
+      runtime: 'grok-cli',
+      runtime_options: {
+        command: mockBin,
+        cwd: rootA,
+        allowed_cwds: [rootA, rootB],
+        sandbox: 'enabled',
+        no_memory: false,
+        continue: true,
+        timeout_ms: 10_000,
+        max_timeout_ms: 25_000,
+      },
+    };
+
+    assert.throws(
+      () => resolveGrokCliOverrides(scopedCfg, [{ meta: { runtime_overrides: { sandbox: 'disabled' } } }]),
+      /sandbox escalation/
+    );
+    assert.throws(
+      () => resolveGrokCliOverrides(scopedCfg, [{ meta: { runtime_overrides: { cwd: evilSibling } } }]),
+      /not permitted by allowed_cwds/
+    );
+
+    const downgradeCfg = {
+      ...scopedCfg,
+      runtime_options: { ...scopedCfg.runtime_options, sandbox: 'disabled' },
+    };
+    const adapter = new GrokCliRuntimeAdapter();
+    const spec = await adapter.buildCommand({
+      agentId: 'grok-worker',
+      agentCfg: downgradeCfg,
+      prompt: 'hi',
+      items: [
+        {
+          thread_id: 'th-ovr',
+          meta: {
+            runtime_overrides: {
+              sandbox: 'enabled',
+              cwd: subB,
+              model: 'grok-fast',
+              reasoning_effort: 'xhigh',
+              worktree: true,
+              ephemeral: true,
+              timeout_ms: 999_999,
+            },
+          },
+        },
+      ],
+      prevState: {},
+    });
+    spec.cleanup();
+
+    assert.equal(spec.timeoutMs, 25_000);
+    assert.equal(spec.ephemeral, true);
+    assert.equal(spec.args.includes('--no-memory'), true);
+    assert.equal(spec.args.includes('-c'), false);
+    assert.equal(spec.args.includes('-r'), false);
+    assert.equal(spec.args[spec.args.indexOf('--sandbox') + 1], 'enabled');
+    assert.equal(spec.args[spec.args.indexOf('--cwd') + 1], fs.realpathSync(subB));
+    assert.equal(spec.args[spec.args.indexOf('-m') + 1], 'grok-fast');
+    assert.equal(spec.args[spec.args.indexOf('--reasoning-effort') + 1], 'xhigh');
+    assert.equal(spec.args.includes('--worktree'), true);
+
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const config = {
+      state_dir: stateDir,
+      defaults: { max_hops: 3 },
+      agents: { chief: { name: 'Chief', runtime: 'wait-queue' }, worker: downgradeCfg },
+    };
+    await sendPeerMessage({
+      config,
+      store,
+      fromAgent: 'chief',
+      toAgent: 'worker',
+      kind: 'request',
+      threadId: 'th-ephem-grok',
+      meta: { runtime_overrides: { ephemeral: true, sandbox: 'enabled' } },
+      body: 'stateless check',
+    });
+    const st = store.readListenerState('worker');
+    assert.equal(st.session_id, undefined);
+    assert.equal(st.thread_sessions, undefined);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('daemon dispatches peer request to grok-cli, extracts clean JSON result text, auto-replies, and doctor checks grok binary', async () => {
+  const { runDoctor } = await import('../src/core/doctor.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-grok-daemon-'));
+  let daemonChild = null;
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const workDir = path.join(tmp, 'work');
+    const cfgPath = path.join(tmp, 'config.json');
+    const captureLog = path.join(tmp, 'captures.jsonl');
+    const mockBin = path.join(tmp, 'mock-grok.mjs');
+    const cli = path.resolve('bin/agent-relay.mjs');
+    fs.mkdirSync(workDir, { recursive: true });
+
+    fs.writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify(args) + '\\n');
+console.log(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'Extracted clean Grok body only',
+  session_id: 'daemon-grok-1'
+}));
+`,
+      { mode: 0o755 }
+    );
+
+    const cfgObj = {
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      defaults: { max_hops: 3 },
+      agents: {
+        chief: { name: 'Chief', runtime: 'wait-queue' },
+        grok_worker: {
+          name: 'Grok Worker',
+          runtime: 'grok-cli',
+          runtime_options: {
+            command: mockBin,
+            cwd: workDir,
+            sandbox: 'enabled',
+            auto_reply: true,
+            debounce_ms: 20,
+          },
+        },
+        missing_grok: {
+          name: 'Missing Grok',
+          runtime: 'grok-cli',
+          runtime_options: {
+            command: path.join(tmp, 'missing-grok-bin'),
+          },
+        },
+      },
+      channels: { discord: { enabled: false, bindings: [] } },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfgObj));
+
+    const doc = await runDoctor({ config: cfgObj, configPath: cfgPath, repoRoot: path.resolve('.') });
+    assert.equal(doc.checks.find((c) => c.id === 'runtime.agent.grok_worker').status, 'ok');
+    assert.equal(doc.checks.find((c) => c.id === 'runtime.agent.missing_grok').status, 'fail');
+
+    daemonChild = spawn(process.execPath, [cli, 'daemon', '--quiet', '--config', cfgPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    await pollUntil(() => store.getDaemonStatus().alive);
+
+    const sendOut = await new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [
+          cli,
+          'send',
+          '--config',
+          cfgPath,
+          '--from',
+          'chief',
+          '--to',
+          'grok_worker',
+          '--kind',
+          'request',
+          '--thread',
+          'grok-daemon-th-1',
+          '--model',
+          'grok-override-model',
+          '--reasoning-effort',
+          'xhigh',
+          '--ephemeral',
+          '--body',
+          'Review layout',
+        ],
+        { encoding: 'utf8' },
+        (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve(stdout.trim()))
+      );
+    });
+    assert.match(sendOut, /delivered=queued_daemon/);
+
+    const replyItems = await pollUntil(() => (store.peekCount('chief') > 0 ? store.drain('chief') : null));
+    assert.equal(replyItems.length, 1);
+    assert.equal(replyItems[0].kind, 'reply');
+    assert.equal(replyItems[0].sender.id, 'grok_worker');
+    assert.equal(replyItems[0].thread_id, 'grok-daemon-th-1');
+    assert.equal(replyItems[0].hop, 1);
+    assert.equal(replyItems[0].content, 'Extracted clean Grok body only');
+
+    await new Promise((r) => setTimeout(r, 150));
+    const lines = fs.readFileSync(captureLog, 'utf8').trim().split('\n');
+    assert.equal(lines.length, 1);
+    const argv = JSON.parse(lines[0]);
+    assert.equal(argv[argv.indexOf('-m') + 1], 'grok-override-model');
+    assert.equal(argv[argv.indexOf('--reasoning-effort') + 1], 'xhigh');
+    assert.equal(argv.includes('--no-memory'), true);
+    assert.equal(argv.includes('-c'), false);
+  } finally {
+    if (daemonChild && daemonChild.exitCode === null) {
+      daemonChild.kill('SIGTERM');
+      await new Promise((r) => daemonChild.once('exit', r));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

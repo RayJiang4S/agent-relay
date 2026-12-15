@@ -83,6 +83,11 @@ export function extractPushResult(stdout, outputFormat = '', outputFile = '') {
         error = obj.error.trim();
       } else if (typeof obj.status === 'string' && obj.status.trim().toUpperCase() === 'ERROR') {
         error = 'runtime returned status=ERROR';
+      } else if (obj.is_error === true) {
+        error =
+          extractTextField(obj) ||
+          (typeof obj.subtype === 'string' && obj.subtype.trim()) ||
+          'runtime returned is_error=true';
       }
       return {
         replyText: fileText || extractTextField(obj),
@@ -132,6 +137,11 @@ export function extractPushResult(stdout, outputFormat = '', outputFile = '') {
         error = item.error.trim();
       } else if (typeof item.status === 'string' && item.status.trim().toUpperCase() === 'ERROR') {
         error = 'runtime returned status=ERROR';
+      } else if (item.is_error === true && !error) {
+        error =
+          extractTextField(item) ||
+          (typeof item.subtype === 'string' && item.subtype.trim()) ||
+          'runtime returned is_error=true';
       }
     }
 
@@ -402,7 +412,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
           const durationMs = finishedAt - startedAt;
           const parsed =
             res.code === 0 && !res.timedOut
-              ? extractPushResult(res.stdout, agentCfg?.runtime_options?.output_format, spec.outputFile)
+              ? extractPushResult(res.stdout, spec.outputFormat || agentCfg?.runtime_options?.output_format, spec.outputFile)
               : { replyText: '', sessionId: '', error: '' };
           const ok = res.code === 0 && !res.timedOut && !parsed.error;
           const errMsg = ok

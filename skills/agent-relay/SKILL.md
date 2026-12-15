@@ -52,13 +52,15 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
 - **Anti-loop rule (strict)**:
   - Reply ONLY when `kind=request` and `hop < max_hops`.
   - When receiving `kind=reply` or `kind=notify`, **never send a courtesy "thanks/got it" reply back**!
-- **Main-chat mirror (keep the desktop conversation as the single source of truth)**:
-  After sending your external reply, echo one compact quote + your exact reply in the visible conversation:
-  ```markdown
-  > **[<channel>｜<sender>]** <original message>
-
-  <exact reply text>
-  ```
+- **2-Phase Main-Chat Mirror (standing `wait-queue` human `[INBOUND]` ONLY)**:
+  Applies strictly to interactive desktop sessions receiving `[INBOUND]` human IM messages. **NEVER** emit `📥`/`📤` tags in headless `[RELAY_AUTO_REPLY]` push workers (their stdout goes straight to IM) or for peer `kind=reply`/`notify`. Match labels to the conversation's language (e.g., `已收到` / `听取要点` / `已回复` for Chinese):
+  1. **On wake (emit 1 line in the SAME first turn alongside re-arming `agent-relay wait` + your first work/audio tool, 0 extra turns)**:
+     - Text: `> 📥 **Received** [<channel>｜<sender>]: <text (truncate >80 chars with …)>`
+     - Voice (`input_mode=voice`): `> 📥 **Received** [<channel>｜<sender>｜🎤 <Ns>] (voice downloaded, listening & processing…)`
+     - Multi-sender (`[MULTI_SENDER_BATCH]`): `> 📥 **Received N messages** (<sender1>, <sender2>)`
+  2. **After `agent-relay reply` succeeds**:
+     - Text: `📤 **Replied**: <exact reply>` (label each `📤 **Replied [<sender>]**` for batches; do not repeat original input).
+     - Voice: `🎤 **Heard**: <1-sentence gist>` + `📤 **Replied (voice)**: <spoken text>` (append `+ text details` if companion text was sent).
 
 ## 3. Discovery, Cascade Arm & Spawning New Standing Leads
 

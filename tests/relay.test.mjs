@@ -3140,11 +3140,28 @@ console.log("Error: 'grok usage' can't show your plan's usage here yet. Run /usa
 
     assert.equal(report.engines.agy.status, 'ok');
     assert.equal(report.engines.agy.groups[0].buckets[0].remaining_percent, 75.3);
+    assert.equal(report.engines.agy.groups[0].buckets[0].resets_in_seconds, 388800);
+    assert.equal(report.engines.agy.groups[0].buckets[0].window_seconds, 604800);
+    assert.equal(report.engines.agy.groups[0].buckets[0].window_remaining_percent, 64.3);
+    assert.equal(report.engines.agy.groups[0].buckets[0].pace_ratio, 1.17);
+    assert.equal(report.engines.agy.groups[0].buckets[0].reset_passed, false);
+    assert.equal(report.engines.agy.groups[0].buckets[1].resets_in_seconds, 14400);
+    assert.equal(report.engines.agy.groups[0].buckets[1].window_seconds, 18000);
+    assert.equal(report.engines.agy.groups[0].buckets[1].window_remaining_percent, 80);
+    assert.equal(report.engines.agy.groups[0].buckets[1].pace_ratio, 1.14);
     assert.equal(report.engines.codex.status, 'ok');
     assert.equal(report.engines.codex.age_seconds, 600);
     assert.equal(report.engines.codex.windows.length, 2);
     assert.equal(report.engines.codex.windows[0].remaining_percent, 88);
+    assert.equal(report.engines.codex.windows[0].window_seconds, 604800);
+    assert.equal(report.engines.codex.windows[0].resets_in_seconds, 564000);
+    assert.equal(report.engines.codex.windows[0].window_remaining_percent, 93.3);
+    assert.equal(report.engines.codex.windows[0].pace_ratio, 0.94);
     assert.equal(report.engines.codex.windows[1].remaining_percent, 95);
+    assert.equal(report.engines.codex.windows[1].window_seconds, 18000);
+    assert.equal(report.engines.codex.windows[1].resets_in_seconds, 14000);
+    assert.equal(report.engines.codex.windows[1].window_remaining_percent, 77.8);
+    assert.equal(report.engines.codex.windows[1].pace_ratio, 1.22);
     assert.equal(report.engines.codex.credits.balance, '123.45');
     assert.equal(report.engines.grok.status, 'ok');
     assert.equal(report.engines.grok.live_status, 'unsupported');
@@ -3159,12 +3176,48 @@ console.log("Error: 'grok usage' can't show your plan's usage here yet. Run /usa
 
     const text = formatQuotaHuman(report);
     assert.match(text, /\[agy\] ok/);
+    assert.match(text, /resets_in=4d 12h \(local \d{2}-\d{2} \d{2}:\d{2} \| 2026-12-20T00:00:00Z\), pace=1\.17x/);
     assert.match(text, /\[codex\] ok plan=pro/);
-    assert.match(text, /88% remaining/);
+    assert.match(text, /88% remaining \(12% used, resets_in=6d 12h \(local \d{2}-\d{2} \d{2}:\d{2} \| /);
+    assert.match(text, /pace=0\.94x/);
     assert.match(text, /\[grok\] ok live=unsupported/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('computeWindowPacing handles expired resets, missing reset_time, unknown windows, and zero-division guards', async () => {
+  const { computeWindowPacing, inferWindowSeconds } = await import('../src/core/quota.mjs');
+  const now = Date.parse('2026-12-15T12:00:00Z');
+
+  assert.equal(inferWindowSeconds('5h'), 18000);
+  assert.equal(inferWindowSeconds('weekly'), 604800);
+  assert.equal(inferWindowSeconds('daily'), 86400);
+  assert.equal(inferWindowSeconds('mystery'), null);
+
+  // Expired reset -> window_remaining_percent = 0, pace_ratio = null (no division by zero)
+  assert.deepEqual(
+    computeWindowPacing({ remainingPercent: 50, resetMs: now - 10_000, windowSeconds: 18000, now }),
+    { resets_in_seconds: 0, window_seconds: 18000, window_remaining_percent: 0, pace_ratio: null, reset_passed: true }
+  );
+
+  // Sub-0.05% remaining time rounds window_remaining_percent to 0 -> pace_ratio = null
+  assert.deepEqual(
+    computeWindowPacing({ remainingPercent: 50, resetMs: now + 1000, windowSeconds: 604800, now }),
+    { resets_in_seconds: 1, window_seconds: 604800, window_remaining_percent: 0, pace_ratio: null, reset_passed: false }
+  );
+
+  // Missing reset_time -> null pacing fields
+  assert.deepEqual(
+    computeWindowPacing({ remainingPercent: 100, resetMs: NaN, windowSeconds: 18000, now }),
+    { resets_in_seconds: null, window_seconds: 18000, window_remaining_percent: null, pace_ratio: null, reset_passed: false }
+  );
+
+  // Unknown window duration -> null window_seconds, window_remaining_percent, pace_ratio
+  assert.deepEqual(
+    computeWindowPacing({ remainingPercent: 80, resetMs: now + 3600_000, windowSeconds: null, now }),
+    { resets_in_seconds: 3600, window_seconds: null, window_remaining_percent: null, pace_ratio: null, reset_passed: false }
+  );
 });
 
 test('collectQuota handles missing binaries/telemetry gracefully and captures grok live_plan JSON when available', async () => {

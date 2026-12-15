@@ -7,6 +7,59 @@ const VALID_ENGINES = ['agy', 'codex', 'grok'];
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
 
+export function inferWindowSeconds(windowLabel) {
+  const s = String(windowLabel || '').trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'weekly' || s === 'week' || s === '1w') return 7 * 24 * 3600;
+  if (s === 'daily' || s === 'day' || s === '24h' || s === '1d') return 24 * 3600;
+  const m = s.match(/^(\d+)\s*([mhdw])$/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const unit = m[2] === 'm' ? 60 : m[2] === 'h' ? 3600 : m[2] === 'd' ? 86400 : 604800;
+  return n * unit;
+}
+
+/**
+ * Compute purely objective time-remaining and mathematical pace metrics for a quota window.
+ * No subjective status labels or routing thresholds are attached.
+ */
+export function computeWindowPacing({ remainingPercent, resetMs, windowSeconds, now = Date.now() }) {
+  const hasReset = Number.isFinite(resetMs);
+  const resetPassed = hasReset ? resetMs <= now : false;
+  const resetsInSeconds = hasReset ? Math.max(0, Math.round((resetMs - now) / 1000)) : null;
+  const validWindow = Number.isFinite(windowSeconds) && windowSeconds > 0 ? Math.round(windowSeconds) : null;
+
+  let windowRemainingPercent = null;
+  if (hasReset && validWindow) {
+    if (resetPassed || resetsInSeconds === 0) {
+      windowRemainingPercent = 0;
+    } else {
+      windowRemainingPercent = Math.round(Math.min(100, Math.max(0, (resetsInSeconds / validWindow) * 100)) * 10) / 10;
+    }
+  }
+
+  let paceRatio = null;
+  if (
+    hasReset &&
+    validWindow &&
+    !resetPassed &&
+    Number.isFinite(remainingPercent) &&
+    windowRemainingPercent !== null &&
+    windowRemainingPercent > 0
+  ) {
+    paceRatio = Math.round((remainingPercent / windowRemainingPercent) * 100) / 100;
+  }
+
+  return {
+    resets_in_seconds: resetsInSeconds,
+    window_seconds: validWindow,
+    window_remaining_percent: windowRemainingPercent,
+    pace_ratio: paceRatio,
+    reset_passed: resetPassed,
+  };
+}
+
 function runCliCommand(bin, args, timeoutMs = 10_000) {
   return new Promise((resolve) => {
     execFile(
@@ -90,13 +143,23 @@ export async function collectAgyQuota({ agyBin = 'agy', timeoutMs = 10_000, now 
     buckets: (Array.isArray(g?.buckets) ? g.buckets : []).map((b) => {
       const frac = Number(b?.remaining_fraction);
       const pct = Number.isFinite(frac) ? Math.round(frac * 1000) / 10 : null;
+      const resetTime = b?.reset_time ? String(b.reset_time) : null;
+      const resetMs = resetTime ? Date.parse(resetTime) : NaN;
+      const windowLabel = String(b?.window || '');
+      const pacing = computeWindowPacing({
+        remainingPercent: pct,
+        resetMs,
+        windowSeconds: inferWindowSeconds(windowLabel),
+        now,
+      });
       return {
         id: String(b?.id || ''),
         name: String(b?.name || ''),
-        window: String(b?.window || ''),
+        window: windowLabel,
         remaining_percent: pct,
         remaining_fraction: Number.isFinite(frac) ? frac : null,
-        reset_time: b?.reset_time ? String(b.reset_time) : null,
+        reset_time: resetTime,
+        ...pacing,
       };
     }),
   }));
@@ -138,13 +201,21 @@ function mapCodexWindow(id, win, now) {
   const remaining = Number.isFinite(used) ? Math.max(0, Math.round((100 - used) * 10) / 10) : null;
   const resetsAtSec = Number(win.resets_at);
   const resetMs = Number.isFinite(resetsAtSec) ? resetsAtSec * 1000 : NaN;
+  const windowMinutes = Number.isFinite(Number(win.window_minutes)) ? Number(win.window_minutes) : null;
+  const windowSeconds = windowMinutes && windowMinutes > 0 ? Math.round(windowMinutes * 60) : null;
+  const pacing = computeWindowPacing({
+    remainingPercent: remaining,
+    resetMs,
+    windowSeconds,
+    now,
+  });
   return {
     id,
-    window_minutes: Number.isFinite(Number(win.window_minutes)) ? Number(win.window_minutes) : null,
+    window_minutes: windowMinutes,
     used_percent: Number.isFinite(used) ? used : null,
     remaining_percent: remaining,
     reset_time: Number.isFinite(resetMs) ? new Date(resetMs).toISOString() : null,
-    reset_passed: Number.isFinite(resetMs) ? resetMs <= now : false,
+    ...pacing,
   };
 }
 
@@ -417,6 +488,36 @@ function formatAge(ageSeconds) {
   return `${hrs}h ago`;
 }
 
+function formatDurationCountdown(seconds) {
+  if (!Number.isFinite(seconds)) return '-';
+  if (seconds <= 0) return '0s';
+  const totalMins = Math.floor(seconds / 60);
+  if (totalMins < 1) return `${Math.round(seconds)}s`;
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  return `${mins}m`;
+}
+
+function formatLocalDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatResetSummary(item) {
+  if (!item?.reset_time) return '';
+  const local = formatLocalDateTime(item.reset_time);
+  const timeDetail = local ? `local ${local} | ${item.reset_time}` : item.reset_time;
+  const countdown = item.reset_passed ? 'passed' : formatDurationCountdown(item.resets_in_seconds);
+  const paceStr = item.pace_ratio !== null && item.pace_ratio !== undefined ? `, pace=${item.pace_ratio}x` : '';
+  return `resets_in=${countdown} (${timeDetail})${paceStr}`;
+}
+
 export function formatQuotaHuman(report) {
   const lines = [`Quota Summary (${report.checked_at})`];
   const eng = report.engines || {};
@@ -430,7 +531,8 @@ export function formatQuotaHuman(report) {
       for (const g of a.groups || []) {
         const parts = (g.buckets || []).map((b) => {
           const pct = b.remaining_percent !== null ? `${b.remaining_percent}%` : '?';
-          return `${b.window || b.name}=${pct}${b.reset_time ? ` (reset ${b.reset_time})` : ''}`;
+          const resetInfo = formatResetSummary(b);
+          return `${b.window || b.name}=${pct}${resetInfo ? ` (${resetInfo})` : ''}`;
         });
         lines.push(`  - ${g.name}: ${parts.join(', ')}`);
       }
@@ -447,8 +549,9 @@ export function formatQuotaHuman(report) {
       );
       for (const w of c.windows || []) {
         const winLabel = w.window_minutes ? `${w.window_minutes}m` : w.id;
+        const resetInfo = formatResetSummary(w);
         lines.push(
-          `  - ${w.id} (${winLabel}): ${w.remaining_percent}% remaining (${w.used_percent}% used${w.reset_time ? `, reset ${w.reset_time}${w.reset_passed ? ' [passed]' : ''}` : ''})`
+          `  - ${w.id} (${winLabel}): ${w.remaining_percent}% remaining (${w.used_percent}% used${resetInfo ? `, ${resetInfo}` : ''})`
         );
       }
       if (c.credits) {

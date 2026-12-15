@@ -103,6 +103,6 @@ agent-relay quota --json --engine agy,codex
 ```
 
 Data sources (zero scraping/bypass):
-- **`agy`**: `agy usage --json` live bucket fractions & reset timestamps.
-- **`codex`**: latest `rate_limits` snapshot (`primary`/`secondary` windows, `credits`, `plan_type`, `observed_at`, `age_seconds`) from `~/.codex/sessions/**/rollout-*.jsonl` (selected by newest event timestamp).
+- **`agy`**: `agy usage --json` live bucket fractions & reset timestamps plus objective pacing metrics (`resets_in_seconds`, `window_seconds`, `window_remaining_percent`, `pace_ratio`, `reset_passed`).
+- **`codex`**: latest `rate_limits` snapshot (`primary`/`secondary` windows with objective `resets_in_seconds`/`window_seconds`/`window_remaining_percent`/`pace_ratio`/`reset_passed`, `credits`, `plan_type`, `observed_at`, `age_seconds`) from `~/.codex/sessions/**/rollout-*.jsonl` (selected by newest event timestamp).
 - **`grok`**: tries `grok usage --json` first (captures `live_plan` when supported upstream) and aggregates 24h/7d turn telemetry (`sessions`, `turns`, `model_calls`, `total_tokens`, raw `cost_usd_ticks`, per-model breakdown) from `~/.grok/sessions/**/usage.json`.

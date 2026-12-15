@@ -7,7 +7,7 @@ description: "Receive and route live messages across projects, AI tools, and IM 
 
 `agent-relay` connects standing AI conversations across projects and external IM channels without CDP/DOM injection.
 
-> For first-time installation, Discord Bot setup, or adding new channels/users, read `references/setup.md` on demand (never load it during ordinary turns).
+> On-demand guides (NEVER load during ordinary turns, and do not proactively pitch unused levels): read `references/setup.md` for installation, Discord Bot/Voice config, or adding channels/users; read `references/recipes.md` ONLY right after initial setup or when the user asks what else `agent-relay` can do (Discord/voice, headless Codex/Grok workers, `quota`, or isolated clones) to suggest 1–2 relevant next steps.
 
 ## 1. Arming & Mid-Turn Steering (Zero Idle Token Burn)
 

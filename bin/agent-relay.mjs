@@ -151,13 +151,15 @@ async function cmdInit(flags) {
     fs.writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, dest);
     console.log(`Created empty config: ${dest}`);
-    console.log('Register your standing agents with `agent-relay register`, then run `agent-relay status`.');
+    console.log('Next (L1 local bus): run `agent-relay install-skill`, register standing agents (`agent-relay register`), and arm `agent-relay wait <id>`.');
+    console.log('Optional L2–L4 (Discord/voice, headless Codex/Grok workers, quota, isolated clones): see `skills/agent-relay/references/recipes.md` and `setup.md`.');
     return 0;
   }
   fs.copyFileSync(example, dest);
   fs.chmodSync(dest, 0o600);
   console.log(`Created starter config: ${dest}`);
-  console.log('Edit agents, users, and optional channel bindings, then run `agent-relay status`.');
+  console.log('Edit agents, users, and optional channel bindings, then run `agent-relay doctor` and `agent-relay status`.');
+  console.log('See `skills/agent-relay/references/recipes.md` and `setup.md` for L1–L4 guides.');
   return 0;
 }
 

@@ -554,7 +554,10 @@ test('CLI init --empty creates clean agent registry and supports register + unre
   const cfgPath = path.join(tmp, 'config.json');
   const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
   try {
-    execFileSync(process.execPath, [cli, 'init', '--empty', '--config', cfgPath], { encoding: 'utf8' });
+    const initOut = execFileSync(process.execPath, [cli, 'init', '--empty', '--config', cfgPath], { encoding: 'utf8' });
+    assert.match(initOut, /install-skill/);
+    assert.match(initOut, /recipes\.md/);
+    assert.equal(fs.existsSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../skills/agent-relay/references/recipes.md')), true);
     const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     assert.deepEqual(parsed.agents, {});
     assert.deepEqual(parsed.users, {});

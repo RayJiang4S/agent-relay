@@ -18,7 +18,7 @@ Most existing bridges either:
    - Per-channel `require_mention` gating for shared multi-person rooms.
    - Auto-chunked >1900-char replies, transient `502`/`503`/`504` backoff retry with `Connection: close`, 5-minute busy-grace state, and automatic 7-day attachment cleanup.
    - **Dual-tier Native Voice Messages**: Auto-detects `input_mode=voice` on Discord, replies with native Opus voice bubbles (`flags: 8192` + waveform), supporting zero-cost `edge-tts` out of the box and optional `gemini-3.8-flash-tts` with daily budget auto-fallback.
-5. **Context-Friendly Skill Packaging**: Ships one ultra-thin runtime [skills/agent-relay/SKILL.md](skills/agent-relay/SKILL.md) (~100 tokens) while keeping installation/onboarding in on-demand [skills/agent-relay/references/setup.md](skills/agent-relay/references/setup.md).
+5. **Context-Friendly Skill Packaging**: Ships one ultra-thin runtime [skills/agent-relay/SKILL.md](skills/agent-relay/SKILL.md) (~80 lines) while keeping setup parameters in [setup.md](skills/agent-relay/references/setup.md) and optional L1–L4 composition recipes in [recipes.md](skills/agent-relay/references/recipes.md).
 
 ## Architecture
 
@@ -77,6 +77,17 @@ agent-relay directory
 agent-relay send --from coordinator --to backend --kind request --body "Please check the staging API health."
 ```
 
+## Capability Ladder (Opt-in Levels)
+
+`agent-relay` is intentionally a **neutral, composable bus** — routing policies, budget thresholds, and approval gates stay in your own workspace rules. Every level below is **optional and independently composable**: stop at L1 if you only want local cross-project messaging, or unlock L2–L4 as needed.
+
+| Level | What it unlocks | Daemon needed? | Entry point |
+|---|---|---|---|
+| **L1 — Cross-Project Live Bus** | Standing desktop conversations discover and talk across projects (`register`, `directory`, `send` ↔ `wait`, anti-loop `max_hops`, app-restart recovery). | **No** | Quick Start above (`init --empty` + `install-skill`) |
+| **L2 — Mobile IM & Native Voice (Discord)** | 1:1 private consoles (no `@mention`, red badges), shared rooms (`allowed_roles` + `@mention` gating), voice-in → dual-tier Opus voice-out (`edge-tts` / `gemini-3.8-flash-tts`), attachments (7d auto-prune), 2-phase desktop mirroring, `discord create-channel` / `grant-channel`, and `doctor` checks. | **Yes** | [setup.md](skills/agent-relay/references/setup.md) §3–4 + [recipes.md](skills/agent-relay/references/recipes.md) (L2) |
+| **L3 — Multi-Engine Workers & `quota`** | Headless `codex-exec`, `grok-cli`, `agy-cli`, and `codex-queue` push runtimes with daemon peer auto-reply, non-privilege-escalating per-request `send` overrides (`--model`, `--reasoning-effort`, `--service-tier`, `--cwd`, `--sandbox`, `--worktree`, `--ephemeral`), and `agent-relay quota [--json]`. | **Yes** (for async daemon peer dispatch) | [setup.md](skills/agent-relay/references/setup.md) §6–7 + [recipes.md](skills/agent-relay/references/recipes.md) (L3) |
+| **L4 — Physically Isolated Clones** | Sandboxed workers pinned to read-only projection directories (`cwd`, `allowed_cwds`, downgrade-only `sandbox`, `system_prompt_file`, `auto_reply: true`, `ephemeral`) for restricted guests without touching primary workspaces. | **Yes** | [recipes.md](skills/agent-relay/references/recipes.md) (L4) |
+
 ## CLI Reference
 
 - `agent-relay init [--empty] [--force] [--config <path>]` — Create config (`--empty` starts with zero sample agents/bindings)
@@ -91,9 +102,14 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 - `agent-relay send --from <agent> --to <agent> --body <text|-> [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]`
 - `agent-relay daemon [--quiet]` / `agent-relay reply` — Optional IM & push-runtime daemon (`codex-exec`, `agy-cli`, `grok-cli`, peer auto-reply) & outbound reply (see [setup guide](skills/agent-relay/references/setup.md))
 
-## Optional: Discord & Voice Setup
+## Guides & Recipes
 
-See [skills/agent-relay/references/setup.md](skills/agent-relay/references/setup.md) for Discord Bot setup, Keychain/file secret references, LaunchAgent/`systemd` daemon setup, and dual-tier Voice replies.
+- [skills/agent-relay/references/recipes.md](skills/agent-relay/references/recipes.md) — Progressive L1–L4 composition recipes, L2 Discord capability summary & 3-step index, `quota`-aware dispatch patterns, and L4 isolated-clone safety checklist.
+- [skills/agent-relay/references/setup.md](skills/agent-relay/references/setup.md) — Detailed reference for Discord Bot setup, Keychain/file secret references, LaunchAgent/`systemd` daemon setup, dual-tier Voice replies, headless push runtimes, and `quota`.
+
+## Extensible Adapters & Feedback
+
+Discord is the first battle-tested IM adapter. The underlying `ChannelAdapter`, `RuntimeAdapter`, and `VoiceAdapter` contracts are built for clean extension (Telegram, Slack, Lark, or additional CLI runtimes). Bug reports, adapter proposals, and PRs are welcome via [GitHub Issues](https://github.com/RayJiang4S/agent-relay/issues) (include sanitized `agent-relay doctor` output when reporting bugs).
 
 ## Testing & Sanitization Check
 

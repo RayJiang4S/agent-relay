@@ -2314,3 +2314,66 @@ test('CLI reply --async --mention persists mentions into daemon outbox job', () 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('CLI send and reply read literal backticks and $VARS from stdin via --body -, --body-file -, and --stdin', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-stdin-body-'));
+  const stateDir = path.join(tmp, 'state');
+  const cfgPath = path.join(tmp, 'config.json');
+  const bodyFile = path.join(tmp, 'msg.md');
+  const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+
+  const literalMarkdown = 'App `portal-web` v`1.2.3` SHA `abc1234` cost $100 $(whoami)\nLine 2';
+  fs.writeFileSync(bodyFile, literalMarkdown, 'utf8');
+
+  try {
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    store.writeDaemonState({ pid: process.pid, started_at: Date.now() });
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schema_version: 1,
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        agents: {
+          chief: { name: 'Chief', runtime: 'wait-queue' },
+          worker: { name: 'Worker', runtime: 'wait-queue' },
+        },
+        users: {},
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+
+    execFileSync(
+      process.execPath,
+      [cliPath, 'send', '--from', 'chief', '--to', 'worker', '--body', '-', '--config', cfgPath],
+      { input: literalMarkdown, encoding: 'utf8' }
+    );
+    execFileSync(
+      process.execPath,
+      [cliPath, 'send', '--from', 'chief', '--to', 'worker', '--stdin', '--config', cfgPath],
+      { input: `${literalMarkdown}\n--stdin`, encoding: 'utf8' }
+    );
+    execFileSync(
+      process.execPath,
+      [cliPath, 'reply', '--channel', 'discord', '--agent', 'worker', '--body-file', '-', '--async', '--config', cfgPath],
+      { input: literalMarkdown, encoding: 'utf8' }
+    );
+    execFileSync(
+      process.execPath,
+      [cliPath, 'reply', '--channel', 'discord', '--agent', 'worker', '--body-file', bodyFile, '--async', '--config', cfgPath],
+      { encoding: 'utf8' }
+    );
+
+    const peerItems = store.drain('worker');
+    assert.equal(peerItems.length, 2);
+    assert.equal(peerItems[0].content, literalMarkdown);
+    assert.equal(peerItems[1].content, `${literalMarkdown}\n--stdin`);
+
+    const outboxJobs = store.claimOutboxJobs();
+    assert.equal(outboxJobs.length, 2);
+    assert.equal(outboxJobs[0].job.body, literalMarkdown);
+    assert.equal(outboxJobs[1].job.body, literalMarkdown);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

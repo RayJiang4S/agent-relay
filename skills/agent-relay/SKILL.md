@@ -29,18 +29,25 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
 
 ## 2. Replying & Main-Chat Mirroring
 
+- **Shell-safe body rule (critical)**: When sending Markdown or multi-line text containing backticks (`` ` ``), `$VAR`, `$(cmd)`, or quotes via `send` / `reply`, **NEVER pass `--body "..."` in double quotes** (zsh/bash silently strips backticks as command substitution). Always use `--body -` with a single-quoted heredoc `<<'EOF'` (or `--body-file <path>` / `--stdin`).
 - **Reply to IM (Discord)**:
   ```bash
-  agent-relay reply --channel discord --agent <my_agent_id> [--channel-id <ch_id>] --reply-to <msg_id> --react "✅" --body "<reply>"
+  agent-relay reply --channel discord --agent <my_agent_id> [--channel-id <ch_id>] --reply-to <msg_id> --react "✅" --body - <<'EOF'
+  <reply>
+  EOF
   ```
 - **Proactive pushes to shared channels**: When sending without `--reply-to` to a multi-person channel, pass `--mention <role_or_user_id>` (e.g. `--mention partner` or `--mention owner,partner`) to ping only the intended recipient(s) so their mobile badge lights up without disturbing others.
 - **Voice-in → Voice-out**: When the inbound header contains `input_mode=voice`, read/listen to the downloaded audio attachment first, then add `--voice --async` to `agent-relay reply` to dispatch a native Discord voice bubble without blocking a second LLM turn (3-tier fallback: premium TTS → free `edge-tts` → plain text). Keep spoken replies concise & conversational (30–80 chars; for long lists/links, send a short voice summary + follow-up text). Text messages still get text replies.
 - **Same-project vs cross-project**: Prefer native `send_message` for peers in the **same project**; use `agent-relay send` for **cross-project / cross-tool** peers (only fall back within the same project if you lack the peer's conversation ID).
 - **Reply / message a peer agent across projects**:
   ```bash
-  agent-relay send --from <my_agent_id> --to <target_agent_id> --kind request --body "<context + concrete question>"
+  agent-relay send --from <my_agent_id> --to <target_agent_id> --kind request --body - <<'EOF'
+  <context + concrete question>
+  EOF
   # When answering a peer request (use the thread & hop+1 shown in the envelope):
-  agent-relay send --from <my_agent_id> --to <sender_agent_id> --kind reply --thread <thread_id> --hop <hop+1> --body "<concise result>"
+  agent-relay send --from <my_agent_id> --to <sender_agent_id> --kind reply --thread <thread_id> --hop <hop+1> --body - <<'EOF'
+  <concise result>
+  EOF
   ```
 - **Anti-loop rule (strict)**:
   - Reply ONLY when `kind=request` and `hop < max_hops`.

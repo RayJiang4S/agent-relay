@@ -25,6 +25,7 @@ const BOOLEAN_FLAGS = new Set([
   'replace',
   'embed',
   'private',
+  'stdin',
   'voice',
   'with-text',
   'async',
@@ -105,8 +106,8 @@ Usage:
   agent-relay unregister --id <id> [--config <path>]
   agent-relay daemon [--replace] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]
-  agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
-  agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
+  agent-relay send --from <agent> --to <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
+  agent-relay reply --channel discord --agent <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
   agent-relay test-push <agent_id> [--body "<text>"] [--voice-file <path>] [--json] [--config <path>]
   agent-relay discord <guilds|channels|create-channel|grant-channel> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--type text|voice|category] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--channel-id <id>] [--topic "<text>"] [--json]
   agent-relay format-stdin
@@ -677,17 +678,28 @@ async function cmdWait(positionals, flags) {
   return await runWaitLoop({ agentId, config, store, replace: Boolean(flags.replace) });
 }
 
+function resolveBodyInput(flags) {
+  if (flags.stdin || flags['body-file'] === '-' || flags.body === '-') {
+    return fs.readFileSync(0, 'utf8');
+  }
+  if (flags['body-file']) {
+    return fs.readFileSync(expandPath(String(flags['body-file'])), 'utf8');
+  }
+  if (Array.isArray(flags.body)) {
+    return String(flags.body[flags.body.length - 1] || '');
+  }
+  return String(flags.body || '');
+}
+
 async function cmdSend(flags) {
   const config = loadConfig(flags.config);
   const store = makeStore(config, { quietStdout: Boolean(flags.json) });
   const fromAgent = flags.from;
   const toAgent = flags.to;
-  const body = flags['body-file']
-    ? fs.readFileSync(flags['body-file'], 'utf8')
-    : String(flags.body || '');
+  const body = resolveBodyInput(flags);
 
   if (!fromAgent || !toAgent || !body.trim()) {
-    console.error('usage: agent-relay send --from <agent> --to <agent> --body "<text>" [--kind request|reply|notify] [--thread <id>] [--hop <n>]');
+    console.error('usage: agent-relay send --from <agent> --to <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>]');
     return 2;
   }
   if (flags.hop !== undefined && !/^\d+$/.test(String(flags.hop))) {
@@ -728,15 +740,13 @@ async function cmdReply(flags) {
   const store = makeStore(config, { quietStdout: Boolean(flags.json) });
   const channel = flags.channel || 'discord';
   const agent = flags.agent;
-  const body = flags['body-file']
-    ? fs.readFileSync(flags['body-file'], 'utf8')
-    : String(flags.body || '');
+  const body = resolveBodyInput(flags);
   const attachments = flags.attach
     ? (Array.isArray(flags.attach) ? flags.attach : [flags.attach]).map((p) => path.resolve(expandPath(String(p))))
     : [];
   const mentions = collectListFlag(flags, 'mention', 'mentions');
   if (!agent || (!body.trim() && (flags.voice || attachments.length === 0))) {
-    console.error('usage: agent-relay reply --channel discord --agent <agent> --body "<text>" [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--voice] [--async]');
+    console.error('usage: agent-relay reply --channel discord --agent <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--voice] [--async]');
     return 2;
   }
   if (!hasChannelAdapter(channel)) {

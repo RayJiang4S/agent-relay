@@ -34,6 +34,7 @@ const DEFAULT_PUSH_BIN = {
   'agy-cli': 'agy',
   'grok-cli': 'grok',
   'codex-queue': 'codex',
+  'codex-exec': 'codex',
 };
 
 /**

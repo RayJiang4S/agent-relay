@@ -13,6 +13,8 @@ export async function sendPeerMessage({
   hop = 0,
   maxHops = 0,
   attachments = [],
+  meta = {},
+  forceLocal = false,
 }) {
   const auth = authorizePeerSend(config, {
     fromAgent,
@@ -41,10 +43,26 @@ export async function sendPeerMessage({
     max_hops: auth.effectiveMax,
     content: body,
     attachments,
+    meta,
   });
 
   const runtimeName = auth.toCfg.runtime || 'wait-queue';
   const runtime = getRuntimeAdapter(runtimeName);
+  if (runtime.mode === 'push' && !forceLocal && store.getDaemonStatus().alive) {
+    store.enqueue(toAgent, envelope);
+    store.log(
+      `PEER ${fromAgent}->${toAgent} kind=${kind} hop=${hop}/${auth.effectiveMax} thread=${envelope.thread_id} delivered=queued_daemon`
+    );
+    return {
+      ok: true,
+      id: envelope.id,
+      thread_id: envelope.thread_id,
+      hop: envelope.hop,
+      max_hops: envelope.max_hops,
+      delivered: 'queued_daemon',
+      listener_mode: runtime.getStatus(toAgent, auth.toCfg, store).mode,
+    };
+  }
   const result = await runtime.deliver(toAgent, auth.toCfg, envelope, store, { awaitCompletion: true });
   store.log(
     `PEER ${fromAgent}->${toAgent} kind=${kind} hop=${hop}/${auth.effectiveMax} thread=${envelope.thread_id} delivered=${result.delivered}`

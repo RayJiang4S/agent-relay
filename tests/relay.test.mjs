@@ -2564,3 +2564,443 @@ test('CLI doctor verifies Bot MESSAGE_CONTENT intent, 64-bit channel permissions
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('codex-exec runtime pipes prompt via stdin, passes attachments/options, reads -o output, and resumes thread session', async () => {
+  const { resolveCodexExecOverrides } = await import('../src/adapters/runtime/codex-exec.mjs');
+  assert.equal(typeof resolveCodexExecOverrides, 'function');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-codex-exec-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const workDir = path.join(tmp, 'work');
+    const extraDir = path.join(tmp, 'extra');
+    const shotPath = path.join(tmp, 'shot.png');
+    const schemaPath = path.join(tmp, 'schema.json');
+    const captureLog = path.join(tmp, 'captures.jsonl');
+    const mockBin = path.join(tmp, 'mock-codex.mjs');
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(extraDir, { recursive: true });
+    fs.writeFileSync(shotPath, 'fake-png');
+    fs.writeFileSync(schemaPath, '{"type":"object"}');
+
+    fs.writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const stdin = fs.readFileSync(0, 'utf8');
+const oIdx = args.indexOf('-o');
+const outFile = oIdx >= 0 ? args[oIdx + 1] : '';
+fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify({ argv: args, cwd: process.cwd(), stdin }) + '\\n');
+if (outFile) {
+  fs.writeFileSync(outFile, args.includes('resume') ? 'Resumed clean answer' : 'First clean answer');
+}
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'codex-thread-99' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'Fallback text' } }));
+`,
+      { mode: 0o755 }
+    );
+
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const config = {
+      state_dir: stateDir,
+      defaults: { max_hops: 3 },
+      agents: {
+        chief: { name: 'Chief', runtime: 'wait-queue' },
+        worker: {
+          name: 'Codex Worker',
+          runtime: 'codex-exec',
+          runtime_options: {
+            command: mockBin,
+            cwd: workDir,
+            add_dirs: [extraDir],
+            profile: 'dev-prof',
+            sandbox: 'read-only',
+            model: 'codex-test-model',
+            reasoning_effort: 'high',
+            service_tier: 'fast',
+            worktree: true,
+            output_schema: schemaPath,
+            remote: 'ws://127.0.0.1:9444',
+            remote_auth_token_env: 'CODEX_REMOTE_TOKEN',
+            auto_reply: true,
+          },
+        },
+      },
+    };
+
+    const r1 = await sendPeerMessage({
+      config,
+      store,
+      fromAgent: 'chief',
+      toAgent: 'worker',
+      kind: 'request',
+      threadId: 'relay-th-1',
+      attachments: [shotPath],
+      body: 'Analyze screenshot',
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.delivered, 'executed');
+
+    const st1 = store.readListenerState('worker');
+    assert.equal(st1.thread_sessions['relay-th-1'].session_id, 'codex-thread-99');
+
+    const r2 = await sendPeerMessage({
+      config,
+      store,
+      fromAgent: 'chief',
+      toAgent: 'worker',
+      kind: 'request',
+      threadId: 'relay-th-1',
+      body: 'Follow up question',
+    });
+    assert.equal(r2.ok, true);
+
+    const captures = fs
+      .readFileSync(captureLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(captures.length, 2);
+
+    const c1 = captures[0];
+    assert.equal(c1.argv[0], 'exec');
+    assert.notEqual(c1.argv[1], 'resume');
+    assert.equal(c1.argv[c1.argv.indexOf('-s') + 1], 'read-only');
+    assert.equal(fs.realpathSync(c1.argv[c1.argv.indexOf('-C') + 1]), fs.realpathSync(workDir));
+    assert.equal(c1.argv[c1.argv.indexOf('--add-dir') + 1], extraDir);
+    assert.equal(c1.argv[c1.argv.indexOf('-p') + 1], 'dev-prof');
+    assert.equal(c1.argv[c1.argv.indexOf('-m') + 1], 'codex-test-model');
+    assert.equal(c1.argv.includes('model_reasoning_effort=high'), true);
+    assert.equal(c1.argv.includes('service_tier="fast"'), true);
+    assert.equal(c1.argv[c1.argv.indexOf('--enable') + 1], 'fast_mode');
+    assert.equal(c1.argv.includes('--worktree'), true);
+    assert.equal(c1.argv[c1.argv.indexOf('--output-schema') + 1], schemaPath);
+    assert.equal(c1.argv[c1.argv.indexOf('--remote') + 1], 'ws://127.0.0.1:9444');
+    assert.equal(c1.argv[c1.argv.indexOf('--remote-auth-token-env') + 1], 'CODEX_REMOTE_TOKEN');
+    assert.equal(c1.argv[c1.argv.indexOf('-i') + 1], shotPath);
+    assert.equal(c1.argv.includes('--json'), true);
+    assert.equal(c1.argv[c1.argv.length - 1], '-');
+    assert.match(c1.stdin, /Analyze screenshot/);
+
+    const c2 = captures[1];
+    assert.equal(c2.argv[0], 'exec');
+    assert.equal(c2.argv[1], 'resume');
+    assert.equal(c2.argv.includes('-s'), false);
+    assert.equal(c2.argv.includes('-C'), false);
+    assert.equal(c2.argv.includes('--add-dir'), false);
+    assert.equal(c2.argv.includes('-p'), false);
+    assert.deepEqual(c2.argv.slice(-2), ['codex-thread-99', '-']);
+    assert.match(c2.stdin, /Follow up question/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('codex-exec enforces non-privilege-escalating per-request overrides and ephemeral isolation', async () => {
+  const { CodexExecRuntimeAdapter, resolveCodexExecOverrides } = await import('../src/adapters/runtime/codex-exec.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-codex-ovr-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const rootA = path.join(tmp, 'rootA');
+    const rootB = path.join(tmp, 'rootB');
+    const subB = path.join(rootB, 'sub');
+    const evilSibling = path.join(tmp, 'rootB-evil');
+    const captureLog = path.join(tmp, 'captures.jsonl');
+    const mockBin = path.join(tmp, 'mock-codex.mjs');
+    fs.mkdirSync(rootA, { recursive: true });
+    fs.mkdirSync(subB, { recursive: true });
+    fs.mkdirSync(evilSibling, { recursive: true });
+
+    fs.writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const oIdx = args.indexOf('-o');
+if (oIdx >= 0) fs.writeFileSync(args[oIdx + 1], 'ok');
+fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify({ argv: args, cwd: process.cwd() }) + '\\n');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'ephemeral-th-1' }));
+`,
+      { mode: 0o755 }
+    );
+
+    const agentCfg = {
+      name: 'Scoped Worker',
+      runtime: 'codex-exec',
+      runtime_options: {
+        command: mockBin,
+        cwd: rootA,
+        allowed_cwds: [rootA, rootB],
+        sandbox: 'workspace-write',
+        timeout_ms: 10_000,
+        max_timeout_ms: 25_000,
+      },
+    };
+
+    assert.throws(
+      () => resolveCodexExecOverrides(agentCfg, [{ meta: { runtime_overrides: { sandbox: 'danger-full-access' } } }]),
+      /sandbox escalation/
+    );
+    assert.throws(
+      () => resolveCodexExecOverrides(agentCfg, [{ meta: { runtime_overrides: { cwd: evilSibling } } }]),
+      /not permitted by allowed_cwds/
+    );
+
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const adapter = new CodexExecRuntimeAdapter();
+    const spec = await adapter.buildCommand({
+      agentId: 'worker',
+      agentCfg,
+      prompt: 'hi',
+      items: [
+        {
+          thread_id: 'th-ovr',
+          meta: {
+            runtime_overrides: {
+              sandbox: 'read-only',
+              cwd: subB,
+              model: 'override-model',
+              reasoning_effort: 'xhigh',
+              service_tier: 'ultrafast',
+              ephemeral: true,
+              timeout_ms: 999_999,
+            },
+          },
+        },
+      ],
+      prevState: {},
+    });
+    spec.cleanup();
+
+    assert.equal(spec.timeoutMs, 25_000);
+    assert.equal(spec.ephemeral, true);
+    assert.equal(spec.args[spec.args.indexOf('-s') + 1], 'read-only');
+    assert.equal(spec.args[spec.args.indexOf('-C') + 1], fs.realpathSync(subB));
+    assert.equal(spec.args[spec.args.indexOf('-m') + 1], 'override-model');
+    assert.equal(spec.args.includes('model_reasoning_effort=xhigh'), true);
+    assert.equal(spec.args.includes('service_tier="ultrafast"'), true);
+    assert.equal(spec.args[spec.args.indexOf('--enable') + 1], 'ultrafast_mode');
+    assert.equal(spec.args.includes('--ephemeral'), true);
+
+    const config = {
+      state_dir: stateDir,
+      defaults: { max_hops: 3 },
+      agents: { chief: { name: 'Chief', runtime: 'wait-queue' }, worker: agentCfg },
+    };
+    await sendPeerMessage({
+      config,
+      store,
+      fromAgent: 'chief',
+      toAgent: 'worker',
+      kind: 'request',
+      threadId: 'th-ephem',
+      meta: { runtime_overrides: { ephemeral: true, sandbox: 'read-only' } },
+      body: 'one-off check',
+    });
+    const st = store.readListenerState('worker');
+    assert.equal(st.session_id, undefined);
+    assert.equal(st.thread_sessions, undefined);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+async function pollUntil(predicate, timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error('timed out waiting for condition');
+}
+
+test('daemon watches push queues for peer kind=request, executes codex-exec with send overrides, and auto-replies without looping', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-daemon-peer-'));
+  let daemonChild = null;
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const workDir = path.join(tmp, 'work');
+    const cfgPath = path.join(tmp, 'config.json');
+    const captureLog = path.join(tmp, 'captures.jsonl');
+    const mockBin = path.join(tmp, 'mock-codex.mjs');
+    const cli = path.resolve('bin/agent-relay.mjs');
+    fs.mkdirSync(workDir, { recursive: true });
+
+    fs.writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const oIdx = args.indexOf('-o');
+fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify(args) + '\\n');
+if (oIdx >= 0) fs.writeFileSync(args[oIdx + 1], 'Verified cleanly by codex-exec');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'daemon-codex-1' }));
+`,
+      { mode: 0o755 }
+    );
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        defaults: { max_hops: 3 },
+        agents: {
+          chief: { name: 'Chief', runtime: 'wait-queue' },
+          worker: {
+            name: 'Codex Worker',
+            runtime: 'codex-exec',
+            runtime_options: {
+              command: mockBin,
+              cwd: workDir,
+              sandbox: 'read-only',
+              auto_reply: true,
+              debounce_ms: 20,
+            },
+          },
+        },
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+
+    daemonChild = spawn(process.execPath, [cli, 'daemon', '--quiet', '--config', cfgPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    await pollUntil(() => store.getDaemonStatus().alive);
+
+    const sendOut = await new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [
+          cli,
+          'send',
+          '--config',
+          cfgPath,
+          '--from',
+          'chief',
+          '--to',
+          'worker',
+          '--kind',
+          'request',
+          '--thread',
+          'peer-th-88',
+          '--model',
+          'send-model',
+          '--service-tier',
+          'fast',
+          '--ephemeral',
+          '--timeout-ms',
+          '15000',
+          '--body',
+          'Inspect snapshot',
+        ],
+        { encoding: 'utf8' },
+        (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve(stdout.trim()))
+      );
+    });
+    assert.match(sendOut, /delivered=queued_daemon/);
+
+    const replyItems = await pollUntil(() => (store.peekCount('chief') > 0 ? store.drain('chief') : null));
+    assert.equal(replyItems.length, 1);
+    assert.equal(replyItems[0].kind, 'reply');
+    assert.equal(replyItems[0].sender.id, 'worker');
+    assert.equal(replyItems[0].thread_id, 'peer-th-88');
+    assert.equal(replyItems[0].hop, 1);
+    assert.equal(replyItems[0].content, 'Verified cleanly by codex-exec');
+
+    await new Promise((r) => setTimeout(r, 150));
+    const lines = fs.readFileSync(captureLog, 'utf8').trim().split('\n');
+    assert.equal(lines.length, 1);
+    const argv = JSON.parse(lines[0]);
+    assert.equal(argv[argv.indexOf('-m') + 1], 'send-model');
+    assert.equal(argv.includes('--ephemeral'), true);
+    assert.equal(argv.includes('fast_mode'), true);
+  } finally {
+    if (daemonChild && daemonChild.exitCode === null) {
+      daemonChild.kill('SIGTERM');
+      await new Promise((r) => daemonChild.once('exit', r));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('PushRuntimeAdapter and daemon auto-reply [PUSH_ERROR] when auto_reply push run fails on peer request', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-push-err-'));
+  let daemonChild = null;
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const workDir = path.join(tmp, 'work');
+    const cfgPath = path.join(tmp, 'config.json');
+    const mockBin = path.join(tmp, 'fail-codex.mjs');
+    const cli = path.resolve('bin/agent-relay.mjs');
+    fs.mkdirSync(workDir, { recursive: true });
+
+    fs.writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+console.error('simulated codex crash');
+process.exit(2);
+`,
+      { mode: 0o755 }
+    );
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        defaults: { max_hops: 3 },
+        agents: {
+          chief: { name: 'Chief', runtime: 'wait-queue' },
+          worker: {
+            name: 'Codex Worker',
+            runtime: 'codex-exec',
+            runtime_options: {
+              command: mockBin,
+              cwd: workDir,
+              sandbox: 'read-only',
+              auto_reply: true,
+              debounce_ms: 20,
+            },
+          },
+        },
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+
+    daemonChild = spawn(process.execPath, [cli, 'daemon', '--quiet', '--config', cfgPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    await pollUntil(() => store.getDaemonStatus().alive);
+
+    await new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'worker', '--kind', 'request', '--thread', 'err-th-1', '--body', 'Trigger failure'],
+        { encoding: 'utf8' },
+        (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve(stdout))
+      );
+    });
+
+    const errReplies = await pollUntil(() => (store.peekCount('chief') > 0 ? store.drain('chief') : null));
+    assert.equal(errReplies.length, 1);
+    assert.equal(errReplies[0].kind, 'reply');
+    assert.equal(errReplies[0].sender.id, 'worker');
+    assert.equal(errReplies[0].thread_id, 'err-th-1');
+    assert.equal(errReplies[0].hop, 1);
+    assert.match(errReplies[0].content, /^\[PUSH_ERROR agent=worker\] simulated codex crash/);
+
+    const st = store.readListenerState('worker');
+    assert.equal(st.consecutive_failures, 1);
+  } finally {
+    if (daemonChild && daemonChild.exitCode === null) {
+      daemonChild.kill('SIGTERM');
+      await new Promise((r) => daemonChild.once('exit', r));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -31,6 +31,8 @@ const BOOLEAN_FLAGS = new Set([
   'voice',
   'with-text',
   'async',
+  'worktree',
+  'ephemeral',
   'help',
 ]);
 
@@ -105,11 +107,11 @@ Usage:
   agent-relay status [--json] [--config <path>]
   agent-relay doctor [--json] [--config <path>]
   agent-relay directory [query] [--config <path>]
-  agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-queue]
+  agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-queue|codex-exec]
   agent-relay unregister --id <id> [--config <path>]
   agent-relay daemon [--replace] [--quiet] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]
-  agent-relay send --from <agent> --to <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>]
+  agent-relay send --from <agent> --to <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]
   agent-relay reply --channel discord --agent <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
   agent-relay test-push <agent_id> [--body "<text>"] [--voice-file <path>] [--json] [--config <path>]
   agent-relay discord <guilds|channels|create-channel|grant-channel> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--type text|voice|category] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--channel-id <id>] [--topic "<text>"] [--json]
@@ -434,6 +436,8 @@ async function cmdDaemon(flags) {
   let pruneTimer = null;
   let outboxWatcher = null;
   let outboxTimer = null;
+  let queueWatcher = null;
+  let queueTimer = null;
   let watchdogTimer = null;
   const activeChannels = new Map();
   let shuttingDown = false;
@@ -442,9 +446,13 @@ async function cmdDaemon(flags) {
     shuttingDown = true;
     if (pruneTimer) clearInterval(pruneTimer);
     if (outboxTimer) clearInterval(outboxTimer);
+    if (queueTimer) clearInterval(queueTimer);
     if (watchdogTimer) clearInterval(watchdogTimer);
     if (outboxWatcher) {
       try { outboxWatcher.close(); } catch {}
+    }
+    if (queueWatcher) {
+      try { queueWatcher.close(); } catch {}
     }
     for (const adapter of activeChannels.values()) {
       try { adapter.stop(); } catch {}
@@ -468,42 +476,128 @@ async function cmdDaemon(flags) {
 
   let triggerOutbox = () => {};
 
-  const deliver = async (envelope, liveCfg = config) => {
-    const targetCfg = liveCfg.agents?.[envelope.target] || { runtime: 'wait-queue' };
-    const runtime = getRuntimeAdapter(targetCfg.runtime || 'wait-queue');
+  const buildPushCallbacks = (liveCfgFallback) => {
     const onReply = async ({ agentId, agentCfg, items, replyText }) => {
       const lastHuman = [...(items || [])]
         .reverse()
         .find((it) => it && it.source_type === 'human' && String(it.channel || '').startsWith('discord:'));
-      if (!lastHuman) return;
-      let latestCfg = liveCfg;
-      try { latestCfg = loadConfig(config.configPath); } catch {}
-      const bindings = Array.isArray(latestCfg.channels?.discord?.bindings) ? latestCfg.channels.discord.bindings : [];
-      const matched =
-        bindings.find(
-          (b) => b && b.enabled !== false && String(b.agent) === String(agentId) && String(b.label || '') === String(lastHuman.channel)
-        ) ||
-        bindings.find((b) => b && b.enabled !== false && String(b.agent) === String(agentId));
-      const voice = Boolean(agentCfg?.runtime_options?.reply_voice || lastHuman.meta?.input_mode === 'voice');
-      const channelId = lastHuman.meta?.discord_channel_id
-        ? String(lastHuman.meta.discord_channel_id)
-        : matched?.channel_id
-          ? String(matched.channel_id)
-          : '';
-      const replyTo = lastHuman.id && lastHuman.id !== '-' ? String(lastHuman.id) : '';
-      const job = store.enqueueOutbox({
-        channel: 'discord',
-        agent: agentId,
-        channelId,
-        body: replyText,
-        replyTo,
-        voice,
-        withText: Boolean(agentCfg?.runtime_options?.reply_with_text),
-      });
-      store.log(`PUSH_AUTOREPLY_ENQUEUED id=${job.id} agent=${agentId} voice=${voice} chars=${replyText.length}`);
-      triggerOutbox();
+      if (lastHuman) {
+        let latestCfg = liveCfgFallback;
+        try { latestCfg = loadConfig(config.configPath); } catch {}
+        const bindings = Array.isArray(latestCfg.channels?.discord?.bindings) ? latestCfg.channels.discord.bindings : [];
+        const matched =
+          bindings.find(
+            (b) => b && b.enabled !== false && String(b.agent) === String(agentId) && String(b.label || '') === String(lastHuman.channel)
+          ) ||
+          bindings.find((b) => b && b.enabled !== false && String(b.agent) === String(agentId));
+        const voice = Boolean(agentCfg?.runtime_options?.reply_voice || lastHuman.meta?.input_mode === 'voice');
+        const channelId = lastHuman.meta?.discord_channel_id
+          ? String(lastHuman.meta.discord_channel_id)
+          : matched?.channel_id
+            ? String(matched.channel_id)
+            : '';
+        const replyTo = lastHuman.id && lastHuman.id !== '-' ? String(lastHuman.id) : '';
+        const job = store.enqueueOutbox({
+          channel: 'discord',
+          agent: agentId,
+          channelId,
+          body: replyText,
+          replyTo,
+          voice,
+          withText: Boolean(agentCfg?.runtime_options?.reply_with_text),
+        });
+        store.log(`PUSH_AUTOREPLY_ENQUEUED id=${job.id} agent=${agentId} voice=${voice} chars=${replyText.length}`);
+        triggerOutbox();
+      }
+
+      const seenPeers = new Set();
+      for (const it of [...(items || [])].reverse()) {
+        if (
+          !it ||
+          it.source_type !== 'agent' ||
+          it.kind !== 'request' ||
+          !it.sender?.id ||
+          it.sender.id === agentId
+        ) {
+          continue;
+        }
+        const hop = Number(it.hop || 0);
+        const maxHops = Number(it.max_hops || 3);
+        if (hop >= maxHops) continue;
+        const peerKey = `${it.sender.id}\0${it.thread_id || ''}`;
+        if (seenPeers.has(peerKey)) continue;
+        seenPeers.add(peerKey);
+
+        let latestCfg = liveCfgFallback;
+        try { latestCfg = loadConfig(config.configPath); } catch {}
+        const sent = await sendPeerMessage({
+          config: latestCfg,
+          store,
+          fromAgent: agentId,
+          toAgent: it.sender.id,
+          kind: 'reply',
+          body: replyText,
+          threadId: it.thread_id || '',
+          hop: hop + 1,
+        });
+        if (sent.ok) {
+          store.log(
+            `PUSH_PEER_AUTOREPLY from=${agentId} to=${it.sender.id} thread=${sent.thread_id} hop=${sent.hop}/${sent.max_hops}`
+          );
+        } else {
+          store.log(`PUSH_PEER_AUTOREPLY_ERR from=${agentId} to=${it.sender.id} ${sent.error}`);
+        }
+      }
     };
-    return runtime.deliver(envelope.target, targetCfg, envelope, store, { awaitCompletion: false, onReply });
+
+    const onError = async ({ agentId, items, error }) => {
+      const seenPeers = new Set();
+      for (const it of [...(items || [])].reverse()) {
+        if (
+          !it ||
+          it.source_type !== 'agent' ||
+          it.kind !== 'request' ||
+          !it.sender?.id ||
+          it.sender.id === agentId
+        ) {
+          continue;
+        }
+        const hop = Number(it.hop || 0);
+        const maxHops = Number(it.max_hops || 3);
+        if (hop >= maxHops) continue;
+        const peerKey = `${it.sender.id}\0${it.thread_id || ''}`;
+        if (seenPeers.has(peerKey)) continue;
+        seenPeers.add(peerKey);
+
+        let latestCfg = liveCfgFallback;
+        try { latestCfg = loadConfig(config.configPath); } catch {}
+        const errBody = `[PUSH_ERROR agent=${agentId}] ${error || 'unknown push runtime error'}`;
+        const sent = await sendPeerMessage({
+          config: latestCfg,
+          store,
+          fromAgent: agentId,
+          toAgent: it.sender.id,
+          kind: 'reply',
+          body: errBody,
+          threadId: it.thread_id || '',
+          hop: hop + 1,
+        });
+        if (sent.ok) {
+          store.log(`PUSH_PEER_AUTOERROR from=${agentId} to=${it.sender.id} thread=${sent.thread_id}`);
+        } else {
+          store.log(`PUSH_PEER_AUTOERROR_ERR from=${agentId} to=${it.sender.id} ${sent.error}`);
+        }
+      }
+    };
+
+    return { onReply, onError };
+  };
+
+  const deliver = async (envelope, liveCfg = config) => {
+    const targetCfg = liveCfg.agents?.[envelope.target] || { runtime: 'wait-queue' };
+    const runtime = getRuntimeAdapter(targetCfg.runtime || 'wait-queue');
+    const cbs = buildPushCallbacks(liveCfg);
+    return runtime.deliver(envelope.target, targetCfg, envelope, store, { awaitCompletion: false, ...cbs });
   };
 
   store.writeDaemonState({ pid: process.pid, started_at: Date.now() });
@@ -591,6 +685,25 @@ async function cmdDaemon(flags) {
   } catch {}
   outboxTimer = setInterval(triggerOutbox, 5000);
   triggerOutbox();
+
+  const scanPushQueues = () => {
+    let liveCfg = config;
+    try { liveCfg = loadConfig(config.configPath); } catch {}
+    const cbs = buildPushCallbacks(liveCfg);
+    for (const [agentId, agentCfg] of Object.entries(liveCfg.agents || {})) {
+      try {
+        const runtime = getRuntimeAdapter(agentCfg?.runtime || 'wait-queue');
+        if (runtime.mode === 'push' && store.peekCount(agentId) > 0) {
+          runtime.triggerDrain(agentId, agentCfg, store, cbs);
+        }
+      } catch {}
+    }
+  };
+  try {
+    queueWatcher = fs.watch(store.queueDir, () => scanPushQueues());
+  } catch {}
+  queueTimer = setInterval(scanPushQueues, 2000);
+  scanPushQueues();
 
   if (config.watchdog?.enabled) {
     const checkMs = Number(config.watchdog.check_interval_ms ?? 60_000);
@@ -715,9 +828,22 @@ async function cmdSend(flags) {
     console.error(`error: --max-hops must be a positive integer (got: ${flags['max-hops']})`);
     return 2;
   }
+  if (flags['timeout-ms'] !== undefined && !/^[1-9]\d*$/.test(String(flags['timeout-ms']))) {
+    console.error(`error: --timeout-ms must be a positive integer (got: ${flags['timeout-ms']})`);
+    return 2;
+  }
   const sendAttachments = flags.attach
     ? (Array.isArray(flags.attach) ? flags.attach : [flags.attach]).map((p) => path.resolve(expandPath(String(p))))
     : [];
+  const runtimeOverrides = {};
+  if (flags.model !== undefined) runtimeOverrides.model = String(flags.model).trim();
+  if (flags['reasoning-effort'] !== undefined) runtimeOverrides.reasoning_effort = String(flags['reasoning-effort']).trim();
+  if (flags['service-tier'] !== undefined) runtimeOverrides.service_tier = String(flags['service-tier']).trim();
+  if (flags.cwd !== undefined) runtimeOverrides.cwd = String(flags.cwd).trim();
+  if (flags.sandbox !== undefined) runtimeOverrides.sandbox = String(flags.sandbox).trim();
+  if (flags.worktree !== undefined) runtimeOverrides.worktree = Boolean(flags.worktree);
+  if (flags.ephemeral !== undefined) runtimeOverrides.ephemeral = Boolean(flags.ephemeral);
+  if (flags['timeout-ms'] !== undefined) runtimeOverrides.timeout_ms = Number(flags['timeout-ms']);
   const res = await sendPeerMessage({
     config,
     store,
@@ -729,6 +855,7 @@ async function cmdSend(flags) {
     hop: flags.hop !== undefined ? Number(flags.hop) : 0,
     maxHops: flags['max-hops'] !== undefined ? Number(flags['max-hops']) : 0,
     attachments: sendAttachments,
+    ...(Object.keys(runtimeOverrides).length > 0 ? { meta: { runtime_overrides: runtimeOverrides } } : {}),
   });
   if (!res.ok) {
     console.error(`agent-relay send rejected: ${res.error}`);

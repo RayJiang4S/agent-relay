@@ -72,9 +72,13 @@ Please follow the global `agent-relay` skill to arm your own background `agent-r
 
 Verify live status anytime with `agent-relay status` (or `agent-relay status --json`).
 
-## 6. Optional: Headless Push Runtimes (`agy-cli` / `grok-cli` / `codex-queue`)
+## 6. Optional: Headless Push Runtimes (`agy-cli` / `grok-cli` / `codex-exec` / `codex-queue`)
 
 For isolated background worker agents (running in sandboxed directories with no GUI window), set `"runtime"` in `~/.config/agent-relay/config.json` and configure `"runtime_options"`:
+- **`codex-exec`**: `{ "cwd": "/path/to/repo", "allowed_cwds": ["/path/to/workspace"], "sandbox": "read-only", "model": "<model>", "reasoning_effort": "high", "service_tier": "default", "skip_git_repo_check": true, "auto_reply": true, "timeout_ms": 600000 }`
+  - Runs non-interactive `codex exec` via stdin + `-o <outputFile>` + `--json` event capture, automatically passes image attachments (`-i <path>`), supports `worktree`, `ephemeral`, `add_dirs`, `profile`, `enable_features`/`disable_features`, `output_schema`, `remote`, and per-thread `codex exec resume <thread_id> -` (`session_mode: "thread" | "single" | "none"`).
+  - Supports **non-privilege-escalating per-request overrides** via `agent-relay send` (`--model`, `--reasoning-effort`, `--service-tier`, `--cwd`, `--sandbox`, `--worktree`, `--ephemeral`, `--timeout-ms`). Caller `sandbox` overrides may only match or downgrade the configured ceiling (never escalate), and caller `cwd` overrides must resolve strictly inside `allowed_cwds` (or the agent's default `cwd`).
+  - **Daemon Peer Auto-Reply**: When the daemon is running, `agent-relay send --from <caller> --to <codex-exec-agent> --kind request` enqueues immediately (`delivered=queued_daemon`), executes inside the daemon's clean host network stack, and returns `kind=reply` (or `[PUSH_ERROR ...]`) on the same `thread_id` with `hop + 1`.
 - **`agy-cli`**: `{ "cwd": "/path/to/sandbox", "sandbox": true, "mode": "auto", "output_format": "json", "system_prompt_file": "/path/to/sandbox/RULES.md", "auto_reply": true }` (omitting `conversation_id` starts clean on first run, captures `session_id` from JSON output, and resumes via `-r` automatically; supports `add_dirs` for channel-scoped voice/image attachments).
 - **`grok-cli`**: `{ "cwd": "/path/to/sandbox", "session_id": "<id>", "sandbox": "enabled", "tools": ["Read", "Grep"], "system_prompt_file": "/path/to/prompt.md" }` (passes message via temp `--prompt-file` and cleans up automatically).
 - **`codex-queue`**: `{ "thread": "<thread_uuid_or_name>", "cd": "/path/to/sandbox", "resume": true }`.

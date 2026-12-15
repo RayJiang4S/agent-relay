@@ -25,7 +25,7 @@ Most existing bridges either:
 ```text
   [Channel Adapters]                   [Core Engine]                    [Runtime / Voice Adapters]
   ├─ local-peer  (built-in) ──┐   • Envelope v1 & Policy Gate     ┌──► wait-queue  (Antigravity Desktop)
-  ├─ discord     (optional) ──┼─► • Per-Sender Debounce Queue     ├──► agy-cli / grok-cli / codex-queue (Push)
+  ├─ discord     (optional) ──┼─► • Per-Sender Debounce Queue     ├──► agy-cli / grok-cli / codex-exec / codex-queue (Push)
   └─ telegram / slack (ext) ──┘   • Anti-Loop Hop Guard (max=3)   └──► voice-router (Gemini TTS ⇄ edge-tts)
 ```
 
@@ -81,14 +81,14 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 
 - `agent-relay init [--empty] [--force] [--config <path>]` — Create config (`--empty` starts with zero sample agents/bindings)
 - `agent-relay install-skill [--target antigravity|agents|codex] [--dir <path>] [--force]` — Symlink `skills/agent-relay`
-- `agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"]`
+- `agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-exec|codex-queue]`
 - `agent-relay unregister --id <id>` — Remove an agent from config
 - `agent-relay directory [query] [--json]` — Discover peers across projects and live listener state
 - `agent-relay status` — Show registered agents, live listener PIDs, queue depth, daemon, and voice usage
 - `agent-relay doctor [--json]` — Read-only diagnostics for config, runtime CLIs, voice toolchain, and Discord intents/permissions
 - `agent-relay wait <agent_id>` — Arm standing background listener (`0% CPU` while idle)
-- `agent-relay send --from <agent> --to <agent> --body <text|-> [--kind request|reply|notify] [--thread <id>] [--hop <n>]`
-- `agent-relay daemon [--quiet]` / `agent-relay reply` — Optional IM channel daemon & outbound reply (see [setup guide](skills/agent-relay/references/setup.md))
+- `agent-relay send --from <agent> --to <agent> --body <text|-> [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]`
+- `agent-relay daemon [--quiet]` / `agent-relay reply` — Optional IM & push-runtime daemon (`codex-exec`, `agy-cli`, `grok-cli`, peer auto-reply) & outbound reply (see [setup guide](skills/agent-relay/references/setup.md))
 
 ## Optional: Discord & Voice Setup
 

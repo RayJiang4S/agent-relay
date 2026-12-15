@@ -1,5 +1,5 @@
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { expandPath } from '../../core/config.mjs';
 import { formatInboundBatch } from '../../core/envelope.mjs';
@@ -45,11 +45,22 @@ function extractTextField(obj) {
 }
 
 function extractSessionId(obj) {
-  for (const key of ['session_id', 'conversation_id', 'conversationId', 'sessionId']) {
+  for (const key of ['session_id', 'conversation_id', 'conversationId', 'sessionId', 'thread_id', 'threadId']) {
     if (typeof obj[key] === 'string' && obj[key].trim()) {
       return obj[key].trim();
     }
   }
+  return '';
+}
+
+function readNonEmptyOutputFile(outputFile) {
+  if (!outputFile) return '';
+  try {
+    if (fs.existsSync(outputFile)) {
+      const content = fs.readFileSync(outputFile, 'utf8').trim();
+      if (content) return content;
+    }
+  } catch {}
   return '';
 }
 
@@ -59,22 +70,13 @@ export const AUTO_REPLY_DIRECTIVE =
 /**
  * Extract reply text, resume session ID, and structured error from a headless CLI stdout payload.
  */
-export function extractPushResult(stdout, outputFormat = '') {
+export function extractPushResult(stdout, outputFormat = '', outputFile = '') {
+  const fileText = readNonEmptyOutputFile(outputFile);
   const trimmed = String(stdout || '').trim();
-  if (!trimmed) return { replyText: '', sessionId: '', error: '' };
+  if (!trimmed) return { replyText: fileText, sessionId: '', error: '' };
 
-  if (outputFormat === 'json' || trimmed.startsWith('{')) {
-    let obj = tryParseJsonObject(trimmed);
-    if (!obj) {
-      const lines = trimmed.split(/\r?\n/);
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const line = lines[i].trim();
-        if (line.startsWith('{')) {
-          obj = tryParseJsonObject(line);
-          if (obj) break;
-        }
-      }
-    }
+  if (outputFormat === 'json' || outputFormat === 'jsonl' || trimmed.startsWith('{')) {
+    const obj = tryParseJsonObject(trimmed);
     if (obj) {
       let error = '';
       if (typeof obj.error === 'string' && obj.error.trim()) {
@@ -83,14 +85,66 @@ export function extractPushResult(stdout, outputFormat = '') {
         error = 'runtime returned status=ERROR';
       }
       return {
-        replyText: extractTextField(obj),
+        replyText: fileText || extractTextField(obj),
         sessionId: extractSessionId(obj),
+        error,
+      };
+    }
+
+    const lines = trimmed.split(/\r?\n/);
+    let sessionId = '';
+    let replyText = '';
+    let error = '';
+    let parsedAny = false;
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line.startsWith('{')) continue;
+      const item = tryParseJsonObject(line);
+      if (!item) continue;
+      parsedAny = true;
+
+      if (item.type === 'thread.started' && typeof item.thread_id === 'string' && item.thread_id.trim()) {
+        sessionId = item.thread_id.trim();
+      } else {
+        const sid = extractSessionId(item);
+        if (sid) sessionId = sid;
+      }
+
+      if (item.type === 'item.completed' && item.item?.type === 'agent_message' && typeof item.item.text === 'string' && item.item.text.trim()) {
+        replyText = item.item.text.trim();
+      } else {
+        const txt = extractTextField(item);
+        if (txt) replyText = txt;
+      }
+
+      if (item.type === 'error') {
+        const msg = typeof item.message === 'string' ? item.message : typeof item.error === 'string' ? item.error : '';
+        if (msg.trim()) error = msg.trim();
+      } else if (item.type === 'turn.failed') {
+        const msg = typeof item.error?.message === 'string'
+          ? item.error.message
+          : typeof item.error === 'string'
+            ? item.error
+            : 'turn.failed';
+        if (msg.trim()) error = msg.trim();
+      } else if (typeof item.error === 'string' && item.error.trim()) {
+        error = item.error.trim();
+      } else if (typeof item.status === 'string' && item.status.trim().toUpperCase() === 'ERROR') {
+        error = 'runtime returned status=ERROR';
+      }
+    }
+
+    if (parsedAny) {
+      return {
+        replyText: fileText || replyText,
+        sessionId,
         error,
       };
     }
   }
 
-  return { replyText: trimmed, sessionId: '', error: '' };
+  return { replyText: fileText || trimmed, sessionId: '', error: '' };
 }
 
 function buildSystemPromptPrefix(agentCfg) {
@@ -128,7 +182,7 @@ function healthSummary(st) {
 }
 
 /**
- * Base class for headless push RuntimeAdapters (`agy-cli`, `grok-cli`, `codex-queue`).
+ * Base class for headless push RuntimeAdapters (`agy-cli`, `grok-cli`, `codex-queue`, `codex-exec`).
  * Enforces per-agent serial execution via a cross-process lockfile, merges rapid bursts,
  * cleans up temp prompt files, and records structured health telemetry in `listeners/<id>.json`.
  */
@@ -137,6 +191,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     super(name, 'push');
     this._activeWorkers = new Set();
     this._onReplyByAgent = new Map();
+    this._onErrorByAgent = new Map();
   }
 
   getStatus(agentId, _agentCfg, store) {
@@ -172,10 +227,19 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     if (typeof opts.onReply === 'function') {
       this._onReplyByAgent.set(agentId, opts.onReply);
     }
+    if (typeof opts.onError === 'function') {
+      this._onErrorByAgent.set(agentId, opts.onError);
+    }
     const effectiveOnReply = typeof opts.onReply === 'function' ? opts.onReply : this._onReplyByAgent.get(agentId);
+    const effectiveOnError = typeof opts.onError === 'function' ? opts.onError : this._onErrorByAgent.get(agentId);
 
     if (opts.awaitCompletion) {
-      await this._drainWithLock(agentId, agentCfg, store, { debounceMs: 0, throwOnError: true, onReply: effectiveOnReply });
+      await this._drainWithLock(agentId, agentCfg, store, {
+        debounceMs: 0,
+        throwOnError: true,
+        onReply: effectiveOnReply,
+        onError: effectiveOnError,
+      });
       return {
         delivered: 'executed',
         status: this.getStatus(agentId, agentCfg, store),
@@ -189,14 +253,34 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
       };
     }
 
-    this._launchBackgroundWorker(agentId, agentCfg, store, effectiveOnReply);
+    this._launchBackgroundWorker(agentId, agentCfg, store, effectiveOnReply, effectiveOnError);
     return {
       delivered: 'dispatched',
       status: this.getStatus(agentId, agentCfg, store),
     };
   }
 
-  _launchBackgroundWorker(agentId, agentCfg, store, onReply) {
+  triggerDrain(agentId, agentCfg, store, opts = {}) {
+    if (typeof opts.onReply === 'function') {
+      this._onReplyByAgent.set(agentId, opts.onReply);
+    }
+    if (typeof opts.onError === 'function') {
+      this._onErrorByAgent.set(agentId, opts.onError);
+    }
+    if (store.peekCount(agentId) === 0 || this._activeWorkers.has(agentId)) {
+      return false;
+    }
+    this._launchBackgroundWorker(
+      agentId,
+      agentCfg,
+      store,
+      typeof opts.onReply === 'function' ? opts.onReply : this._onReplyByAgent.get(agentId),
+      typeof opts.onError === 'function' ? opts.onError : this._onErrorByAgent.get(agentId)
+    );
+    return true;
+  }
+
+  _launchBackgroundWorker(agentId, agentCfg, store, onReply, onError) {
     if (this._activeWorkers.has(agentId)) return;
     this._activeWorkers.add(agentId);
     const debounceMs = Number(agentCfg?.runtime_options?.debounce_ms ?? 250);
@@ -204,6 +288,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
       debounceMs,
       throwOnError: false,
       onReply: typeof onReply === 'function' ? onReply : this._onReplyByAgent.get(agentId),
+      onError: typeof onError === 'function' ? onError : this._onErrorByAgent.get(agentId),
     })
       .catch((err) => {
         store.log(`PUSH_WORKER_ERR agent=${agentId} runtime=${this.name} ${err?.message || err}`);
@@ -211,7 +296,15 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
       .finally(() => {
         this._activeWorkers.delete(agentId);
         if (store.peekCount(agentId) > 0) {
-          setImmediate(() => this._launchBackgroundWorker(agentId, agentCfg, store, this._onReplyByAgent.get(agentId)));
+          setImmediate(() =>
+            this._launchBackgroundWorker(
+              agentId,
+              agentCfg,
+              store,
+              this._onReplyByAgent.get(agentId),
+              this._onErrorByAgent.get(agentId)
+            )
+          );
         }
       });
   }
@@ -261,7 +354,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     }
   }
 
-  async _drainWithLock(agentId, agentCfg, store, { debounceMs = 0, throwOnError = false, onReply = null } = {}) {
+  async _drainWithLock(agentId, agentCfg, store, { debounceMs = 0, throwOnError = false, onReply = null, onError = null } = {}) {
     const release = await this._acquireRunLock(agentId, store);
     let firstRound = true;
     try {
@@ -279,12 +372,18 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
         const prompt = [sysPrefix, autoReplyPrefix, batchText].filter(Boolean).join('\n\n');
         const startedAt = Date.now();
         const prev = store.readListenerState(agentId) || {};
+        const lastThreadId =
+          [...items]
+            .reverse()
+            .find((it) => it && typeof it.thread_id === 'string' && it.thread_id.trim())
+            ?.thread_id.trim() || '';
+        const effectiveOnError = typeof onError === 'function' ? onError : this._onErrorByAgent.get(agentId);
         let spec = null;
         let recordedResult = false;
 
         try {
           spec = await this.buildCommand({ agentId, agentCfg, prompt, items, store, prevState: prev });
-          const timeoutMs = Number(agentCfg?.runtime_options?.timeout_ms ?? 300_000);
+          const timeoutMs = Number(spec.timeoutMs ?? agentCfg?.runtime_options?.timeout_ms ?? 300_000);
           const res = await this._execCommand(spec, {
             timeoutMs,
             onSpawn: (pid) => {
@@ -303,7 +402,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
           const durationMs = finishedAt - startedAt;
           const parsed =
             res.code === 0 && !res.timedOut
-              ? extractPushResult(res.stdout, agentCfg?.runtime_options?.output_format)
+              ? extractPushResult(res.stdout, agentCfg?.runtime_options?.output_format, spec.outputFile)
               : { replyText: '', sessionId: '', error: '' };
           const ok = res.code === 0 && !res.timedOut && !parsed.error;
           const errMsg = ok
@@ -313,7 +412,24 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
               : parsed.error
                 ? parsed.error.slice(0, 200)
                 : (res.stderr.trim() || res.stdout.trim() || `exit_code=${res.code}`).split(/\r?\n/).slice(-1)[0].slice(0, 200);
-          const nextSessionId = parsed.sessionId || prev.session_id || '';
+          const isEphemeral = spec.ephemeral === true;
+          const nextSessionId = isEphemeral ? (prev.session_id || '') : (parsed.sessionId || prev.session_id || '');
+          let nextThreadSessions = prev.thread_sessions && typeof prev.thread_sessions === 'object' ? { ...prev.thread_sessions } : undefined;
+          if (!isEphemeral && parsed.sessionId && lastThreadId) {
+            nextThreadSessions = { ...(nextThreadSessions || {}) };
+            nextThreadSessions[lastThreadId] = {
+              session_id: parsed.sessionId,
+              ...(spec.sessionMeta && typeof spec.sessionMeta === 'object' ? spec.sessionMeta : {}),
+              updated_at: finishedAt,
+            };
+            const entries = Object.entries(nextThreadSessions);
+            if (entries.length > 50) {
+              entries.sort((a, b) => Number(a[1]?.updated_at || 0) - Number(b[1]?.updated_at || 0));
+              for (let k = 0; k < entries.length - 50; k++) {
+                delete nextThreadSessions[entries[k][0]];
+              }
+            }
+          }
 
           store.writeListenerState(agentId, {
             ...prev,
@@ -327,6 +443,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
             consecutive_failures: ok ? 0 : Number(prev.consecutive_failures || 0) + 1,
             last_error: errMsg,
             ...(nextSessionId ? { session_id: nextSessionId } : {}),
+            ...(nextThreadSessions ? { thread_sessions: nextThreadSessions } : {}),
             updated_at: finishedAt,
           });
           recordedResult = true;
@@ -346,7 +463,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
                   agentCfg,
                   items,
                   replyText: parsed.replyText,
-                  sessionId: nextSessionId,
+                  sessionId: parsed.sessionId || nextSessionId,
                   store,
                 });
               } catch (replyErr) {
@@ -355,6 +472,21 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
             }
           } else {
             store.log(`PUSH_ERROR agent=${agentId} runtime=${this.name} code=${res.code} dur=${durationMs}ms err=${errMsg}`);
+            if (agentCfg?.runtime_options?.auto_reply === true && typeof effectiveOnError === 'function') {
+              try {
+                await effectiveOnError({
+                  agentId,
+                  agentCfg,
+                  items,
+                  error: errMsg,
+                  code: Number.isInteger(res.code) ? res.code : 1,
+                  timedOut: Boolean(res.timedOut),
+                  store,
+                });
+              } catch (errCbErr) {
+                store.log(`PUSH_AUTOERROR_ERR agent=${agentId} ${errCbErr?.message || errCbErr}`);
+              }
+            }
             if (throwOnError) {
               throw new Error(`${this.name} failed (${errMsg})`);
             }
@@ -363,6 +495,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
           if (!recordedResult) {
             const finishedAt = Date.now();
             const curPrev = store.readListenerState(agentId) || prev;
+            const errMsg = String(err?.message || err).slice(0, 200);
             store.writeListenerState(agentId, {
               ...curPrev,
               mode: 'push',
@@ -373,11 +506,27 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
               last_exit_code: 1,
               runs_total: Number(curPrev.runs_total || 0) + 1,
               consecutive_failures: Number(curPrev.consecutive_failures || 0) + 1,
-              last_error: String(err?.message || err).slice(0, 200),
+              last_error: errMsg,
               ...(curPrev.session_id ? { session_id: curPrev.session_id } : {}),
+              ...(curPrev.thread_sessions ? { thread_sessions: curPrev.thread_sessions } : {}),
               updated_at: finishedAt,
             });
             store.log(`PUSH_ERROR agent=${agentId} runtime=${this.name} ${err?.message || err}`);
+            if (agentCfg?.runtime_options?.auto_reply === true && typeof effectiveOnError === 'function') {
+              try {
+                await effectiveOnError({
+                  agentId,
+                  agentCfg,
+                  items,
+                  error: errMsg,
+                  code: 1,
+                  timedOut: false,
+                  store,
+                });
+              } catch (errCbErr) {
+                store.log(`PUSH_AUTOERROR_ERR agent=${agentId} ${errCbErr?.message || errCbErr}`);
+              }
+            }
           }
           if (throwOnError) throw err;
         } finally {

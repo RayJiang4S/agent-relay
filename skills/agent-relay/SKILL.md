@@ -27,7 +27,7 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
    - `[INBOUND_PEER | channel=peer:... | from=<name> (agent:<id>) | kind=request|reply|notify | thread=... | hop=n/m]` → peer agent message.
    - `[MULTI_SENDER_BATCH | count=N]` → multiple distinct senders arrived together; handle and reply to **each block independently** via its own `msg_id` / `sender`.
 
-## 2. Replying & Main-Chat Mirroring
+## 2. Replying & Light Source Tag
 
 - **Shell-safe body rule (critical)**: When sending Markdown or multi-line text containing backticks (`` ` ``), `$VAR`, `$(cmd)`, or quotes via `send` / `reply`, **NEVER pass `--body "..."` in double quotes** (zsh/bash silently strips backticks as command substitution). Always use `--body -` with a single-quoted heredoc `<<'EOF'` (or `--body-file <path>` / `--stdin`).
 - **Reply to IM (Discord)**:
@@ -52,15 +52,7 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
 - **Anti-loop rule (strict)**:
   - Reply ONLY when `kind=request` and `hop < max_hops`.
   - When receiving `kind=reply` or `kind=notify`, **never send a courtesy "thanks/got it" reply back**!
-- **2-Phase Main-Chat Mirror (standing `wait-queue` human `[INBOUND]` ONLY)**:
-  Applies strictly to interactive desktop sessions receiving `[INBOUND]` human IM messages. **NEVER** emit `📥`/`📤` tags in headless `[RELAY_AUTO_REPLY]` push workers (their stdout goes straight to IM) or for peer `kind=reply`/`notify`. Match labels to the conversation's language (e.g., `已收到` / `听取要点` / `已回复` for Chinese):
-  1. **On wake (emit 1 line in the SAME first turn alongside re-arming `agent-relay wait` + your first work/audio tool, 0 extra turns)**:
-     - Text: `> 📥 **Received** [<channel>｜<sender>]: <text (truncate >80 chars with …)>`
-     - Voice (`input_mode=voice`): `> 📥 **Received** [<channel>｜<sender>｜🎤 <Ns>] (voice downloaded, listening & processing…)`
-     - Multi-sender (`[MULTI_SENDER_BATCH]`): `> 📥 **Received N messages** (<sender1>, <sender2>)`
-  2. **After `agent-relay reply` succeeds**:
-     - Text: `📤 **Replied**: <exact reply>` (label each `📤 **Replied [<sender>]**` for batches; do not repeat original input).
-     - Voice: `🎤 **Heard**: <1-sentence gist>` + `📤 **Replied (voice)**: <spoken text>` (append `+ text details` if companion text was sent).
+- **Optional 1-Line Source Tag (interactive `[INBOUND]` human IM ONLY)**: Prioritize execution quality and speed (zero extra turns, never mandatory). When convenient at the top of your normal final desktop summary, you may prepend one compact line such as `[<channel> ⇄ <sender>] <1-line gist> → Replied`; **never** emit source tags in headless `[RELAY_AUTO_REPLY]` push workers (their stdout goes straight to IM) or for peer `kind=reply`/`notify`.
 
 ## 3. Discovery, Cascade Arm & Spawning New Standing Leads
 

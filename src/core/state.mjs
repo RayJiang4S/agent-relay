@@ -21,6 +21,8 @@ export class RelayStateStore {
     this.listenerDir = path.join(stateDir, 'listeners');
     this.outboxDir = path.join(stateDir, 'outbox');
     this.daemonFile = path.join(stateDir, 'daemon.json');
+    this.dynamicBindingsFile = path.join(stateDir, 'discord-dynamic-bindings.json');
+    this._dynamicBindingsCache = null;
     this.logFile = path.join(stateDir, 'relay.log');
     this.attachmentDir = attachmentDir;
     this.attachmentRetentionMs = attachmentRetentionDays * 24 * 60 * 60 * 1000;
@@ -228,6 +230,178 @@ export class RelayStateStore {
         fs.writeSync(1, line);
       } catch {}
     }
+  }
+
+  /**
+   * Read dynamic Discord Thread bindings from `stateDir/discord-dynamic-bindings.json`
+   * using an (mtimeMs, size) cache so running daemons hot-reload changes immediately.
+   */
+  readDynamicBindings() {
+    let stat;
+    try {
+      stat = fs.statSync(this.dynamicBindingsFile);
+    } catch {
+      this._dynamicBindingsCache = null;
+      return [];
+    }
+    const c = this._dynamicBindingsCache;
+    if (c && c.mtimeMs === stat.mtimeMs && c.size === stat.size) {
+      return c.bindings;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.dynamicBindingsFile, 'utf8'));
+      const list = Array.isArray(parsed?.bindings)
+        ? parsed.bindings.filter((b) => b && typeof b === 'object' && b.channel_id && b.agent)
+        : [];
+      this._dynamicBindingsCache = { mtimeMs: stat.mtimeMs, size: stat.size, bindings: list };
+      return list;
+    } catch {
+      return c ? c.bindings : [];
+    }
+  }
+
+  async _updateDynamicBindings(mutator, { timeoutMs = 5000, staleMs = 10_000 } = {}) {
+    this.ensureDirs();
+    const lockPath = `${this.dynamicBindingsFile}.lock`;
+    const deadline = Date.now() + timeoutMs;
+
+    while (true) {
+      let fd = null;
+      try {
+        fd = fs.openSync(lockPath, 'wx', 0o600);
+        fs.writeFileSync(fd, `${process.pid}\n`, 'utf8');
+        fs.closeSync(fd);
+        fd = null;
+        break;
+      } catch (err) {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch {}
+        }
+        if (!err || err.code !== 'EEXIST') throw err;
+        let stale = false;
+        try {
+          const stat = fs.statSync(lockPath);
+          const ownerPid = Number.parseInt(fs.readFileSync(lockPath, 'utf8').trim(), 10);
+          if ((Number.isInteger(ownerPid) && ownerPid > 1 && !isPidAlive(ownerPid)) || Date.now() - stat.mtimeMs > staleMs) {
+            stale = true;
+          }
+        } catch (statErr) {
+          if (statErr && statErr.code === 'ENOENT') continue;
+        }
+        if (stale) {
+          try { fs.unlinkSync(lockPath); } catch {}
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`timed out waiting for dynamic bindings lock: ${lockPath}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+    }
+
+    try {
+      let cur = { version: 1, bindings: [] };
+      if (fs.existsSync(this.dynamicBindingsFile)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(this.dynamicBindingsFile, 'utf8'));
+          if (parsed && typeof parsed === 'object' && Array.isArray(parsed.bindings)) {
+            cur = { version: 1, bindings: parsed.bindings };
+          }
+        } catch {}
+      }
+      const result = await mutator(cur);
+      const tmp = `${this.dynamicBindingsFile}.tmp.${process.pid}.${crypto.randomBytes(2).toString('hex')}`;
+      fs.writeFileSync(tmp, JSON.stringify(cur, null, 2) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, this.dynamicBindingsFile);
+      this._dynamicBindingsCache = null;
+      return result;
+    } finally {
+      try { fs.unlinkSync(lockPath); } catch {}
+    }
+  }
+
+  async upsertDynamicBinding(entry) {
+    if (!entry || !entry.channel_id || !entry.agent) {
+      throw new Error('dynamic binding requires channel_id and agent');
+    }
+    const clean = {
+      enabled: entry.enabled !== false,
+      ...entry,
+      channel_id: String(entry.channel_id).trim(),
+      agent: String(entry.agent).trim(),
+      updated_at: Date.now(),
+    };
+    return this._updateDynamicBindings((doc) => {
+      const idx = doc.bindings.findIndex((b) => String(b.channel_id) === clean.channel_id);
+      if (idx >= 0) doc.bindings[idx] = clean;
+      else doc.bindings.push(clean);
+      return clean;
+    });
+  }
+
+  async removeDynamicBindings({ channelId = '', agent = '' } = {}) {
+    const cid = String(channelId || '').trim();
+    const aid = String(agent || '').trim();
+    if (!cid && !aid) return { removed: [], remaining: this.readDynamicBindings() };
+    return this._updateDynamicBindings((doc) => {
+      const removed = [];
+      const kept = [];
+      for (const b of doc.bindings) {
+        const matchCid = cid && String(b?.channel_id || '') === cid;
+        const matchAid = aid && String(b?.agent || '') === aid;
+        if (matchCid || matchAid) removed.push(b);
+        else kept.push(b);
+      }
+      doc.bindings = kept;
+      return { removed, remaining: kept };
+    });
+  }
+
+  /**
+   * Remove cached push-runtime `thread_sessions` entries (`discord:thread:<id>` and raw `<id>`)
+   * from listener state files when a Discord Thread is archived or deleted.
+   */
+  pruneThreadSessions({ threadId, agentIds = [] } = {}) {
+    const tid = String(threadId || '').trim();
+    if (!tid) return [];
+    const candidateKeys = [`discord:thread:${tid}`, tid];
+    const prunedAgents = [];
+
+    let targetAgents = Array.isArray(agentIds) && agentIds.length > 0 ? [...new Set(agentIds.map(String))] : [];
+    if (targetAgents.length === 0) {
+      try {
+        if (fs.existsSync(this.listenerDir)) {
+          targetAgents = fs
+            .readdirSync(this.listenerDir)
+            .filter((f) => f.endsWith('.json') && !f.includes('.tmp.'))
+            .map((f) => f.slice(0, -5));
+        }
+      } catch {}
+    }
+
+    for (const agentId of targetAgents) {
+      const st = this.readListenerState(agentId);
+      if (!st || !st.thread_sessions || typeof st.thread_sessions !== 'object') continue;
+      let changed = false;
+      const nextThreadSessions = { ...st.thread_sessions };
+      for (const key of candidateKeys) {
+        if (Object.prototype.hasOwnProperty.call(nextThreadSessions, key)) {
+          delete nextThreadSessions[key];
+          changed = true;
+        }
+      }
+      if (changed) {
+        const next = { ...st, updated_at: Date.now() };
+        if (Object.keys(nextThreadSessions).length > 0) {
+          next.thread_sessions = nextThreadSessions;
+        } else {
+          delete next.thread_sessions;
+        }
+        this.writeListenerState(agentId, next);
+        prunedAgents.push(agentId);
+      }
+    }
+    return prunedAgents;
   }
 
   pruneOldAttachments() {

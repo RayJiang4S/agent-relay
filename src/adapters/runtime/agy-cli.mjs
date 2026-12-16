@@ -127,18 +127,37 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
     const bin = opts.command ? expandPath(String(opts.command)) : 'agy';
     const args = [];
 
-    const prevCwdCanon = canonicalPath(prevState?.session_cwd || effective.baseCwd || process.cwd());
-    const nextCwdCanon = canonicalPath(effective.cwd || process.cwd());
-    const cwdChanged = effective.overrides.cwd !== undefined && prevCwdCanon !== nextCwdCanon;
+    const lastThreadId =
+      [...(items || [])]
+        .reverse()
+        .find((it) => it && typeof it.thread_id === 'string' && it.thread_id.trim())
+        ?.thread_id.trim() || '';
+    const sessionMode = String(
+      opts.session_mode || (lastThreadId.startsWith('discord:thread:') ? 'thread' : 'single')
+    ).trim();
 
-    if (!effective.ephemeral) {
-      if (opts.conversation_id && !cwdChanged) {
-        args.push('-r', String(opts.conversation_id));
-      } else if (!cwdChanged && opts.continue !== false) {
-        if (prevState?.session_id) {
-          args.push('-r', String(prevState.session_id));
-        } else if (Number(prevState?.runs_total || 0) > 0 && prevState?.last_exit_code === 0) {
-          args.push('-c');
+    let nextCwdCanon = canonicalPath(effective.cwd || process.cwd());
+    if (!effective.ephemeral && sessionMode !== 'none') {
+      if (opts.conversation_id) {
+        const prevCwdCanon = canonicalPath(prevState?.session_cwd || effective.baseCwd || process.cwd());
+        const cwdChanged = effective.overrides.cwd !== undefined && prevCwdCanon !== nextCwdCanon;
+        if (!cwdChanged) args.push('-r', String(opts.conversation_id));
+      } else if (sessionMode === 'thread') {
+        const entry = lastThreadId ? prevState?.thread_sessions?.[lastThreadId] : null;
+        if (entry && typeof entry.session_id === 'string' && entry.session_id.trim()) {
+          const prevCwdCanon = canonicalPath(entry.cwd || effective.baseCwd || process.cwd());
+          const cwdChanged = effective.overrides.cwd !== undefined && prevCwdCanon !== nextCwdCanon;
+          if (!cwdChanged) args.push('-r', entry.session_id.trim());
+        }
+      } else if (opts.continue !== false) {
+        const prevCwdCanon = canonicalPath(prevState?.session_cwd || effective.baseCwd || process.cwd());
+        const cwdChanged = effective.overrides.cwd !== undefined && prevCwdCanon !== nextCwdCanon;
+        if (!cwdChanged) {
+          if (prevState?.session_id) {
+            args.push('-r', String(prevState.session_id));
+          } else if (Number(prevState?.runs_total || 0) > 0 && prevState?.last_exit_code === 0) {
+            args.push('-c');
+          }
         }
       }
     }

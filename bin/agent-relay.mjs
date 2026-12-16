@@ -10,13 +10,14 @@ import { isAgentRelayProcess, terminateAndWait } from '../src/core/proc.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
 import { runDoctor } from '../src/core/doctor.mjs';
 import { collectQuota, formatQuotaHuman } from '../src/core/quota.mjs';
+import { collectStatusSummary, safeRuntimeStatus } from '../src/core/status.mjs';
 import { buildDropAlertBody, buildPushFailureAlertBody, ListenerDropWatchdog, runNotifyCommand } from '../src/core/watchdog.mjs';
+import { resolveAllDiscordBindings } from '../src/adapters/channel/discord.mjs';
 import { createChannelAdapter, hasChannelAdapter } from '../src/adapters/channel/registry.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import { getRuntimeAdapter, listRuntimeAdapters } from '../src/adapters/runtime/registry.mjs';
 import { formatPushErrorBody } from '../src/adapters/runtime/push-runner.mjs';
 import { runWaitLoop } from '../src/adapters/runtime/wait-queue.mjs';
-import { resolveEffectiveVoiceConfig, VoiceUsageTracker } from '../src/adapters/voice/router.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -35,6 +36,10 @@ const BOOLEAN_FLAGS = new Set([
   'async',
   'worktree',
   'ephemeral',
+  'lock',
+  'unbind',
+  'keep-binding',
+  'clear',
   'help',
 ]);
 
@@ -117,7 +122,7 @@ Usage:
   agent-relay send --from <agent> --to <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]
   agent-relay reply --channel discord --agent <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
   agent-relay test-push <agent_id> [--body "<text>"] [--voice-file <path>] [--json] [--config <path>]
-  agent-relay discord <guilds|channels|create-channel|grant-channel> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--type text|voice|category] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--channel-id <id>] [--topic "<text>"] [--json]
+  agent-relay discord <guilds|channels|create-channel|grant-channel|create-thread|archive-thread|sync-commands> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--channel-id <id>] [--thread-id <id>] [--bind <agent>] [--starter "<msg>"] [--from-message <id>] [--auto-archive-minutes 60|1440|4320|10080] [--summary "<msg>"] [--lock] [--unbind|--keep-binding] [--commands quota,status] [--clear] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--topic "<text>"] [--json]
   agent-relay format-stdin
 `);
 }
@@ -223,24 +228,6 @@ function makeStore(config, opts = {}) {
     attachmentRetentionDays: config.defaults.attachment_retention_days,
     quietStdout: Boolean(opts.quietStdout),
   });
-}
-
-function safeRuntimeStatus(id, agent, store) {
-  const runtimeName = agent?.runtime || 'wait-queue';
-  try {
-    const runtime = getRuntimeAdapter(runtimeName);
-    return {
-      runtimeName,
-      runtimeMode: runtime.mode || 'pull',
-      status: runtime.getStatus(id, agent, store),
-    };
-  } catch {
-    return {
-      runtimeName,
-      runtimeMode: 'unknown',
-      status: store.getListenerStatus(id),
-    };
-  }
 }
 
 async function cmdDirectory(positionals, flags) {
@@ -374,6 +361,11 @@ async function cmdUnregister(flags) {
     console.error(`agent not found in config: ${id}`);
     return 1;
   }
+  try {
+    const cfgAfter = loadConfig(cfgPath);
+    const cleanupStore = makeStore(cfgAfter, { quietStdout: true });
+    await cleanupStore.removeDynamicBindings({ agent: id });
+  } catch {}
   console.log(`unregistered agent=${id}`);
   return 0;
 }
@@ -381,67 +373,19 @@ async function cmdUnregister(flags) {
 async function cmdStatus(flags) {
   const config = loadConfig(flags.config);
   const store = makeStore(config, { quietStdout: Boolean(flags.json) });
-  const agents = Object.entries(config.agents).map(([id, agent]) => {
-    const { runtimeName, runtimeMode, status: st } = safeRuntimeStatus(id, agent, store);
-    const queued = store.peekCount(id);
-    return {
-      id,
-      name: agent.name || id,
-      runtime: runtimeName,
-      runtime_mode: runtimeMode,
-      listener: st.mode,
-      alive: Boolean(st.alive),
-      ...(st.pid ? { pid: st.pid } : {}),
-      ...(st.busy_until ? { busy_until: st.busy_until } : {}),
-      ...(st.runs_total !== undefined ? { runs_total: st.runs_total } : {}),
-      ...(st.consecutive_failures !== undefined ? { consecutive_failures: st.consecutive_failures } : {}),
-      ...(st.last_run_at ? { last_run_at: st.last_run_at } : {}),
-      ...(st.last_duration_ms !== undefined ? { last_duration_ms: st.last_duration_ms } : {}),
-      ...(st.last_exit_code !== undefined ? { last_exit_code: st.last_exit_code } : {}),
-      ...(st.last_error ? { last_error: st.last_error } : {}),
-      queued,
-    };
-  });
-  const daemonSt = store.getDaemonStatus();
-  const discordBindings = config.channels?.discord?.bindings || [];
-  const enabledDiscordBindings = discordBindings.filter((b) => b.enabled !== false).length;
-  const hasVoice = Boolean(config.voice && Object.keys(config.voice).length > 0);
-  const voiceSummary = hasVoice
-    ? (() => {
-        const eff = resolveEffectiveVoiceConfig(config, '');
-        const usage = new VoiceUsageTracker(config.state_dir).getToday();
-        return {
-          mode: eff.mode,
-          premium: { model: eff.premium.model, voice: eff.premium.voice, daily_char_limit: eff.premium.daily_char_limit, today_chars: usage.premium_chars },
-          free: { provider: eff.free.provider, voice: eff.free.voice, today_chars: usage.free_chars },
-        };
-      })()
-    : null;
+  const summary = collectStatusSummary({ config, store });
 
   if (flags.json) {
-    console.log(JSON.stringify({
-      config_path: config.configPath,
-      state_dir: config.state_dir,
-      daemon: daemonSt,
-      agents,
-      channels: {
-        discord: {
-          enabled: Boolean(config.channels?.discord?.enabled),
-          enabled_bindings: enabledDiscordBindings,
-          total_bindings: discordBindings.length,
-        },
-      },
-      ...(voiceSummary ? { voice: voiceSummary } : {}),
-    }, null, 2));
+    console.log(JSON.stringify(summary, null, 2));
     return 0;
   }
 
-  console.log(`Config: ${config.configPath}`);
-  console.log(`State:  ${config.state_dir}`);
+  console.log(`Config: ${summary.config_path}`);
+  console.log(`State:  ${summary.state_dir}`);
   console.log('');
   console.log(`${'AGENT'.padEnd(18)} ${'RUNTIME'.padEnd(12)} ${'LISTENER'.padEnd(16)} ${'QUEUED'.padEnd(8)} NAME`);
   console.log('-'.repeat(72));
-  for (const row of agents) {
+  for (const row of summary.agents) {
     const label = (row.listener === 'listening' || row.listener === 'running') && row.pid
       ? `${row.listener}(${row.pid})`
       : row.listener;
@@ -449,13 +393,15 @@ async function cmdStatus(flags) {
       `${row.id.padEnd(18)} ${row.runtime.padEnd(12)} ${label.padEnd(16)} ${String(row.queued).padEnd(8)} ${row.name}`
     );
   }
-  console.log(`\nDaemon: ${daemonSt.alive ? `running(${daemonSt.pid})` : 'offline'}`);
-  if (discordBindings.length) {
-    console.log(`Discord adapter: enabled=${Boolean(config.channels?.discord?.enabled)} bindings=${enabledDiscordBindings}/${discordBindings.length}`);
-  }
-  if (voiceSummary) {
+  console.log(`\nDaemon: ${summary.daemon.alive ? `running(${summary.daemon.pid})` : 'offline'}`);
+  if (summary.channels.discord.total_bindings || summary.channels.discord.dynamic_bindings) {
     console.log(
-      `Voice adapter: mode=${voiceSummary.mode} premium=${voiceSummary.premium.model}(${voiceSummary.premium.voice}) free=${voiceSummary.free.provider}(${voiceSummary.free.voice}) today_chars=premium:${voiceSummary.premium.today_chars}/${voiceSummary.premium.daily_char_limit},free:${voiceSummary.free.today_chars}`
+      `Discord adapter: enabled=${summary.channels.discord.enabled} bindings=${summary.channels.discord.enabled_bindings}/${summary.channels.discord.total_bindings} dynamic_threads=${summary.channels.discord.dynamic_bindings}`
+    );
+  }
+  if (summary.voice) {
+    console.log(
+      `Voice adapter: mode=${summary.voice.mode} premium=${summary.voice.premium.model}(${summary.voice.premium.voice}) free=${summary.voice.free.provider}(${summary.voice.free.voice}) today_chars=premium:${summary.voice.premium.today_chars}/${summary.voice.premium.daily_char_limit},free:${summary.voice.free.today_chars}`
     );
   }
   return 0;
@@ -526,7 +472,7 @@ async function cmdDaemon(flags) {
       if (lastHuman) {
         let latestCfg = liveCfgFallback;
         try { latestCfg = loadConfig(config.configPath); } catch {}
-        const bindings = Array.isArray(latestCfg.channels?.discord?.bindings) ? latestCfg.channels.discord.bindings : [];
+        const bindings = resolveAllDiscordBindings(latestCfg, store);
         const matched =
           bindings.find(
             (b) => b && b.enabled !== false && String(b.agent) === String(agentId) && String(b.label || '') === String(lastHuman.channel)
@@ -687,6 +633,7 @@ async function cmdDaemon(flags) {
         } else {
           const res = await channelAdapter.send({
             config: liveCfg,
+            store,
             agent: job.agent,
             channelId: job.channelId || '',
             body: job.body,
@@ -1019,6 +966,7 @@ async function cmdReply(flags) {
   }
   const res = await adapter.send({
     config,
+    store,
     agent,
     channelId: flags['channel-id'] || '',
     body,
@@ -1064,7 +1012,9 @@ function resolveDiscordChannelType(rawType) {
 async function cmdDiscord(positionals, flags) {
   const [action, ...rest] = positionals;
   if (!action) {
-    console.error('discord requires an action: guilds, channels, create-channel, or grant-channel');
+    console.error(
+      'discord requires an action: guilds, channels, create-channel, grant-channel, create-thread, archive-thread, or sync-commands'
+    );
     return 2;
   }
 
@@ -1073,6 +1023,7 @@ async function cmdDiscord(positionals, flags) {
     flags.config || fs.existsSync(cfgPath)
       ? loadConfig(cfgPath)
       : { users: {}, agents: {}, channels: { discord: { bindings: [] } } };
+  const store = config.state_dir ? makeStore(config, { quietStdout: Boolean(flags.json) }) : null;
   const adapter = createChannelAdapter('discord');
   const common = {
     config,
@@ -1178,7 +1129,80 @@ async function cmdDiscord(positionals, flags) {
     return 0;
   }
 
-  console.error(`unknown discord action: ${action} (expected guilds, channels, create-channel, or grant-channel)`);
+  if (action === 'create-thread') {
+    const name = flags.name || rest[0] || '';
+    if (!name) {
+      console.error('discord create-thread requires --name <thread_title>');
+      return 2;
+    }
+    const res = await adapter.createThread({
+      ...common,
+      store,
+      channelId: flags['channel-id'] || '',
+      name,
+      bindAgent: flags.bind || '',
+      isPrivate: Boolean(flags.private),
+      autoArchiveMinutes: flags['auto-archive-minutes'] !== undefined ? Number(flags['auto-archive-minutes']) : 1440,
+      starter: flags.starter || '',
+      fromMessageId: flags['from-message'] || '',
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return 0;
+    }
+    console.log(
+      `created_thread thread_id=${res.thread?.id || ''} parent=${res.parent_channel_id} name=${res.thread?.name || name} private=${Boolean(flags.private)}${res.binding ? ` bound=${res.binding.agent}` : ''}`
+    );
+    return 0;
+  }
+
+  if (action === 'archive-thread') {
+    const threadId = flags['thread-id'] || flags['channel-id'] || rest[0] || '';
+    if (!threadId) {
+      console.error('discord archive-thread requires --thread-id <id>');
+      return 2;
+    }
+    const shouldUnbind = Boolean(flags.unbind) || !Boolean(flags['keep-binding']);
+    const res = await adapter.archiveThread({
+      ...common,
+      store,
+      threadId,
+      summary: flags.summary || '',
+      lock: Boolean(flags.lock),
+      unbind: shouldUnbind,
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return 0;
+    }
+    console.log(
+      `archived_thread thread_id=${res.thread_id} archived=${res.archived} locked=${res.locked} unbound=${res.unbound_agents.join(',') || '-'}`
+    );
+    return 0;
+  }
+
+  if (action === 'sync-commands') {
+    const commands = collectListFlag(flags, 'commands', 'command');
+    const res = await adapter.syncCommands({
+      ...common,
+      guildId: flags.guild || '',
+      commands: commands.length > 0 ? commands : undefined,
+      clear: Boolean(flags.clear),
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return 0;
+    }
+    const names = res.commands.map((c) => `/${c.name}`).join(',');
+    console.log(
+      `synced_commands app=${res.application_id} guild=${res.guild_id} cleared=${res.cleared} commands=${names || 'none'}`
+    );
+    return 0;
+  }
+
+  console.error(
+    `unknown discord action: ${action} (expected guilds, channels, create-channel, grant-channel, create-thread, archive-thread, or sync-commands)`
+  );
   return 2;
 }
 

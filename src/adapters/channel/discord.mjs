@@ -6,11 +6,13 @@ import { authorizeHumanSender, isAudioAttachment, isVoiceMessage, shouldAcceptCh
 import { resolveSecret } from '../../core/secrets.mjs';
 import { ChannelAdapter } from '../interfaces.mjs';
 import { DualTierVoiceRouter } from '../voice/router.mjs';
+import { handleDiscordInteraction, syncGuildCommands } from './discord-interactions.mjs';
 
 const DISCORD_API = 'https://discord.com/api/v10';
 const GATEWAY_URL = 'wss://gateway.discord.gg/?v=10&encoding=json';
 const INTENTS = (1 << 0) | (1 << 9) | (1 << 15); // GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT
 const DISCORD_VOICE_FLAG = 1 << 13; // 8192
+const THREAD_CHANNEL_TYPES = new Set([10, 11, 12]);
 const USER_AGENT = 'AgentRelay/0.1';
 const RETRYABLE_HTTP = new Set([429, 500, 502, 503, 504]);
 
@@ -157,6 +159,11 @@ function resolveBotToken(config, { tokenRef = '', agent = '' } = {}) {
 function formatDiscordHttpError(err, action) {
   const msg = String(err?.message || err);
   if (msg.includes('(403)')) {
+    if (String(action).includes('thread')) {
+      return new Error(
+        `Discord returned 403 Forbidden during ${action}. Ensure the Bot role has "Create Public/Private Threads" and "Send Messages in Threads" in the target channel, then retry. Raw error: ${msg}`
+      );
+    }
     return new Error(
       `Discord returned 403 Forbidden during ${action}. Ensure the Bot role has "Manage Channels" and "Manage Permissions" in the target guild/category, then retry. Raw error: ${msg}`
     );
@@ -164,7 +171,7 @@ function formatDiscordHttpError(err, action) {
   return err instanceof Error ? err : new Error(msg);
 }
 
-async function discordRestJson(method, endpoint, token, body, apiBase = DISCORD_API) {
+export async function discordRestJson(method, endpoint, token, body, apiBase = DISCORD_API) {
   const res = await discordRest(method, endpoint, token, body, 3, apiBase);
   if (!res.ok) {
     throw new Error(`Discord ${method} ${endpoint} failed (${res.status}): ${String(res.raw || '').slice(0, 300)}`);
@@ -269,7 +276,7 @@ export function splitPlainChunks(text, limit = 1900) {
   return chunks;
 }
 
-async function discordRest(method, endpoint, token, body, maxAttempts = 3, apiBase = DISCORD_API) {
+export async function discordRest(method, endpoint, token, body, maxAttempts = 3, apiBase = DISCORD_API) {
   let lastErr;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const controller = new AbortController();
@@ -349,8 +356,74 @@ async function putBinaryWithRetry(url, buffer, contentType, maxAttempts = 3) {
   throw lastErr;
 }
 
-function resolveDiscordBinding(config, agent, channelId = '') {
-  const bindings = config.channels?.discord?.bindings || [];
+export async function cleanupThreadState({ store, threadId, reason = 'thread_closed' } = {}) {
+  const tid = String(threadId || '').trim();
+  if (!tid || !store) return { unboundAgents: [], prunedSessions: [] };
+  const unbound =
+    typeof store.removeDynamicBindings === 'function'
+      ? await store.removeDynamicBindings({ channelId: tid })
+      : { removed: [] };
+  const unboundAgents = unbound.removed.map((r) => r.agent);
+  const prunedSessions =
+    typeof store.pruneThreadSessions === 'function'
+      ? store.pruneThreadSessions({ threadId: tid })
+      : [];
+  if (unboundAgents.length > 0 || prunedSessions.length > 0) {
+    store.log?.(
+      `DISCORD_THREAD_CLEANUP reason=${reason} thread_id=${tid} unbound=[${unboundAgents.join(',')}] pruned_sessions=[${prunedSessions.join(',')}]`
+    );
+  }
+  return { unboundAgents, prunedSessions };
+}
+
+/**
+ * Resolve inbound bindings for a channel or thread, prioritizing explicit static/dynamic
+ * bindings and falling back to parent bindings marked `inherit_parent_threads: true`.
+ */
+export function matchDiscordInboundBindings({
+  channelId,
+  tokenRefs,
+  allLiveBindings,
+  threadParentCache = null,
+}) {
+  const cid = String(channelId || '');
+  const direct = allLiveBindings.filter(
+    (b) => b && b.enabled !== false && String(b.channel_id) === cid && tokenRefs.has(b.bot_token_ref)
+  );
+  if (direct.length > 0) {
+    return direct.map((binding) => ({
+      binding,
+      inheritedFromParent: false,
+      parentChannelId: binding.parent_channel_id ? String(binding.parent_channel_id) : (threadParentCache?.get(cid)?.parentId || ''),
+    }));
+  }
+
+  const cachedThread = threadParentCache?.get(cid);
+  if (!cachedThread?.parentId) return [];
+  const pid = String(cachedThread.parentId);
+  return allLiveBindings
+    .filter(
+      (b) =>
+        b &&
+        b.enabled !== false &&
+        b.inherit_parent_threads === true &&
+        String(b.channel_id) === pid &&
+        tokenRefs.has(b.bot_token_ref)
+    )
+    .map((binding) => ({
+      binding,
+      inheritedFromParent: true,
+      parentChannelId: pid,
+    }));
+}
+export function resolveAllDiscordBindings(config, store = null) {
+  const staticBindings = Array.isArray(config?.channels?.discord?.bindings) ? config.channels.discord.bindings : [];
+  const dynamicBindings = store && typeof store.readDynamicBindings === 'function' ? store.readDynamicBindings() : [];
+  return [...staticBindings, ...dynamicBindings];
+}
+
+export function resolveDiscordBinding(config, agent, channelId = '', store = null) {
+  const bindings = resolveAllDiscordBindings(config, store);
   if (channelId) {
     const byChannel = bindings.find(
       (b) => String(b.channel_id) === String(channelId) && (!agent || String(b.agent) === String(agent))
@@ -359,7 +432,9 @@ function resolveDiscordBinding(config, agent, channelId = '') {
     const anyByChannel = bindings.find((b) => String(b.channel_id) === String(channelId));
     if (anyByChannel) return anyByChannel;
   }
-  return bindings.find((b) => String(b.agent) === String(agent)) || null;
+  return bindings.find((b) => b && b.enabled !== false && String(b.agent) === String(agent))
+    || bindings.find((b) => String(b.agent) === String(agent))
+    || null;
 }
 
 export function extractReplyContext(msg, maxChars = 60) {
@@ -554,6 +629,8 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     let awaitingAck = false;
     let botUserId = null;
     let retryMs = 2000;
+    const threadParentCache = new Map();
+    const unknownChannelNegativeCache = new Map();
 
     const stopHb = () => {
       if (hbInitTimer) {
@@ -652,25 +729,109 @@ export class DiscordChannelAdapter extends ChannelAdapter {
           } else if (payload.op === 0 && payload.t === 'RESUMED') {
             retryMs = 2000;
             store.log(`DISCORD_RESUMED channels=[${channelLabels.join(', ')}]`);
+          } else if (payload.op === 0 && payload.t === 'GUILD_CREATE') {
+            for (const th of payload.d?.threads || []) {
+              if (th?.id && th?.parent_id) {
+                threadParentCache.set(String(th.id), {
+                  parentId: String(th.parent_id),
+                  type: Number(th.type || 11),
+                  archived: Boolean(th.thread_metadata?.archived),
+                });
+              }
+            }
+          } else if (payload.op === 0 && payload.t === 'THREAD_CREATE') {
+            const th = payload.d;
+            if (th?.id && th?.parent_id) {
+              const tid = String(th.id);
+              unknownChannelNegativeCache.delete(tid);
+              threadParentCache.set(tid, {
+                parentId: String(th.parent_id),
+                type: Number(th.type || 11),
+                archived: Boolean(th.thread_metadata?.archived),
+              });
+            }
+          } else if (payload.op === 0 && payload.t === 'THREAD_UPDATE') {
+            const th = payload.d;
+            if (th?.id) {
+              const tid = String(th.id);
+              if (th.parent_id) {
+                threadParentCache.set(tid, {
+                  parentId: String(th.parent_id),
+                  type: Number(th.type || 11),
+                  archived: Boolean(th.thread_metadata?.archived),
+                });
+              }
+              if (th.thread_metadata?.archived === true && store) {
+                await cleanupThreadState({ store, threadId: tid, reason: 'THREAD_UPDATE(archived)' });
+              }
+            }
           } else if (payload.op === 0 && payload.t === 'MESSAGE_CREATE') {
             const msg = payload.d;
             if (!msg || !msg.author || msg.author.bot) return;
             const channelId = String(msg.channel_id);
 
-            // Hot-reload config on each inbound message so policy/user/binding changes apply immediately
+            // Hot-reload config & dynamic Thread bindings on each inbound message without daemon restart
             let liveCfg = initConfig;
             try { liveCfg = loadConfig(initConfig.configPath); } catch {}
-            const allLiveBindings = Array.isArray(liveCfg.channels?.discord?.bindings)
+            const staticLive = Array.isArray(liveCfg.channels?.discord?.bindings)
               ? liveCfg.channels.discord.bindings
               : bindings;
-            const matchedBindings = allLiveBindings.filter(
-              (b) => b && b.enabled !== false && String(b.channel_id) === channelId && tokenRefs.has(b.bot_token_ref)
-            );
-            if (matchedBindings.length === 0) return;
+            const dynamicLive = store && typeof store.readDynamicBindings === 'function'
+              ? store.readDynamicBindings()
+              : [];
+            const allLiveBindings = [...staticLive, ...dynamicLive];
 
-            for (const liveBinding of matchedBindings) {
+            let matchedEntries = matchDiscordInboundBindings({
+              channelId,
+              tokenRefs,
+              allLiveBindings,
+              threadParentCache,
+            });
+            // Lazy one-shot REST lookup for unarchived/older threads or Forum posts when parent inheritance is enabled
+            if (
+              matchedEntries.length === 0 &&
+              !threadParentCache.has(channelId) &&
+              allLiveBindings.some(
+                (b) => b && b.enabled !== false && b.inherit_parent_threads === true && tokenRefs.has(b.bot_token_ref)
+              )
+            ) {
+              const negTs = unknownChannelNegativeCache.get(channelId) || 0;
+              if (Date.now() - negTs > 5 * 60 * 1000) {
+                try {
+                  const chRes = await discordRest('GET', `/channels/${channelId}`, token);
+                  if (
+                    chRes.ok &&
+                    chRes.data?.parent_id &&
+                    (THREAD_CHANNEL_TYPES.has(Number(chRes.data.type)) || Boolean(chRes.data.thread_metadata))
+                  ) {
+                    threadParentCache.set(channelId, {
+                      parentId: String(chRes.data.parent_id),
+                      type: Number(chRes.data.type || 11),
+                      archived: Boolean(chRes.data.thread_metadata?.archived),
+                    });
+                    matchedEntries = matchDiscordInboundBindings({
+                      channelId,
+                      tokenRefs,
+                      allLiveBindings,
+                      threadParentCache,
+                    });
+                  } else if (chRes.ok) {
+                    unknownChannelNegativeCache.set(channelId, Date.now());
+                  }
+                } catch {}
+              }
+            }
+            if (matchedEntries.length === 0) return;
+
+            for (const { binding: liveBinding, inheritedFromParent, parentChannelId } of matchedEntries) {
               const targetAgent = String(liveBinding.agent);
-              const label = liveBinding.label || `discord:#${targetAgent}`;
+              const baseLabel = liveBinding.label || `discord:#${targetAgent}`;
+              const isThreadMsg =
+                Boolean(liveBinding.parent_channel_id) ||
+                inheritedFromParent ||
+                threadParentCache.has(channelId) ||
+                Boolean(liveBinding.is_thread);
+              const label = inheritedFromParent ? `${baseLabel}/thread` : baseLabel;
 
               const auth = authorizeHumanSender(liveCfg, msg.author.id, targetAgent, liveBinding);
               if (!auth.ok) continue;
@@ -706,12 +867,15 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                 },
                 target: targetAgent,
                 kind: 'message',
+                ...(isThreadMsg ? { thread_id: `discord:thread:${channelId}` } : {}),
                 msg_id: String(msg.id),
                 reply_to: replyTo,
                 content: String(msg.content || '').trim(),
                 attachments: savedAttachments,
                 meta: {
                   discord_channel_id: channelId,
+                  ...(parentChannelId ? { discord_parent_channel_id: parentChannelId } : {}),
+                  ...(inheritedFromParent ? { inherited_from_parent: true } : {}),
                   input_mode: voiceInput ? 'voice' : 'text',
                   ...(replyCtx ? { reply_to_ctx: replyCtx } : {}),
                   ...(voiceDurationSecs !== undefined ? { voice_duration_secs: voiceDurationSecs } : {}),
@@ -720,7 +884,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
               const res = await deliver(envelope, liveCfg);
               store.log(
-                `DISCORD_INGEST agent=${targetAgent} from=${auth.user.name}(${auth.user.role}) mode=${voiceInput ? 'voice' : 'text'} msg_id=${msg.id} delivered=${res.delivered}`
+                `DISCORD_INGEST agent=${targetAgent} from=${auth.user.name}(${auth.user.role}) mode=${voiceInput ? 'voice' : 'text'} msg_id=${msg.id}${isThreadMsg ? ` thread=${channelId}` : ''} delivered=${res.delivered}`
               );
               const awake = res.status.alive;
               const emoji = encodeURIComponent(awake ? '👀' : '⏸️');
@@ -735,6 +899,26 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                 });
               }
             }
+          } else if (payload.op === 0 && payload.t === 'THREAD_DELETE') {
+            const threadId = payload.d?.id ? String(payload.d.id) : '';
+            if (threadId) {
+              threadParentCache.delete(threadId);
+              if (store) {
+                await cleanupThreadState({ store, threadId, reason: 'THREAD_DELETE' });
+              }
+            }
+          } else if (payload.op === 0 && payload.t === 'INTERACTION_CREATE') {
+            handleDiscordInteraction({
+              interaction: payload.d,
+              initConfig,
+              token,
+              store,
+              apiBase: DISCORD_API,
+              rest: discordRest,
+            }).catch((err) => {
+              const cause = err?.cause ? ` (${err.cause.code || err.cause.message || err.cause})` : '';
+              store.log(`DISCORD_INTERACTION_ERR bindings=[${groupTags}] ${err?.message || err}${cause}`);
+            });
           }
         } catch (err) {
           const cause = err?.cause ? ` (${err.cause.code || err.cause.message || err.cause})` : '';
@@ -758,13 +942,13 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     connect();
   }
 
-  async send({ config, agent, channelId = '', body = '', replyTo, react, plain = true, title = '', attachments = [], mentions = [], apiBase = DISCORD_API }) {
-    const binding = resolveDiscordBinding(config, agent, channelId);
+  async send({ config, store = null, agent, channelId = '', body = '', replyTo, react, plain = true, title = '', attachments = [], mentions = [], apiBase = DISCORD_API }) {
+    const binding = resolveDiscordBinding(config, agent, channelId, store);
     if (!binding) {
       throw new Error(`no Discord binding configured for agent=${agent}${channelId ? ` channel_id=${channelId}` : ''}`);
     }
     const token = resolveSecret(binding.bot_token_ref);
-    const resolvedChannelId = String(binding.channel_id);
+    const resolvedChannelId = String(channelId || binding.channel_id);
     const attachList = Array.isArray(attachments) ? attachments.filter(Boolean) : [];
     const pingOnReply = binding.ping_on_reply !== false;
     const explicitMentions = resolveMentionUserIds(config, mentions);
@@ -849,12 +1033,12 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     withText = false,
     fallbackToText = false,
   }) {
-    const binding = resolveDiscordBinding(config, agent, channelId);
+    const binding = resolveDiscordBinding(config, agent, channelId, store);
     if (!binding) {
       throw new Error(`no Discord binding configured for agent=${agent}${channelId ? ` channel_id=${channelId}` : ''}`);
     }
     const token = resolveSecret(binding.bot_token_ref);
-    const resolvedChannelId = String(binding.channel_id);
+    const resolvedChannelId = String(channelId || binding.channel_id);
 
     let synth;
     try {
@@ -924,6 +1108,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       if (withText) {
         const textRes = await this.send({
           config,
+          store,
           agent,
           channelId: resolvedChannelId,
           body,
@@ -1164,5 +1349,205 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     }
 
     return { channelId: cid, updated };
+  }
+
+  async createThread({
+    config,
+    store = null,
+    tokenRef = '',
+    agent = '',
+    channelId = '',
+    name,
+    bindAgent = '',
+    isPrivate = false,
+    autoArchiveMinutes = 1440,
+    starter = '',
+    fromMessageId = '',
+    apiBase = DISCORD_API,
+  } = {}) {
+    const cleanName = String(name || '').trim().slice(0, 100);
+    if (!cleanName) throw new Error('createThread requires a non-empty --name');
+    const validArchives = new Set([60, 1440, 4320, 10080]);
+    const archiveMins = Number(autoArchiveMinutes ?? 1440);
+    if (!validArchives.has(archiveMins)) {
+      throw new Error(`Invalid --auto-archive-minutes "${autoArchiveMinutes}" (expected 60, 1440, 4320, or 10080)`);
+    }
+    const cleanFromMsg = String(fromMessageId || '').trim();
+    if (cleanFromMsg && isPrivate) {
+      throw new Error('Discord cannot create a --private thread from --from-message (omit --private or --from-message)');
+    }
+
+    const parentBinding = resolveDiscordBinding(config, agent, channelId, store);
+    const parentChannelId = String(channelId || parentBinding?.channel_id || '').trim();
+    if (!parentChannelId) {
+      throw new Error('createThread requires a parent channel (pass --agent <parent_agent> or --channel-id <id>)');
+    }
+    const effectiveTokenRef =
+      tokenRef || parentBinding?.bot_token_ref || config?.channels?.discord?.bot_token_ref || '';
+    const token = resolveBotToken(config, { tokenRef: effectiveTokenRef, agent });
+
+    const endpoint = cleanFromMsg
+      ? `/channels/${parentChannelId}/messages/${cleanFromMsg}/threads`
+      : `/channels/${parentChannelId}/threads`;
+    const body = cleanFromMsg
+      ? { name: cleanName, auto_archive_duration: archiveMins }
+      : { name: cleanName, type: isPrivate ? 12 : 11, auto_archive_duration: archiveMins };
+
+    let thread;
+    try {
+      thread = await discordRestJson('POST', endpoint, token, body, apiBase);
+    } catch (err) {
+      throw formatDiscordHttpError(err, 'create-thread');
+    }
+
+    const threadId = String(thread?.id || '').trim();
+    const starterMsgIds = [];
+    const cleanStarter = String(starter || '').trim();
+    if (cleanStarter && threadId) {
+      for (const chunk of splitPlainChunks(cleanStarter, 1900)) {
+        const posted = await discordRestJson('POST', `/channels/${threadId}/messages`, token, { content: chunk }, apiBase);
+        if (posted?.id) starterMsgIds.push(String(posted.id));
+      }
+    }
+
+    let dynamicBinding = null;
+    const targetAgent = String(bindAgent || '').trim();
+    if (targetAgent && threadId) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(targetAgent) || targetAgent.includes('..')) {
+        throw new Error(`unsafe bind target agent_id: ${targetAgent}`);
+      }
+      if (!store) {
+        throw new Error('createThread with --bind requires an initialized state store');
+      }
+      const parentAgent = String(parentBinding?.agent || agent || '').trim();
+      dynamicBinding = await store.upsertDynamicBinding({
+        channel_id: threadId,
+        parent_channel_id: parentChannelId,
+        parent_agent: parentAgent,
+        agent: targetAgent,
+        label: `discord:#${parentAgent || parentChannelId}/${cleanName}`,
+        thread_name: cleanName,
+        private: Boolean(isPrivate),
+        bot_token_ref: effectiveTokenRef,
+        ...(Array.isArray(parentBinding?.allowed_roles) ? { allowed_roles: parentBinding.allowed_roles } : {}),
+        ...(parentBinding?.require_mention !== undefined ? { require_mention: Boolean(parentBinding.require_mention) } : {}),
+        ...(Array.isArray(parentBinding?.bypass_mention_for_users)
+          ? { bypass_mention_for_users: parentBinding.bypass_mention_for_users }
+          : {}),
+        ...(Array.isArray(parentBinding?.bypass_mention_for_roles)
+          ? { bypass_mention_for_roles: parentBinding.bypass_mention_for_roles }
+          : {}),
+        ...(parentBinding?.allow_voice_without_mention !== undefined
+          ? { allow_voice_without_mention: Boolean(parentBinding.allow_voice_without_mention) }
+          : {}),
+        ...(parentBinding?.ping_on_reply !== undefined ? { ping_on_reply: parentBinding.ping_on_reply } : {}),
+        ...(Array.isArray(parentBinding?.default_mention_users)
+          ? { default_mention_users: parentBinding.default_mention_users }
+          : {}),
+        created_at: Date.now(),
+      });
+    }
+
+    return {
+      ok: true,
+      parent_channel_id: parentChannelId,
+      thread,
+      starter_msg_ids: starterMsgIds,
+      binding: dynamicBinding,
+    };
+  }
+
+  async archiveThread({
+    config,
+    store = null,
+    tokenRef = '',
+    agent = '',
+    threadId,
+    summary = '',
+    lock = false,
+    unbind = true,
+    apiBase = DISCORD_API,
+  } = {}) {
+    const tid = String(threadId || '').trim();
+    if (!tid) throw new Error('archiveThread requires --thread-id <id>');
+    const dynamicHit = store?.readDynamicBindings()?.find((b) => String(b.channel_id) === tid) || null;
+    const effectiveTokenRef = tokenRef || dynamicHit?.bot_token_ref || '';
+    const token = resolveBotToken(config, {
+      tokenRef: effectiveTokenRef,
+      agent: agent || dynamicHit?.parent_agent || '',
+    });
+
+    const summaryMsgIds = [];
+    const cleanSummary = String(summary || '').trim();
+    if (cleanSummary) {
+      for (const chunk of splitPlainChunks(cleanSummary, 1900)) {
+        const posted = await discordRestJson('POST', `/channels/${tid}/messages`, token, { content: chunk }, apiBase);
+        if (posted?.id) summaryMsgIds.push(String(posted.id));
+      }
+    }
+
+    let patched;
+    try {
+      patched = await discordRestJson(
+        'PATCH',
+        `/channels/${tid}`,
+        token,
+        { archived: true, ...(lock ? { locked: true } : {}) },
+        apiBase
+      );
+    } catch (err) {
+      const msg = String(err?.message || err);
+      if (lock && msg.includes('(403)')) {
+        throw new Error(
+          `Discord returned 403 Forbidden archiving thread with --lock (locking requires MANAGE_THREADS; retry without --lock to archive cleanly). Raw error: ${msg}`
+        );
+      }
+      throw formatDiscordHttpError(err, 'archive-thread');
+    }
+
+    let unboundAgents = [];
+    let prunedSessions = [];
+    if (unbind && store) {
+      const cleaned = await cleanupThreadState({
+        store,
+        threadId: tid,
+        reason: 'archive-thread',
+        ...(dynamicHit?.agent ? { agentIds: [dynamicHit.agent] } : {}),
+      });
+      unboundAgents = cleaned.unboundAgents;
+      prunedSessions = cleaned.prunedSessions;
+    }
+
+    return {
+      ok: true,
+      thread_id: tid,
+      archived: Boolean(patched?.thread_metadata?.archived ?? true),
+      locked: Boolean(patched?.thread_metadata?.locked ?? lock),
+      summary_msg_ids: summaryMsgIds,
+      unbound_agents: unboundAgents,
+      pruned_sessions: prunedSessions,
+      thread: patched,
+    };
+  }
+
+  async syncCommands({
+    config,
+    tokenRef = '',
+    agent = '',
+    guildId = '',
+    commands,
+    clear = false,
+    apiBase = DISCORD_API,
+  } = {}) {
+    const token = resolveBotToken(config, { tokenRef, agent });
+    const gid = await this.resolveGuildId({ config, tokenRef, agent, guildId, apiBase });
+    return syncGuildCommands({
+      token,
+      guildId: gid,
+      commands,
+      clear,
+      apiBase,
+      restJson: discordRestJson,
+    });
   }
 }

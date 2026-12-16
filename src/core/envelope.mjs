@@ -113,7 +113,7 @@ export function formatInboundBatch(rawItems) {
   for (const env of items) {
     const groupKey = env.source_type === 'agent'
       ? `${env.channel}::${env.source_type}::${env.sender.id}::${env.kind}::${env.thread_id}`
-      : `${env.channel}::${env.source_type}::${env.sender.id}::${env.kind}`;
+      : `${env.channel}::${env.source_type}::${env.sender.id}::${env.kind}::${env.meta?.discord_channel_id || ''}`;
     if (byKey.has(groupKey)) {
       byKey.get(groupKey).push(env);
     } else {

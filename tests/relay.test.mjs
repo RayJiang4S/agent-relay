@@ -4319,3 +4319,229 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('agy-cli enforces allowed_cwds and non-escalating overrides for --cwd/--add-dir and resets stale resume on cwd switch', async () => {
+  const { AgyCliRuntimeAdapter, resolveAgyCliOverrides } = await import('../src/adapters/runtime/agy-cli.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-agy-ovr-'));
+  let daemonChild = null;
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const rootA = path.join(tmp, 'rootA');
+    const rootB = path.join(tmp, 'rootB');
+    const scratchDir = path.join(tmp, 'scratch', 'out');
+    const evilSibling = path.join(tmp, 'rootB-evil');
+    const symlinkEscape = path.join(rootA, 'escape-link');
+    const cfgPath = path.join(tmp, 'config.json');
+    const captureLog = path.join(tmp, 'captures.jsonl');
+    const mockAgy = path.join(tmp, 'mock-agy.mjs');
+    const cli = path.resolve('bin/agent-relay.mjs');
+
+    fs.mkdirSync(rootA, { recursive: true });
+    fs.mkdirSync(rootB, { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'scratch'), { recursive: true });
+    fs.mkdirSync(evilSibling, { recursive: true });
+    fs.symlinkSync(evilSibling, symlinkEscape);
+
+    fs.writeFileSync(
+      mockAgy,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const argv = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify({ argv, cwd: process.cwd() }) + '\\n');
+console.log(JSON.stringify({ session_id: 'agy-sess-new', result: 'agy review complete' }));
+`,
+      { mode: 0o755 }
+    );
+
+    const sandboxedCfg = {
+      name: 'Scoped Agy',
+      runtime: 'agy-cli',
+      runtime_options: {
+        command: mockAgy,
+        cwd: rootA,
+        allowed_cwds: [rootA, rootB, path.join(tmp, 'scratch')],
+        sandbox: true,
+        output_format: 'json',
+        auto_reply: true,
+        debounce_ms: 10,
+      },
+    };
+
+    assert.throws(
+      () => resolveAgyCliOverrides(sandboxedCfg, [{ meta: { runtime_overrides: { sandbox: 'false' } } }]),
+      /sandbox escalation/
+    );
+    assert.throws(
+      () => resolveAgyCliOverrides(sandboxedCfg, [{ meta: { runtime_overrides: { cwd: evilSibling } } }]),
+      /cwd .*not permitted by allowed_cwds/
+    );
+    assert.throws(
+      () => resolveAgyCliOverrides(sandboxedCfg, [{ meta: { runtime_overrides: { add_dirs: [symlinkEscape] } } }]),
+      /add_dir .*not permitted by allowed_cwds/
+    );
+
+    const adapter = new AgyCliRuntimeAdapter();
+    const specSwitch = await adapter.buildCommand({
+      agentId: 'agy-worker',
+      agentCfg: sandboxedCfg,
+      prompt: 'Second review in rootB',
+      items: [
+        {
+          meta: {
+            runtime_overrides: {
+              cwd: rootB,
+              add_dirs: [scratchDir],
+              model: 'alt-model',
+              reasoning_effort: 'max',
+            },
+          },
+        },
+      ],
+      prevState: {
+        runs_total: 1,
+        last_exit_code: 0,
+        session_id: 'agy-sess-rootA',
+        session_cwd: fs.realpathSync(rootA),
+      },
+    });
+    assert.equal(specSwitch.cwd, fs.realpathSync(rootB));
+    assert.equal(specSwitch.args.includes('-r'), false);
+    assert.equal(specSwitch.args.includes('-c'), false);
+    assert.equal(specSwitch.args[specSwitch.args.indexOf('--model') + 1], 'alt-model');
+    assert.equal(specSwitch.args[specSwitch.args.indexOf('--effort') + 1], 'max');
+    assert.equal(specSwitch.args[specSwitch.args.indexOf('--add-dir') + 1], path.join(fs.realpathSync(tmp), 'scratch', 'out'));
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        defaults: { max_hops: 3 },
+        agents: {
+          chief: { name: 'Chief', runtime: 'wait-queue' },
+          'agy-worker': sandboxedCfg,
+        },
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+
+    daemonChild = spawn(process.execPath, [cli, 'daemon', '--quiet', '--config', cfgPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    await pollUntil(() => store.getDaemonStatus().alive);
+
+    await new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [
+          cli,
+          'send',
+          '--config',
+          cfgPath,
+          '--from',
+          'chief',
+          '--to',
+          'agy-worker',
+          '--kind',
+          'request',
+          '--thread',
+          'agy-ovr-th',
+          '--cwd',
+          rootB,
+          '--add-dir',
+          scratchDir,
+          '--body',
+          'Review rootB',
+        ],
+        { encoding: 'utf8' },
+        (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve(stdout))
+      );
+    });
+
+    const replies = await pollUntil(() => (store.peekCount('chief') > 0 ? store.drain('chief') : null));
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].content, 'agy review complete');
+
+    const captured = JSON.parse(fs.readFileSync(captureLog, 'utf8').trim());
+    assert.equal(fs.realpathSync(captured.cwd), fs.realpathSync(rootB));
+    assert.equal(captured.argv[captured.argv.indexOf('--add-dir') + 1], path.join(fs.realpathSync(tmp), 'scratch', 'out'));
+    assert.equal(store.readListenerState('agy-worker').session_cwd, fs.realpathSync(rootB));
+  } finally {
+    if (daemonChild && daemonChild.exitCode === null) {
+      daemonChild.kill('SIGTERM');
+      await new Promise((r) => daemonChild.once('exit', r));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('agent-relay send --kind request prints non-blocking hint only when wait-queue sender lacks active wait listener', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-wait-hint-'));
+  let waitChild = null;
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const cfgPath = path.join(tmp, 'config.json');
+    const cli = path.resolve('bin/agent-relay.mjs');
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        defaults: { max_hops: 3 },
+        agents: {
+          chief: { name: 'Chief', runtime: 'wait-queue' },
+          peer: { name: 'Peer', runtime: 'wait-queue' },
+          worker: { name: 'Push Worker', runtime: 'codex-exec', runtime_options: { command: 'codex', cwd: tmp } },
+        },
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+    const outOffline = execFileSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'peer', '--kind', 'request', '--body', 'Hello peer'],
+      { encoding: 'utf8' }
+    );
+    assert.match(outOffline, /sent_peer from=chief to=peer/);
+    assert.match(outOffline, /hint: sender=chief has no active wait listener \(mode=offline\); run 'agent-relay wait chief'/);
+
+    store.writeListenerState('chief', { pid: 0, busy_until: Date.now() + 60_000, updated_at: Date.now() });
+    const outBusyGrace = execFileSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'peer', '--kind', 'request', '--body', 'Second ask'],
+      { encoding: 'utf8' }
+    );
+    assert.match(outBusyGrace, /hint: sender=chief has no active wait listener \(mode=busy_grace\)/);
+
+    const outNotify = execFileSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'peer', '--kind', 'notify', '--body', 'FYI only'],
+      { encoding: 'utf8' }
+    );
+    assert.doesNotMatch(outNotify, /hint:/);
+
+    store.drain('peer');
+    waitChild = spawn(process.execPath, [cli, 'wait', 'chief', '--config', cfgPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await pollUntil(() => store.getListenerStatus('chief').mode === 'listening');
+
+    const outArmed = execFileSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'peer', '--kind', 'request', '--body', 'Armed ask'],
+      { encoding: 'utf8' }
+    );
+    assert.match(outArmed, /sent_peer from=chief to=peer/);
+    assert.doesNotMatch(outArmed, /hint:/);
+  } finally {
+    if (waitChild && waitChild.exitCode === null) {
+      waitChild.kill('SIGTERM');
+      await new Promise((r) => waitChild.once('exit', r));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

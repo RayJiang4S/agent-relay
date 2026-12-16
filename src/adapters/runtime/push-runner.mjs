@@ -751,6 +751,11 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
             : ok
               ? (parsed.sessionId || prev.session_id || '')
               : (prev.session_id || '');
+          const nextSessionCwd = isEphemeral
+            ? (prev.session_cwd || '')
+            : ok && spec.sessionMeta?.cwd
+              ? spec.sessionMeta.cwd
+              : (prev.session_cwd || '');
           let nextThreadSessions = prev.thread_sessions && typeof prev.thread_sessions === 'object' ? { ...prev.thread_sessions } : undefined;
           if (ok && !isEphemeral && parsed.sessionId && lastThreadId) {
             nextThreadSessions = { ...(nextThreadSessions || {}) };
@@ -780,6 +785,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
             consecutive_failures: ok ? 0 : Number(prev.consecutive_failures || 0) + 1,
             last_error: errMsg,
             ...(nextSessionId ? { session_id: nextSessionId } : {}),
+            ...(nextSessionCwd ? { session_cwd: nextSessionCwd } : {}),
             ...(nextThreadSessions ? { thread_sessions: nextThreadSessions } : {}),
             updated_at: finishedAt,
           });

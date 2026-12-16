@@ -899,12 +899,13 @@ async function cmdSend(flags) {
   if (flags.worktree !== undefined) runtimeOverrides.worktree = Boolean(flags.worktree);
   if (flags.ephemeral !== undefined) runtimeOverrides.ephemeral = Boolean(flags.ephemeral);
   if (flags['timeout-ms'] !== undefined) runtimeOverrides.timeout_ms = Number(flags['timeout-ms']);
+  const kind = String(flags.kind || 'request');
   const res = await sendPeerMessage({
     config,
     store,
     fromAgent,
     toAgent,
-    kind: flags.kind || 'request',
+    kind,
     body,
     threadId: flags.thread || '',
     hop: flags.hop !== undefined ? Number(flags.hop) : 0,
@@ -919,6 +920,19 @@ async function cmdSend(flags) {
   console.log(
     `sent_peer from=${fromAgent} to=${toAgent} id=${res.id} thread=${res.thread_id} hop=${res.hop}/${res.max_hops} delivered=${res.delivered}`
   );
+  if (kind === 'request') {
+    const fromCfg = config.agents?.[fromAgent];
+    if ((fromCfg?.runtime || 'wait-queue') === 'wait-queue') {
+      const senderSt = store.getListenerStatus(fromAgent);
+      const hasLiveWait =
+        senderSt.mode === 'listening' && Number.isInteger(senderSt.pid) && isAgentRelayProcess(senderSt.pid);
+      if (!hasLiveWait) {
+        console.log(
+          `hint: sender=${fromAgent} has no active wait listener (mode=${senderSt.mode}); run 'agent-relay wait ${fromAgent}' to receive replies`
+        );
+      }
+    }
+  }
   return 0;
 }
 

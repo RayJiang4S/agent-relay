@@ -367,7 +367,16 @@ export function extractReplyContext(msg, maxChars = 60) {
   if (!ref || typeof ref !== 'object') return '';
   const author = String(ref.author?.global_name || ref.author?.username || '').replace(/[\r\n|]+/g, ' ').trim();
   let snippet = String(ref.content || '').replace(/[\r\n|]+/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!snippet && Array.isArray(ref.attachments) && ref.attachments.length > 0) {
+  const strippedMentions = snippet.replace(/<@!?\d+>|<@&\d+>|<#\d+>/g, '').trim();
+  const embedSummary = Array.isArray(ref.embeds) && ref.embeds.length > 0
+    ? [ref.embeds[0]?.title, ref.embeds[0]?.description]
+        .filter((s) => typeof s === 'string' && s.trim())
+        .map((s) => s.replace(/[\r\n|]+/g, ' ').replace(/\s+/g, ' ').trim())
+        .join(' — ')
+    : '';
+  if ((!snippet || !strippedMentions) && embedSummary) {
+    snippet = embedSummary;
+  } else if ((!snippet || !strippedMentions) && Array.isArray(ref.attachments) && ref.attachments.length > 0) {
     snippet = `[${ref.attachments.length} attachment${ref.attachments.length > 1 ? 's' : ''}]`;
   }
   if (!snippet) return '';

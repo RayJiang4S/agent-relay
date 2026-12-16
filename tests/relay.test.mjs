@@ -1149,6 +1149,35 @@ test('discord extractReplyContext and envelope reply_ctx format compactly', () =
   });
   const out = formatInboundBatch([env]);
   assert.match(out, /reply_to=m1 \| reply_ctx=Bob:"\[2 attachments\]" \| ch_id=ch1/);
+
+  // Mention-only wrapper around an Embed card falls back to embeds[0].title / description
+  const mentionEmbedCtx = extractReplyContext({
+    referenced_message: {
+      author: { global_name: 'AlertBot' },
+      content: '<@123456> <@&999>',
+      embeds: [{ title: 'Daily Risk Report', description: '2 items pending\nextra detail' }],
+    },
+  });
+  assert.equal(mentionEmbedCtx, 'AlertBot:"Daily Risk Report — 2 items pending extra detail"');
+
+  const emptyContentEmbedCtx = extractReplyContext({
+    referenced_message: {
+      author: { username: 'Notifier' },
+      content: '',
+      embeds: [{ title: 'Alert Card' }],
+    },
+  });
+  assert.equal(emptyContentEmbedCtx, 'Notifier:"Alert Card"');
+
+  // Normal non-mention text still takes precedence over embed
+  const textWithEmbedCtx = extractReplyContext({
+    referenced_message: {
+      author: { username: 'Alice' },
+      content: 'Look at this link',
+      embeds: [{ title: 'Ignored Embed Title' }],
+    },
+  });
+  assert.equal(textWithEmbedCtx, 'Alice:"Look at this link"');
 });
 
 test('discord groupBindingsByToken pools multiple channels sharing a bot token into one connection', () => {

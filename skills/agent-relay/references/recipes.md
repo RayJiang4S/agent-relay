@@ -47,8 +47,8 @@ Pair standing desktop leads (`wait-queue`) with headless push workers (`codex-ex
    EOF
    ```
    - `sandbox` may only match or downgrade the agent's configured limit in `config.json` (never escalate).
-   - `cwd` must resolve strictly inside `allowed_cwds` (or the agent's default `cwd`).
-   - Add `--worktree`, `--ephemeral`, `--service-tier fast`, or `--timeout-ms <ms>` per call without duplicating config entries; daemon watchers auto-reply `kind=reply` (or `[PUSH_ERROR ...]`) cleanly.
+   - `cwd` and `--add-dir` (repeatable) must resolve strictly inside `allowed_cwds` (or the agent's default `cwd`).
+   - Add `--add-dir <dir>`, `--worktree`, `--ephemeral`, `--service-tier fast`, or `--timeout-ms <ms>` per call without duplicating config entries; daemon watchers auto-reply `kind=reply` (or `[PUSH_ERROR ...]` with compact elapsed/session/git/tail diagnostics) cleanly.
 
 ---
 

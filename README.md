@@ -85,7 +85,7 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 |---|---|---|---|
 | **L1 — Cross-Project Live Bus** | Standing desktop conversations discover and talk across projects (`register`, `directory`, `send` ↔ `wait`, anti-loop `max_hops`, app-restart recovery). | **No** | Quick Start above (`init --empty` + `install-skill`) |
 | **L2 — Mobile IM & Native Voice (Discord)** | 1:1 private consoles (no `@mention`, red badges), shared rooms (`allowed_roles` + `@mention` gating), voice-in → dual-tier Opus voice-out (`edge-tts` / `gemini-3.8-flash-tts`), attachments (7d auto-prune), optional 1-line desktop source tag, `discord create-channel` / `grant-channel`, and `doctor` checks. | **Yes** | [setup.md](skills/agent-relay/references/setup.md) §3–4 + [recipes.md](skills/agent-relay/references/recipes.md) (L2) |
-| **L3 — Multi-Engine Workers & `quota`** | Headless `codex-exec`, `grok-cli`, `agy-cli`, and `codex-queue` push runtimes with daemon peer auto-reply, non-privilege-escalating per-request `send` overrides (`--model`, `--reasoning-effort`, `--service-tier`, `--cwd`, `--sandbox`, `--worktree`, `--ephemeral`), and `agent-relay quota [--json]`. | **Yes** (for async daemon peer dispatch) | [setup.md](skills/agent-relay/references/setup.md) §6–7 + [recipes.md](skills/agent-relay/references/recipes.md) (L3) |
+| **L3 — Multi-Engine Workers & `quota`** | Headless `codex-exec`, `grok-cli`, `agy-cli`, and `codex-queue` push runtimes with daemon peer auto-reply, non-privilege-escalating per-request `send` overrides (`--model`, `--reasoning-effort`, `--service-tier`, `--cwd`, `--add-dir`, `--sandbox`, `--worktree`, `--ephemeral`), and `agent-relay quota [--json]`. | **Yes** (for async daemon peer dispatch) | [setup.md](skills/agent-relay/references/setup.md) §6–7 + [recipes.md](skills/agent-relay/references/recipes.md) (L3) |
 | **L4 — Physically Isolated Clones** | Sandboxed workers pinned to read-only projection directories (`cwd`, `allowed_cwds`, downgrade-only `sandbox`, `system_prompt_file`, `auto_reply: true`, `ephemeral`) for restricted guests without touching primary workspaces. | **Yes** | [recipes.md](skills/agent-relay/references/recipes.md) (L4) |
 
 ## CLI Reference
@@ -99,7 +99,7 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 - `agent-relay doctor [--json]` — Read-only diagnostics for config, runtime CLIs, voice toolchain, and Discord intents/permissions
 - `agent-relay quota [--json] [--engine agy,codex,grok]` — Unified quota & telemetry across Antigravity, Codex, and Grok Build (alias: `usage`)
 - `agent-relay wait <agent_id>` — Arm standing background listener (`0% CPU` while idle)
-- `agent-relay send --from <agent> --to <agent> --body <text|-> [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]`
+- `agent-relay send --from <agent> --to <agent> --body <text|-> [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]`
 - `agent-relay daemon [--quiet]` / `agent-relay reply` — Optional IM & push-runtime daemon (`codex-exec`, `agy-cli`, `grok-cli`, peer auto-reply) & outbound reply (see [setup guide](skills/agent-relay/references/setup.md))
 
 ## Guides & Recipes

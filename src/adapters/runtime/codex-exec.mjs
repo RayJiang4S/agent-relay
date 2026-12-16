@@ -3,7 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expandPath } from '../../core/config.mjs';
-import { PushRuntimeAdapter } from './push-runner.mjs';
+import {
+  asList,
+  canonicalPath,
+  PushRuntimeAdapter,
+  resolveAddDirs,
+  resolveAllowedPath,
+} from './push-runner.mjs';
 
 const VALID_SANDBOXES = ['read-only', 'workspace-write', 'danger-full-access'];
 const SANDBOX_RANK = {
@@ -14,33 +20,6 @@ const SANDBOX_RANK = {
 const VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 const VALID_SERVICE_TIERS = new Set(['default', 'fast', 'ultrafast', 'flex']);
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.heic', '.heif']);
-
-function asList(val) {
-  if (Array.isArray(val)) return val.map(String).filter(Boolean);
-  if (typeof val === 'string' && val.trim()) return [val.trim()];
-  return [];
-}
-
-function canonicalPath(raw) {
-  const resolved = path.resolve(expandPath(String(raw)));
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    const parent = path.dirname(resolved);
-    if (parent && parent !== resolved) {
-      try {
-        return path.join(fs.realpathSync(parent), path.basename(resolved));
-      } catch {}
-    }
-    return resolved;
-  }
-}
-
-function isPathWithinRoot(targetCanon, rootCanon) {
-  if (targetCanon === rootCanon) return true;
-  const prefix = rootCanon === path.sep ? rootCanon : `${rootCanon}${path.sep}`;
-  return targetCanon.startsWith(prefix);
-}
 
 /**
  * Resolve effective per-request options for `codex-exec`, enforcing strict non-privilege-escalation
@@ -96,17 +75,10 @@ export function resolveCodexExecOverrides(agentCfg, items = []) {
 
   let cwd = baseCwd;
   if (overrides.cwd !== undefined) {
-    const reqCwdRaw = String(overrides.cwd).trim();
-    if (!reqCwdRaw) {
-      throw new Error('codex-exec override rejected: empty cwd');
-    }
-    const reqCwdCanon = canonicalPath(reqCwdRaw);
-    const allowedRoots = [...asList(opts.allowed_cwds), ...(baseCwd ? [baseCwd] : [])].map(canonicalPath);
-    if (allowedRoots.length === 0 || !allowedRoots.some((root) => isPathWithinRoot(reqCwdCanon, root))) {
-      throw new Error(`codex-exec override rejected: cwd "${reqCwdRaw}" is not permitted by allowed_cwds`);
-    }
-    cwd = reqCwdCanon;
+    cwd = resolveAllowedPath(overrides.cwd, opts, baseCwd, { runtimeName: 'codex-exec', fieldName: 'cwd' });
   }
+
+  const addDirs = resolveAddDirs(opts, overrides, baseCwd, { runtimeName: 'codex-exec' });
 
   let model = opts.model ? String(opts.model).trim() : '';
   if (overrides.model !== undefined) {
@@ -166,6 +138,7 @@ export function resolveCodexExecOverrides(agentCfg, items = []) {
     overrides,
     sandbox,
     cwd,
+    add_dirs: addDirs,
     model,
     reasoning_effort: reasoningEffort,
     service_tier: serviceTier,
@@ -197,15 +170,18 @@ export class CodexExecRuntimeAdapter extends PushRuntimeAdapter {
 
     let resumeSessionId = '';
     if (!effective.ephemeral && opts.resume !== false) {
+      const nextAddDirsCanon = effective.add_dirs.map(canonicalPath);
       if (sessionMode === 'thread') {
         const entry = lastThreadId ? prevState?.thread_sessions?.[lastThreadId] : null;
         if (entry && typeof entry.session_id === 'string' && entry.session_id.trim()) {
           const prevCwdCanon = canonicalPath(entry.cwd || effective.baseCwd || process.cwd());
           const nextCwdCanon = canonicalPath(effective.cwd || process.cwd());
           const prevSandbox = entry.sandbox || effective.baseSandbox;
+          const prevAddSet = new Set((Array.isArray(entry.add_dirs) ? entry.add_dirs : asList(opts.add_dirs)).map(canonicalPath));
           const cwdChanged = effective.overrides.cwd !== undefined && prevCwdCanon !== nextCwdCanon;
           const sandboxChanged = effective.overrides.sandbox !== undefined && prevSandbox !== effective.sandbox;
-          if (!cwdChanged && !sandboxChanged) {
+          const addDirsAdded = effective.overrides.add_dirs !== undefined && nextAddDirsCanon.some((d) => !prevAddSet.has(d));
+          if (!cwdChanged && !sandboxChanged && !addDirsAdded) {
             resumeSessionId = entry.session_id.trim();
           }
         }
@@ -218,9 +194,11 @@ export class CodexExecRuntimeAdapter extends PushRuntimeAdapter {
         if (candidate) {
           const baseCwdCanon = canonicalPath(effective.baseCwd || process.cwd());
           const nextCwdCanon = canonicalPath(effective.cwd || process.cwd());
+          const baseAddSet = new Set(asList(opts.add_dirs).map(canonicalPath));
           const cwdChanged = effective.overrides.cwd !== undefined && baseCwdCanon !== nextCwdCanon;
           const sandboxChanged = effective.overrides.sandbox !== undefined && effective.baseSandbox !== effective.sandbox;
-          if (!cwdChanged && !sandboxChanged) {
+          const addDirsAdded = effective.overrides.add_dirs !== undefined && nextAddDirsCanon.some((d) => !baseAddSet.has(d));
+          if (!cwdChanged && !sandboxChanged && !addDirsAdded) {
             resumeSessionId = candidate;
           }
         }
@@ -261,8 +239,8 @@ export class CodexExecRuntimeAdapter extends PushRuntimeAdapter {
       if (effective.cwd) {
         args.push('-C', effective.cwd);
       }
-      for (const dir of asList(opts.add_dirs)) {
-        args.push('--add-dir', expandPath(dir));
+      for (const dir of effective.add_dirs) {
+        args.push('--add-dir', dir);
       }
       if (opts.profile) {
         args.push('-p', String(opts.profile));
@@ -327,12 +305,14 @@ export class CodexExecRuntimeAdapter extends PushRuntimeAdapter {
       cwd: effective.cwd || process.cwd(),
       env: opts.env && typeof opts.env === 'object' ? opts.env : undefined,
       stdinText: prompt,
+      outputFormat: opts.json !== false ? 'jsonl' : '',
       outputFile,
       timeoutMs: effective.timeout_ms,
       ephemeral: effective.ephemeral,
       sessionMeta: {
         cwd: canonicalPath(effective.cwd || process.cwd()),
         sandbox: effective.sandbox,
+        add_dirs: effective.add_dirs.map(canonicalPath),
       },
       cleanup: () => {
         try { fs.unlinkSync(outputFile); } catch {}

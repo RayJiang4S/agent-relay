@@ -14,6 +14,7 @@ import { buildDropAlertBody, buildPushFailureAlertBody, ListenerDropWatchdog, ru
 import { createChannelAdapter, hasChannelAdapter } from '../src/adapters/channel/registry.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import { getRuntimeAdapter, listRuntimeAdapters } from '../src/adapters/runtime/registry.mjs';
+import { formatPushErrorBody } from '../src/adapters/runtime/push-runner.mjs';
 import { runWaitLoop } from '../src/adapters/runtime/wait-queue.mjs';
 import { resolveEffectiveVoiceConfig, VoiceUsageTracker } from '../src/adapters/voice/router.mjs';
 
@@ -113,7 +114,7 @@ Usage:
   agent-relay unregister --id <id> [--config <path>]
   agent-relay daemon [--replace] [--quiet] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]
-  agent-relay send --from <agent> --to <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]
+  agent-relay send --from <agent> --to <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]
   agent-relay reply --channel discord --agent <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
   agent-relay test-push <agent_id> [--body "<text>"] [--voice-file <path>] [--json] [--config <path>]
   agent-relay discord <guilds|channels|create-channel|grant-channel> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--type text|voice|category] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--channel-id <id>] [--topic "<text>"] [--json]
@@ -591,7 +592,7 @@ async function cmdDaemon(flags) {
       }
     };
 
-    const onError = async ({ agentId, items, error }) => {
+    const onError = async ({ agentId, items, error, diagnostics }) => {
       const seenPeers = new Set();
       for (const it of [...(items || [])].reverse()) {
         if (
@@ -612,7 +613,7 @@ async function cmdDaemon(flags) {
 
         let latestCfg = liveCfgFallback;
         try { latestCfg = loadConfig(config.configPath); } catch {}
-        const errBody = `[PUSH_ERROR agent=${agentId}] ${error || 'unknown push runtime error'}`;
+        const errBody = formatPushErrorBody(agentId, error, diagnostics);
         const sent = await sendPeerMessage({
           config: latestCfg,
           store,
@@ -881,6 +882,19 @@ async function cmdSend(flags) {
   if (flags['reasoning-effort'] !== undefined) runtimeOverrides.reasoning_effort = String(flags['reasoning-effort']).trim();
   if (flags['service-tier'] !== undefined) runtimeOverrides.service_tier = String(flags['service-tier']).trim();
   if (flags.cwd !== undefined) runtimeOverrides.cwd = String(flags.cwd).trim();
+  if (flags['add-dir'] !== undefined) {
+    const rawDirs = Array.isArray(flags['add-dir']) ? flags['add-dir'] : [flags['add-dir']];
+    const addDirs = [];
+    for (const d of rawDirs) {
+      const trimmed = String(d).trim();
+      if (!trimmed) {
+        console.error('error: --add-dir must be a non-empty path');
+        return 2;
+      }
+      addDirs.push(trimmed);
+    }
+    runtimeOverrides.add_dirs = addDirs;
+  }
   if (flags.sandbox !== undefined) runtimeOverrides.sandbox = String(flags.sandbox).trim();
   if (flags.worktree !== undefined) runtimeOverrides.worktree = Boolean(flags.worktree);
   if (flags.ephemeral !== undefined) runtimeOverrides.ephemeral = Boolean(flags.ephemeral);

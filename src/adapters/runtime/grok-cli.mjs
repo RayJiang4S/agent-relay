@@ -3,36 +3,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expandPath } from '../../core/config.mjs';
-import { PushRuntimeAdapter } from './push-runner.mjs';
+import {
+  asList,
+  canonicalPath,
+  PushRuntimeAdapter,
+  resolveAddDirs,
+  resolveAllowedPath,
+} from './push-runner.mjs';
 
 const REASONING_EFFORT_RE = /^[a-zA-Z0-9_-]+$/;
-
-function asList(val) {
-  if (Array.isArray(val)) return val.map(String).filter(Boolean);
-  if (typeof val === 'string' && val.trim()) return [val.trim()];
-  return [];
-}
-
-function canonicalPath(raw) {
-  const resolved = path.resolve(expandPath(String(raw)));
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    const parent = path.dirname(resolved);
-    if (parent && parent !== resolved) {
-      try {
-        return path.join(fs.realpathSync(parent), path.basename(resolved));
-      } catch {}
-    }
-    return resolved;
-  }
-}
-
-function isPathWithinRoot(targetCanon, rootCanon) {
-  if (targetCanon === rootCanon) return true;
-  const prefix = rootCanon === path.sep ? rootCanon : `${rootCanon}${path.sep}`;
-  return targetCanon.startsWith(prefix);
-}
 
 /**
  * Resolve effective per-request options for `grok-cli`, enforcing strict non-privilege-escalation
@@ -89,17 +68,10 @@ export function resolveGrokCliOverrides(agentCfg, items = []) {
 
   let cwd = baseCwd;
   if (overrides.cwd !== undefined) {
-    const reqCwdRaw = String(overrides.cwd).trim();
-    if (!reqCwdRaw) {
-      throw new Error('grok-cli override rejected: empty cwd');
-    }
-    const reqCwdCanon = canonicalPath(reqCwdRaw);
-    const allowedRoots = [...asList(opts.allowed_cwds), ...(baseCwd ? [baseCwd] : [])].map(canonicalPath);
-    if (allowedRoots.length === 0 || !allowedRoots.some((root) => isPathWithinRoot(reqCwdCanon, root))) {
-      throw new Error(`grok-cli override rejected: cwd "${reqCwdRaw}" is not permitted by allowed_cwds`);
-    }
-    cwd = reqCwdCanon;
+    cwd = resolveAllowedPath(overrides.cwd, opts, baseCwd, { runtimeName: 'grok-cli', fieldName: 'cwd' });
   }
+
+  const addDirs = resolveAddDirs(opts, overrides, baseCwd, { runtimeName: 'grok-cli' });
 
   let model = opts.model ? String(opts.model).trim() : '';
   if (overrides.model !== undefined) {
@@ -152,6 +124,7 @@ export function resolveGrokCliOverrides(agentCfg, items = []) {
     overrides,
     sandbox,
     cwd,
+    add_dirs: addDirs,
     model,
     reasoning_effort: reasoningEffort,
     worktree,
@@ -234,8 +207,8 @@ export class GrokCliRuntimeAdapter extends PushRuntimeAdapter {
     if (effective.cwd) {
       args.push('--cwd', effective.cwd);
     }
-    for (const dir of asList(opts.add_dirs)) {
-      args.push('--add-dir', expandPath(dir));
+    for (const dir of effective.add_dirs) {
+      args.push('--add-dir', dir);
     }
     args.push('--output-format', outputFormat);
     args.push('--sandbox', effective.sandbox);

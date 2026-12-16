@@ -1,10 +1,13 @@
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { expandPath } from '../../core/config.mjs';
 import { formatInboundBatch } from '../../core/envelope.mjs';
 import { isPidAlive } from '../../core/proc.mjs';
 import { RuntimeAdapter } from '../interfaces.mjs';
+
+const execFileAsync = promisify(execFile);
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -98,13 +101,179 @@ function readNonEmptyOutputFile(outputFile) {
 export const AUTO_REPLY_DIRECTIVE =
   '[RELAY_AUTO_REPLY]: Output ONLY your final reply text directly. Do NOT call agent-relay reply or send commands yourself (the daemon delivers text/voice automatically). If input_mode=voice, inspect the attached audio file first and answer concisely in natural spoken phrasing.';
 
+export function asList(val) {
+  if (Array.isArray(val)) return val.map(String).filter(Boolean);
+  if (typeof val === 'string' && val.trim()) return [val.trim()];
+  return [];
+}
+
+export function canonicalPath(raw) {
+  const resolved = path.resolve(expandPath(String(raw)));
+  let cur = resolved;
+  const tail = [];
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) return resolved;
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+export function isPathWithinRoot(targetCanon, rootCanon) {
+  if (targetCanon === rootCanon) return true;
+  const prefix = rootCanon === path.sep ? rootCanon : `${rootCanon}${path.sep}`;
+  return targetCanon.startsWith(prefix);
+}
+
 /**
- * Extract reply text, resume session ID, and structured error from a headless CLI stdout payload.
+ * Validate a caller-requested directory (`cwd` or `add_dir`) strictly against configured
+ * `allowed_cwds` (or the agent's configured base `cwd`), preventing symlink/sibling escapes.
+ */
+export function resolveAllowedPath(rawPath, opts, baseCwd, { runtimeName, fieldName }) {
+  const raw = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (!raw) {
+    throw new Error(`${runtimeName} override rejected: empty ${fieldName}`);
+  }
+  const canon = canonicalPath(raw);
+  const allowedRoots = [...asList(opts?.allowed_cwds), ...(baseCwd ? [baseCwd] : [])].map(canonicalPath);
+  if (allowedRoots.length === 0 || !allowedRoots.some((root) => isPathWithinRoot(canon, root))) {
+    throw new Error(`${runtimeName} override rejected: ${fieldName} "${raw}" is not permitted by allowed_cwds`);
+  }
+  return canon;
+}
+
+/**
+ * Merge static `opts.add_dirs` with caller `overrides.add_dirs` after validating each override
+ * against `allowed_cwds`, deduplicating by canonical path while preserving order.
+ */
+export function resolveAddDirs(opts, overrides, baseCwd, { runtimeName }) {
+  const baseDirs = asList(opts?.add_dirs).map((d) => expandPath(d));
+  if (overrides?.add_dirs === undefined) {
+    const seen = new Set();
+    const out = [];
+    for (const d of baseDirs) {
+      const key = canonicalPath(d);
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(d);
+      }
+    }
+    return out;
+  }
+
+  const reqList = Array.isArray(overrides.add_dirs)
+    ? overrides.add_dirs
+    : typeof overrides.add_dirs === 'string'
+      ? [overrides.add_dirs]
+      : null;
+  if (!reqList) {
+    throw new Error(`${runtimeName} override rejected: add_dirs must be an array of paths`);
+  }
+  const validatedReq = reqList.map((dir) =>
+    resolveAllowedPath(dir, opts, baseCwd, { runtimeName, fieldName: 'add_dir' })
+  );
+  const seen = new Set();
+  const merged = [];
+  for (const d of [...baseDirs, ...validatedReq]) {
+    const key = canonicalPath(d);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(d);
+    }
+  }
+  return merged;
+}
+
+function compactClip(text, maxChars) {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!maxChars || maxChars <= 0) return '';
+  if (s.length <= maxChars) return s;
+  if (maxChars <= 16) return s.slice(0, maxChars);
+  if (maxChars < 48) return `${s.slice(0, maxChars - 1)}…`;
+  const headLen = Math.floor((maxChars - 3) * 0.6);
+  const tailLen = maxChars - 3 - headLen;
+  return `${s.slice(0, headLen).trimEnd()} … ${s.slice(s.length - tailLen).trimStart()}`;
+}
+
+async function probeGitDirtySummary(cwd) {
+  if (!cwd) return '';
+  let resolved = '';
+  try {
+    resolved = expandPath(String(cwd));
+    if (!fs.existsSync(resolved)) return '';
+  } catch {
+    return '';
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'],
+      { cwd: resolved, timeout: 1500, maxBuffer: 256 * 1024 }
+    );
+    const lines = String(stdout || '')
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter((l) => l.length >= 4);
+    if (lines.length === 0) return 'git=clean';
+    const names = [];
+    for (const line of lines.slice(0, 3)) {
+      let rawName = line.slice(3).trim();
+      const arrowIdx = rawName.indexOf(' -> ');
+      if (arrowIdx >= 0) rawName = rawName.slice(arrowIdx + 4).trim();
+      rawName = rawName.replace(/^"(.*)"$/, '$1');
+      const base = path.basename(rawName);
+      if (base && !names.includes(base)) names.push(base);
+    }
+    const suffix = lines.length > names.length ? `, +${lines.length - names.length}` : '';
+    const sample = names.length > 0 ? ` (${compactClip(names.join(', '), 44)}${suffix})` : '';
+    return `git=${lines.length} changed${sample}`;
+  } catch {
+    return '';
+  }
+}
+
+export function formatPushErrorBody(agentId, error, diagnostics = '', maxTotalChars = 600) {
+  const header = `[PUSH_ERROR agent=${agentId}] ${error || 'unknown push runtime error'}`;
+  const diag = typeof diagnostics === 'string' ? diagnostics.trim() : '';
+  if (!diag || header.length + 2 >= maxTotalChars) {
+    return header.length > maxTotalChars ? `${header.slice(0, maxTotalChars - 1)}…` : header;
+  }
+  const avail = maxTotalChars - header.length - 1;
+  if (diag.length <= avail) return `${header}\n${diag}`;
+  const nl = diag.indexOf('\n');
+  if (nl > 0 && nl < avail - 12) {
+    const firstLine = diag.slice(0, nl);
+    const rest = diag.slice(nl + 1).trim();
+    const restAvail = avail - firstLine.length - 1;
+    if (rest && restAvail >= 12) {
+      return `${header}\n${firstLine}\n${compactClip(rest, restAvail)}`;
+    }
+    return `${header}\n${firstLine}`;
+  }
+  return `${header}\n${compactClip(diag, avail)}`;
+}
+
+/**
+ * Extract reply text, resume session ID, structured error, and incremental progress telemetry
+ * (partial `agent_message`s, last JSONL event, non-JSON stdout lines) from a headless CLI stdout payload.
  */
 export function extractPushResult(stdout, outputFormat = '', outputFile = '') {
   const fileText = readNonEmptyOutputFile(outputFile);
   const trimmed = String(stdout || '').trim();
-  if (!trimmed) return { replyText: fileText, sessionId: '', error: '' };
+  const baseEmpty = {
+    replyText: fileText,
+    sessionId: '',
+    error: '',
+    agentMessages: fileText ? [fileText] : [],
+    nonJsonLines: [],
+    lastEvent: '',
+  };
+  if (!trimmed) return baseEmpty;
 
   if (outputFormat === 'json' || outputFormat === 'jsonl' || trimmed.startsWith('{')) {
     const obj = tryParseJsonObject(trimmed);
@@ -120,10 +289,16 @@ export function extractPushResult(stdout, outputFormat = '', outputFile = '') {
           (typeof obj.subtype === 'string' && obj.subtype.trim()) ||
           'runtime returned is_error=true';
       }
+      const extractedText = fileText || extractTextField(obj);
+      const msgs = [];
+      if (extractedText) msgs.push(extractedText);
       return {
-        replyText: fileText || extractTextField(obj),
+        replyText: extractedText,
         sessionId: extractSessionId(obj),
         error,
+        agentMessages: msgs,
+        nonJsonLines: [],
+        lastEvent: typeof obj.type === 'string' ? obj.type : '',
       };
     }
 
@@ -132,13 +307,37 @@ export function extractPushResult(stdout, outputFormat = '', outputFile = '') {
     let replyText = '';
     let error = '';
     let parsedAny = false;
+    let lastEvent = '';
+    const agentMessages = [];
+    const nonJsonLines = [];
+
+    const pushMsg = (txt) => {
+      const clean = String(txt || '').trim();
+      if (!clean) return;
+      if (agentMessages[agentMessages.length - 1] !== clean) {
+        agentMessages.push(clean);
+      }
+    };
 
     for (const rawLine of lines) {
       const line = rawLine.trim();
-      if (!line.startsWith('{')) continue;
+      if (!line) continue;
+      if (!line.startsWith('{')) {
+        nonJsonLines.push(line);
+        continue;
+      }
       const item = tryParseJsonObject(line);
-      if (!item) continue;
+      if (!item) {
+        // Skip truncated JSONL lines written mid-flush during SIGTERM/SIGKILL
+        if (!line.startsWith('{"')) nonJsonLines.push(line);
+        continue;
+      }
       parsedAny = true;
+
+      if (typeof item.type === 'string' && item.type) {
+        const subType = typeof item.item?.type === 'string' && item.item.type ? `(${item.item.type})` : '';
+        lastEvent = `${item.type}${subType}`;
+      }
 
       if (item.type === 'thread.started' && typeof item.thread_id === 'string' && item.thread_id.trim()) {
         sessionId = item.thread_id.trim();
@@ -147,11 +346,20 @@ export function extractPushResult(stdout, outputFormat = '', outputFile = '') {
         if (sid) sessionId = sid;
       }
 
-      if (item.type === 'item.completed' && item.item?.type === 'agent_message' && typeof item.item.text === 'string' && item.item.text.trim()) {
+      if (
+        (item.type === 'item.completed' || item.type === 'item.updated') &&
+        item.item?.type === 'agent_message' &&
+        typeof item.item.text === 'string' &&
+        item.item.text.trim()
+      ) {
         replyText = item.item.text.trim();
+        pushMsg(replyText);
       } else {
         const txt = extractTextField(item);
-        if (txt) replyText = txt;
+        if (txt) {
+          replyText = txt;
+          pushMsg(txt);
+        }
       }
 
       if (item.type === 'error') {
@@ -176,16 +384,102 @@ export function extractPushResult(stdout, outputFormat = '', outputFile = '') {
       }
     }
 
+    if (fileText) pushMsg(fileText);
+
     if (parsedAny) {
       return {
         replyText: fileText || replyText,
         sessionId,
         error,
+        agentMessages,
+        nonJsonLines,
+        lastEvent,
       };
     }
   }
 
-  return { replyText: fileText || trimmed, sessionId: '', error: '' };
+  const plainLines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return {
+    replyText: fileText || trimmed,
+    sessionId: '',
+    error: '',
+    agentMessages: fileText ? [fileText] : [],
+    nonJsonLines: plainLines,
+    lastEvent: '',
+  };
+}
+
+export async function buildPushDiagnostics({
+  durationMs,
+  timedOut = false,
+  code = 1,
+  parsed = null,
+  stderr = '',
+  cwd = '',
+  primaryError = '',
+  maxChars = 480,
+} = {}) {
+  const metaParts = [];
+  if (Number.isFinite(durationMs)) metaParts.push(`elapsed=${Math.max(0, Math.round(durationMs))}ms`);
+  if (!timedOut && Number.isInteger(code)) metaParts.push(`exit=${code}`);
+  if (parsed?.sessionId) metaParts.push(`session=${parsed.sessionId}`);
+
+  const gitHint = await probeGitDirtySummary(cwd);
+  if (gitHint) metaParts.push(gitHint);
+
+  const rawMsgs = Array.isArray(parsed?.agentMessages) ? parsed.agentMessages : [];
+  const msgs = rawMsgs.filter((m) => m && (!primaryError || m !== primaryError));
+  if (msgs.length === 0 && parsed?.lastEvent) {
+    metaParts.push(`last_event=${parsed.lastEvent}`);
+  }
+
+  const metaLine = metaParts.join(' ');
+  const remaining = maxChars - metaLine.length - 1;
+  if (remaining < 24) {
+    return compactClip(metaLine, maxChars);
+  }
+
+  let activityLine = '';
+  if (msgs.length > 0) {
+    const recent = msgs.slice(-2);
+    if (recent.length === 1) {
+      const label = 'last_msg: ';
+      activityLine = `${label}${compactClip(recent[0], remaining - label.length)}`;
+    } else {
+      const label = 'last_msgs: ';
+      const innerBudget = remaining - label.length - 3; // " | "
+      if (innerBudget >= 32) {
+        const b1 = Math.max(16, Math.floor(innerBudget * 0.4));
+        const b2 = Math.max(16, innerBudget - b1);
+        activityLine = `${label}${compactClip(recent[0], b1)} | ${compactClip(recent[1], b2)}`;
+      } else {
+        activityLine = `last_msg: ${compactClip(recent[1], remaining - 10)}`;
+      }
+    }
+  } else {
+    const cleanStderr = String(stderr || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !CLI_ERR_NOISE_RE.test(l));
+    const cleanStdout = Array.isArray(parsed?.nonJsonLines)
+      ? parsed.nonJsonLines.filter((l) => l && !CLI_ERR_NOISE_RE.test(l))
+      : [];
+    const mergedTail = [];
+    for (const line of [...cleanStderr, ...cleanStdout]) {
+      if (primaryError && line === primaryError) continue;
+      if (mergedTail[mergedTail.length - 1] !== line) mergedTail.push(line);
+    }
+    const tailText = mergedTail.slice(-3).join(' | ');
+    if (tailText) {
+      const label = 'tail: ';
+      activityLine = `${label}${compactClip(tailText, remaining - label.length)}`;
+    }
+  }
+
+  return activityLine ? `${metaLine}\n${activityLine}` : metaLine;
 }
 
 function buildSystemPromptPrefix(agentCfg) {
@@ -441,10 +735,8 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
 
           const finishedAt = Date.now();
           const durationMs = finishedAt - startedAt;
-          const parsed =
-            res.code === 0 && !res.timedOut
-              ? extractPushResult(res.stdout, spec.outputFormat || agentCfg?.runtime_options?.output_format, spec.outputFile)
-              : { replyText: '', sessionId: '', error: '' };
+          const outputFormat = spec.outputFormat || agentCfg?.runtime_options?.output_format;
+          const parsed = extractPushResult(res.stdout, outputFormat, spec.outputFile);
           const ok = res.code === 0 && !res.timedOut && !parsed.error;
           const errMsg = ok
             ? ''
@@ -454,9 +746,13 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
                 ? parsed.error.slice(0, 200)
                 : summarizeProcessError(res.stderr, res.stdout, res.code);
           const isEphemeral = spec.ephemeral === true;
-          const nextSessionId = isEphemeral ? (prev.session_id || '') : (parsed.sessionId || prev.session_id || '');
+          const nextSessionId = isEphemeral
+            ? (prev.session_id || '')
+            : ok
+              ? (parsed.sessionId || prev.session_id || '')
+              : (prev.session_id || '');
           let nextThreadSessions = prev.thread_sessions && typeof prev.thread_sessions === 'object' ? { ...prev.thread_sessions } : undefined;
-          if (!isEphemeral && parsed.sessionId && lastThreadId) {
+          if (ok && !isEphemeral && parsed.sessionId && lastThreadId) {
             nextThreadSessions = { ...(nextThreadSessions || {}) };
             nextThreadSessions[lastThreadId] = {
               session_id: parsed.sessionId,
@@ -512,7 +808,20 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
               }
             }
           } else {
-            store.log(`PUSH_ERROR agent=${agentId} runtime=${this.name} code=${res.code} dur=${durationMs}ms err=${errMsg}`);
+            const diagnostics = await buildPushDiagnostics({
+              durationMs,
+              timedOut: Boolean(res.timedOut),
+              code: Number.isInteger(res.code) ? res.code : 1,
+              parsed,
+              stderr: res.stderr,
+              cwd: spec.cwd || agentCfg?.runtime_options?.cwd || '',
+              primaryError: errMsg,
+            });
+            store.log(
+              `PUSH_ERROR agent=${agentId} runtime=${this.name} code=${res.code} dur=${durationMs}ms err=${errMsg}${
+                diagnostics ? ` diag=${diagnostics.replace(/\s+/g, ' ').slice(0, 240)}` : ''
+              }`
+            );
             if (agentCfg?.runtime_options?.auto_reply === true && typeof effectiveOnError === 'function') {
               try {
                 await effectiveOnError({
@@ -520,6 +829,9 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
                   agentCfg,
                   items,
                   error: errMsg,
+                  diagnostics,
+                  durationMs,
+                  sessionId: parsed.sessionId || '',
                   code: Number.isInteger(res.code) ? res.code : 1,
                   timedOut: Boolean(res.timedOut),
                   store,
@@ -529,12 +841,13 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
               }
             }
             if (throwOnError) {
-              throw new Error(`${this.name} failed (${errMsg})`);
+              throw new Error(`${this.name} failed (${errMsg})${diagnostics ? `\n${diagnostics}` : ''}`);
             }
           }
         } catch (err) {
           if (!recordedResult) {
             const finishedAt = Date.now();
+            const durationMs = finishedAt - startedAt;
             const curPrev = store.readListenerState(agentId) || prev;
             const errMsg = String(err?.message || err).slice(0, 200);
             store.writeListenerState(agentId, {
@@ -543,7 +856,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
               runtime: this.name,
               running_pid: 0,
               last_run_at: finishedAt,
-              last_duration_ms: finishedAt - startedAt,
+              last_duration_ms: durationMs,
               last_exit_code: 1,
               runs_total: Number(curPrev.runs_total || 0) + 1,
               consecutive_failures: Number(curPrev.consecutive_failures || 0) + 1,
@@ -560,6 +873,9 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
                   agentCfg,
                   items,
                   error: errMsg,
+                  diagnostics: `elapsed=${Math.max(0, durationMs)}ms`,
+                  durationMs,
+                  sessionId: '',
                   code: 1,
                   timedOut: false,
                   store,

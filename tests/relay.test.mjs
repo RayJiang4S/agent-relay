@@ -4000,3 +4000,322 @@ console.log("Error: 'grok usage' can't show your plan's usage here yet. Run /usa
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('PushRuntimeAdapter and daemon [PUSH_ERROR] include compact timeout diagnostics (elapsed, session, git, agent_message) within 600 chars', async () => {
+  const { execFileSync: runSync } = await import('node:child_process');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-timeout-diag-'));
+  let daemonChild = null;
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const repoDir = path.join(tmp, 'repo');
+    const cfgPath = path.join(tmp, 'config.json');
+    const mockBin = path.join(tmp, 'slow-codex.mjs');
+    const cli = path.resolve('bin/agent-relay.mjs');
+    fs.mkdirSync(repoDir, { recursive: true });
+    runSync('git', ['init', '-q'], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, 'blueprint.md'), '# partial blueprint\n');
+    fs.writeFileSync(path.join(repoDir, 'arch-data.json'), '{"ok":true}\n');
+
+    fs.writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'th-timeout-99' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Generated blueprint.md and arch-data.json, starting final synthesis.' } }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Formatting final architectural summary table now.' } }));
+setTimeout(() => {}, 10000);
+`,
+      { mode: 0o755 }
+    );
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        defaults: { max_hops: 3 },
+        agents: {
+          chief: { name: 'Chief', runtime: 'wait-queue' },
+          worker: {
+            name: 'Slow Codex',
+            runtime: 'codex-exec',
+            runtime_options: {
+              command: mockBin,
+              cwd: repoDir,
+              sandbox: 'read-only',
+              timeout_ms: 1000,
+              auto_reply: true,
+              debounce_ms: 10,
+            },
+          },
+        },
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+
+    daemonChild = spawn(process.execPath, [cli, 'daemon', '--quiet', '--config', cfgPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    await pollUntil(() => store.getDaemonStatus().alive);
+
+    await new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'worker', '--kind', 'request', '--thread', 'diag-th-1', '--body', 'Run inventory'],
+        { encoding: 'utf8' },
+        (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve(stdout))
+      );
+    });
+
+    const errReplies = await pollUntil(() => (store.peekCount('chief') > 0 ? store.drain('chief') : null));
+    assert.equal(errReplies.length, 1);
+    const msg = errReplies[0].content;
+    assert.ok(msg.length <= 600, `expected <= 600 chars, got ${msg.length}: ${msg}`);
+    assert.match(msg, /^\[PUSH_ERROR agent=worker\] timeout\(1000ms\)/);
+    assert.match(msg, /elapsed=\d+ms/);
+    assert.match(msg, /session=th-timeout-99/);
+    assert.match(msg, /git=2 changed/);
+    assert.match(msg, /Generated blueprint\.md/);
+    assert.match(msg, /Formatting final architectural summary table now\./);
+
+    const st = store.readListenerState('worker');
+    assert.equal(st.last_error, 'timeout(1000ms)');
+    assert.equal(st.consecutive_failures, 1);
+
+    const { buildPushDiagnostics, formatPushErrorBody } = await import('../src/adapters/runtime/push-runner.mjs');
+    const hugeBody = formatPushErrorBody(
+      'worker',
+      'timeout(600000ms)',
+      `elapsed=600001ms session=sess-huge\nlast_msg: ${'x'.repeat(900)}`
+    );
+    assert.ok(hugeBody.length <= 600, `expected <= 600 chars, got ${hugeBody.length}`);
+    assert.match(hugeBody, /elapsed=600001ms/);
+
+    const nonJsonDiag = await buildPushDiagnostics({
+      durationMs: 1200,
+      timedOut: false,
+      code: 2,
+      parsed: {
+        sessionId: 'agy-sess-7',
+        agentMessages: ['primary crash line'],
+        nonJsonLines: ['step 3 scanning dependencies', 'network ETIMEDOUT'],
+        lastEvent: '',
+      },
+      stderr: 'primary crash line\nstack frame 1',
+      cwd: tmp,
+      primaryError: 'primary crash line',
+    });
+    assert.match(nonJsonDiag, /elapsed=1200ms exit=2 session=agy-sess-7/);
+    assert.match(nonJsonDiag, /tail:.*stack frame 1.*network ETIMEDOUT/);
+  } finally {
+    if (daemonChild && daemonChild.exitCode === null) {
+      daemonChild.kill('SIGTERM');
+      await new Promise((r) => daemonChild.once('exit', r));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('send repeatable --add-dir passes through to codex-exec and grok-cli strictly inside allowed_cwds and adjusts codex resume', async () => {
+  const { CodexExecRuntimeAdapter, resolveCodexExecOverrides } = await import('../src/adapters/runtime/codex-exec.mjs');
+  const { GrokCliRuntimeAdapter, resolveGrokCliOverrides } = await import('../src/adapters/runtime/grok-cli.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-add-dir-'));
+  let daemonChild = null;
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const repoDir = path.join(tmp, 'repo');
+    const scratchRoot = path.join(tmp, 'scratch');
+    const scratchA = path.join(scratchRoot, 'run-1', 'sub');
+    const scratchB = path.join(scratchRoot, 'run-2');
+    const evilSibling = path.join(tmp, 'scratch-evil');
+    const symlinkEscape = path.join(repoDir, 'escape-link');
+    const cfgPath = path.join(tmp, 'config.json');
+    const captureLog = path.join(tmp, 'captures.jsonl');
+    const mockCodex = path.join(tmp, 'mock-codex.mjs');
+    const mockGrok = path.join(tmp, 'mock-grok.mjs');
+    const cli = path.resolve('bin/agent-relay.mjs');
+
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.mkdirSync(scratchRoot, { recursive: true });
+    fs.mkdirSync(scratchB, { recursive: true });
+    fs.mkdirSync(evilSibling, { recursive: true });
+    fs.symlinkSync(evilSibling, symlinkEscape);
+
+    fs.writeFileSync(
+      mockCodex,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const argv = process.argv.slice(2);
+const oIdx = argv.indexOf('-o');
+if (oIdx >= 0) fs.writeFileSync(argv[oIdx + 1], 'codex ok');
+fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify({ bin: 'codex', argv }) + '\\n');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'cdx-sess-1' }));
+`,
+      { mode: 0o755 }
+    );
+    fs.writeFileSync(
+      mockGrok,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const argv = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify({ bin: 'grok', argv }) + '\\n');
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'grok ok', session_id: 'grok-sess-1' }));
+`,
+      { mode: 0o755 }
+    );
+
+    const codexCfg = {
+      name: 'Codex AddDir',
+      runtime: 'codex-exec',
+      runtime_options: {
+        command: mockCodex,
+        cwd: repoDir,
+        allowed_cwds: [repoDir, scratchRoot],
+        sandbox: 'workspace-write',
+        auto_reply: true,
+        debounce_ms: 10,
+      },
+    };
+    const grokCfg = {
+      name: 'Grok AddDir',
+      runtime: 'grok-cli',
+      runtime_options: {
+        command: mockGrok,
+        cwd: repoDir,
+        allowed_cwds: [repoDir, scratchRoot],
+        sandbox: 'enabled',
+        auto_reply: true,
+        debounce_ms: 10,
+      },
+    };
+
+    assert.throws(
+      () => resolveCodexExecOverrides(codexCfg, [{ meta: { runtime_overrides: { add_dirs: [evilSibling] } } }]),
+      /add_dir .*not permitted by allowed_cwds/
+    );
+    assert.throws(
+      () => resolveGrokCliOverrides(grokCfg, [{ meta: { runtime_overrides: { add_dirs: [evilSibling] } } }]),
+      /add_dir .*not permitted by allowed_cwds/
+    );
+    assert.throws(
+      () => resolveCodexExecOverrides(codexCfg, [{ meta: { runtime_overrides: { add_dirs: [symlinkEscape] } } }]),
+      /add_dir .*not permitted by allowed_cwds/
+    );
+    assert.throws(
+      () => resolveGrokCliOverrides(grokCfg, [{ meta: { runtime_overrides: { add_dirs: [symlinkEscape] } } }]),
+      /add_dir .*not permitted by allowed_cwds/
+    );
+    assert.throws(
+      () => resolveCodexExecOverrides(codexCfg, [{ meta: { runtime_overrides: { add_dirs: [''] } } }]),
+      /empty add_dir/
+    );
+
+    const codexAdapter = new CodexExecRuntimeAdapter();
+    const specNewDir = await codexAdapter.buildCommand({
+      agentId: 'codex-worker',
+      agentCfg: codexCfg,
+      prompt: 'hi',
+      items: [{ thread_id: 'th-1', meta: { runtime_overrides: { add_dirs: [scratchB] } } }],
+      prevState: {
+        thread_sessions: {
+          'th-1': { session_id: 'old-sess', cwd: fs.realpathSync(repoDir), sandbox: 'workspace-write', add_dirs: [] },
+        },
+      },
+    });
+    specNewDir.cleanup();
+    assert.equal(specNewDir.args[0], 'exec');
+    assert.notEqual(specNewDir.args[1], 'resume');
+    assert.ok(specNewDir.args.includes(fs.realpathSync(scratchB)));
+
+    const grokAdapter = new GrokCliRuntimeAdapter();
+    const grokResumeSpec = await grokAdapter.buildCommand({
+      agentId: 'grok-worker',
+      agentCfg: grokCfg,
+      prompt: 'hi',
+      items: [{ thread_id: 'th-g', meta: { runtime_overrides: { add_dirs: [scratchA, scratchB] } } }],
+      prevState: {
+        thread_sessions: {
+          'th-g': { session_id: 'grok-old', cwd: fs.realpathSync(repoDir), sandbox: 'enabled' },
+        },
+      },
+    });
+    grokResumeSpec.cleanup();
+    assert.equal(grokResumeSpec.args[grokResumeSpec.args.indexOf('-r') + 1], 'grok-old');
+    const grokAddVals = grokResumeSpec.args.flatMap((v, idx, arr) => (v === '--add-dir' ? [arr[idx + 1]] : []));
+    assert.deepEqual(grokAddVals, [
+      path.join(fs.realpathSync(scratchRoot), 'run-1', 'sub'),
+      fs.realpathSync(scratchB),
+    ]);
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        defaults: { max_hops: 3 },
+        agents: {
+          chief: { name: 'Chief', runtime: 'wait-queue' },
+          'codex-worker': codexCfg,
+          'grok-worker': grokCfg,
+        },
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+
+    daemonChild = spawn(process.execPath, [cli, 'daemon', '--quiet', '--config', cfgPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    await pollUntil(() => store.getDaemonStatus().alive);
+
+    for (const target of ['codex-worker', 'grok-worker']) {
+      await new Promise((resolve, reject) => {
+        execFile(
+          process.execPath,
+          [
+            cli,
+            'send',
+            '--config',
+            cfgPath,
+            '--from',
+            'chief',
+            '--to',
+            target,
+            '--kind',
+            'request',
+            '--thread',
+            `adddir-${target}`,
+            '--add-dir',
+            scratchA,
+            '--add-dir',
+            scratchB,
+            '--body',
+            'Write scratch artifacts',
+          ],
+          { encoding: 'utf8' },
+          (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve(stdout))
+        );
+      });
+    }
+
+    const replies = await pollUntil(() => {
+      const drained = store.peekCount('chief') >= 2 ? store.drain('chief') : null;
+      return drained && drained.length >= 2 ? drained : null;
+    });
+    assert.equal(replies.length, 2);
+
+    const captured = fs.readFileSync(captureLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const expectedA = path.join(fs.realpathSync(scratchRoot), 'run-1', 'sub');
+    const expectedB = fs.realpathSync(scratchB);
+    for (const row of captured) {
+      const addDirs = row.argv.flatMap((v, i, arr) => (v === '--add-dir' ? [arr[i + 1]] : []));
+      assert.deepEqual(addDirs, [expectedA, expectedB]);
+    }
+  } finally {
+    if (daemonChild && daemonChild.exitCode === null) {
+      daemonChild.kill('SIGTERM');
+      await new Promise((r) => daemonChild.once('exit', r));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

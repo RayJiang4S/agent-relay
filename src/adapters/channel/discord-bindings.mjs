@@ -1,0 +1,109 @@
+import { resolveSecret } from '../../core/secrets.mjs';
+
+export async function cleanupThreadState({ store, threadId, reason = 'thread_closed' } = {}) {
+  const tid = String(threadId || '').trim();
+  if (!tid || !store) return { unboundAgents: [], prunedSessions: [] };
+  const unbound =
+    typeof store.removeDynamicBindings === 'function'
+      ? await store.removeDynamicBindings({ channelId: tid })
+      : { removed: [] };
+  const unboundAgents = unbound.removed.map((r) => r.agent);
+  const prunedSessions =
+    typeof store.pruneThreadSessions === 'function'
+      ? store.pruneThreadSessions({ threadId: tid })
+      : [];
+  if (unboundAgents.length > 0 || prunedSessions.length > 0) {
+    store.log?.(
+      `DISCORD_THREAD_CLEANUP reason=${reason} thread_id=${tid} unbound=[${unboundAgents.join(',')}] pruned_sessions=[${prunedSessions.join(',')}]`
+    );
+  }
+  return { unboundAgents, prunedSessions };
+}
+
+/**
+ * Resolve inbound bindings for a channel or thread, prioritizing explicit static/dynamic
+ * bindings and falling back to parent bindings marked `inherit_parent_threads: true`.
+ */
+export function matchDiscordInboundBindings({
+  channelId,
+  tokenRefs,
+  allLiveBindings,
+  threadParentCache = null,
+}) {
+  const cid = String(channelId || '');
+  const direct = allLiveBindings.filter(
+    (b) => b && b.enabled !== false && String(b.channel_id) === cid && tokenRefs.has(b.bot_token_ref)
+  );
+  if (direct.length > 0) {
+    return direct.map((binding) => ({
+      binding,
+      inheritedFromParent: false,
+      parentChannelId: binding.parent_channel_id ? String(binding.parent_channel_id) : (threadParentCache?.get(cid)?.parentId || ''),
+    }));
+  }
+
+  const cachedThread = threadParentCache?.get(cid);
+  if (!cachedThread?.parentId) return [];
+  const pid = String(cachedThread.parentId);
+  return allLiveBindings
+    .filter(
+      (b) =>
+        b &&
+        b.enabled !== false &&
+        b.inherit_parent_threads === true &&
+        String(b.channel_id) === pid &&
+        tokenRefs.has(b.bot_token_ref)
+    )
+    .map((binding) => ({
+      binding,
+      inheritedFromParent: true,
+      parentChannelId: pid,
+    }));
+}
+
+export function resolveAllDiscordBindings(config, store = null) {
+  const staticBindings = Array.isArray(config?.channels?.discord?.bindings) ? config.channels.discord.bindings : [];
+  const dynamicBindings = store && typeof store.readDynamicBindings === 'function' ? store.readDynamicBindings() : [];
+  return [...staticBindings, ...dynamicBindings];
+}
+
+export function resolveDiscordBinding(config, agent, channelId = '', store = null) {
+  const bindings = resolveAllDiscordBindings(config, store);
+  if (channelId) {
+    const byChannel = bindings.find(
+      (b) => String(b.channel_id) === String(channelId) && (!agent || String(b.agent) === String(agent))
+    );
+    if (byChannel) return byChannel;
+    const anyByChannel = bindings.find((b) => String(b.channel_id) === String(channelId));
+    if (anyByChannel) return anyByChannel;
+  }
+  return bindings.find((b) => b && b.enabled !== false && String(b.agent) === String(agent))
+    || bindings.find((b) => String(b.agent) === String(agent))
+    || null;
+}
+
+export function resolveBotToken(config, { tokenRef = '', agent = '' } = {}) {
+  if (tokenRef) return resolveSecret(tokenRef);
+  const binding = resolveDiscordBinding(config, agent, '');
+  const ref = binding?.bot_token_ref || config?.channels?.discord?.bot_token_ref || '';
+  if (!ref) {
+    throw new Error('No Discord bot token configured (pass --token-ref or configure channels.discord.bindings)');
+  }
+  return resolveSecret(ref);
+}
+
+export function groupBindingsByToken(bindings, secretResolver = resolveSecret) {
+  const byToken = new Map();
+  for (const b of Array.isArray(bindings) ? bindings : []) {
+    if (!b || b.enabled === false) continue;
+    const token = secretResolver(b.bot_token_ref);
+    let group = byToken.get(token);
+    if (!group) {
+      group = { token, tokenRefs: new Set(), bindings: [] };
+      byToken.set(token, group);
+    }
+    group.tokenRefs.add(b.bot_token_ref);
+    group.bindings.push(b);
+  }
+  return [...byToken.values()];
+}

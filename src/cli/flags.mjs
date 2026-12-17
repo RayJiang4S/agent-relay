@@ -1,0 +1,147 @@
+import fs from 'node:fs';
+import { expandPath } from '../core/config.mjs';
+import { RelayStateStore } from '../core/state.mjs';
+
+export const BOOLEAN_FLAGS = new Set([
+  'empty',
+  'force',
+  'json',
+  'replace',
+  'quiet',
+  'embed',
+  'private',
+  'stdin',
+  'voice',
+  'with-text',
+  'async',
+  'worktree',
+  'ephemeral',
+  'lock',
+  'unbind',
+  'keep-binding',
+  'clear',
+  'help',
+]);
+
+export class FlagParseError extends Error {
+  constructor(message) {
+    super(message);
+    this.code = 'ERR_FLAG_PARSE';
+  }
+}
+
+function setFlagValue(flags, key, val) {
+  if (flags[key] !== undefined) {
+    flags[key] = Array.isArray(flags[key]) ? [...flags[key], val] : [flags[key], val];
+  } else {
+    flags[key] = val;
+  }
+}
+
+export function parseFlags(argv) {
+  const flags = {};
+  const positionals = [];
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (tok === '--') {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (tok === '-h' || tok === '--help') {
+      flags.help = true;
+      continue;
+    }
+    if (tok.startsWith('--') && tok.length > 2) {
+      const eqIdx = tok.indexOf('=');
+      if (eqIdx > 2) {
+        const key = tok.slice(2, eqIdx);
+        const rawVal = tok.slice(eqIdx + 1);
+        if (BOOLEAN_FLAGS.has(key)) {
+          if (rawVal === 'true' || rawVal === '1') {
+            flags[key] = true;
+          } else if (rawVal === 'false' || rawVal === '0') {
+            flags[key] = false;
+          } else {
+            throw new FlagParseError(`invalid boolean value for --${key}: ${rawVal}`);
+          }
+        } else {
+          setFlagValue(flags, key, rawVal);
+        }
+        continue;
+      }
+      const key = tok.slice(2);
+      if (BOOLEAN_FLAGS.has(key)) {
+        flags[key] = true;
+      } else {
+        if (i + 1 >= argv.length) {
+          throw new FlagParseError(`missing value for --${key}`);
+        }
+        setFlagValue(flags, key, argv[++i]);
+      }
+    } else {
+      positionals.push(tok);
+    }
+  }
+  return { flags, positionals };
+}
+
+export function collectListFlag(flags, ...keys) {
+  const out = [];
+  for (const key of keys) {
+    const raw = flags[key];
+    if (raw === undefined) continue;
+    const arr = Array.isArray(raw) ? raw : [raw];
+    for (const item of arr) {
+      for (const part of String(item).split(',')) {
+        const trimmed = part.trim();
+        if (trimmed) out.push(trimmed);
+      }
+    }
+  }
+  return out;
+}
+
+export function resolveBodyInput(flags) {
+  if (flags.stdin || flags['body-file'] === '-' || flags.body === '-') {
+    return fs.readFileSync(0, 'utf8');
+  }
+  if (flags['body-file']) {
+    return fs.readFileSync(expandPath(String(flags['body-file'])), 'utf8');
+  }
+  if (Array.isArray(flags.body)) {
+    return String(flags.body[flags.body.length - 1] || '');
+  }
+  return String(flags.body || '');
+}
+
+export function makeStore(config, opts = {}) {
+  return new RelayStateStore({
+    stateDir: config.state_dir,
+    attachmentDir: config.attachment_dir,
+    attachmentRetentionDays: config.defaults.attachment_retention_days,
+    quietStdout: Boolean(opts.quietStdout),
+  });
+}
+
+export function usage() {
+  console.log(`agent-relay — Zero-dependency live-session relay bus
+
+Usage:
+  agent-relay init [--empty] [--force] [--config <path>]
+  agent-relay install-skill [--target antigravity|agents|codex] [--dir <path>] [--force]
+  agent-relay status [--json] [--config <path>]
+  agent-relay stats [--days <n>] [--stale-thread-days <n>] [--json] [--config <path>]
+  agent-relay doctor [--json] [--config <path>]
+  agent-relay quota [--json] [--engine agy,codex,grok] [--timeout-ms <ms>] [--config <path>]  (alias: usage)
+  agent-relay directory [query] [--config <path>]
+  agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-queue|codex-exec] [--link "<uri>"] [--conversation-id "<id>"]
+  agent-relay unregister --id <id> [--config <path>]
+  agent-relay daemon [--replace] [--quiet] [--config <path>]
+  agent-relay wait <agent_id> [--replace] [--config <path>]
+  agent-relay send --from <agent> --to <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]
+  agent-relay reply --channel discord --agent <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
+  agent-relay test-push <agent_id> [--body "<text>"] [--voice-file <path>] [--json] [--config <path>]
+  agent-relay discord <guilds|channels|create-channel|grant-channel|create-thread|archive-thread|sync-commands> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--channel-id <id>] [--thread-id <id>] [--bind <agent>] [--starter "<msg>"] [--from-message <id>] [--auto-archive-minutes 60|1440|4320|10080] [--summary "<msg>"] [--lock] [--unbind|--keep-binding] [--commands quota,status] [--clear] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--topic "<text>"] [--json]
+  agent-relay format-stdin
+`);
+}

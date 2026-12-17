@@ -1,0 +1,1170 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  buildPrivateChannelOverwrites,
+  computeChannelPermissions,
+  DISCORD_PERM_ADMIN,
+  DISCORD_PERM_MEMBER_DEFAULT,
+  DISCORD_PERM_SEND_VOICE,
+  DISCORD_PERM_VIEW_CHANNEL,
+  DiscordChannelAdapter,
+  extractReplyContext,
+  groupBindingsByToken,
+  missingChannelPermissions,
+  resolveMentionUserIds,
+  splitPlainChunks,
+} from '../src/adapters/channel/discord.mjs';
+import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
+import { createChannelAdapter, hasChannelAdapter, listChannelAdapters } from '../src/adapters/channel/registry.mjs';
+import { getRuntimeAdapter, listRuntimeAdapters } from '../src/adapters/runtime/registry.mjs';
+import { extractPushResult } from '../src/adapters/runtime/push-runner.mjs';
+import {
+  computeDiscordWaveform,
+  probeDurationSeconds,
+  sanitizeTextForSpeech,
+  transcodeToDiscordOpus,
+} from '../src/adapters/voice/audio-utils.mjs';
+import { DualTierVoiceRouter, resolveEffectiveVoiceConfig } from '../src/adapters/voice/router.mjs';
+import { loadConfig } from '../src/core/config.mjs';
+import { createEnvelope, formatInboundBatch } from '../src/core/envelope.mjs';
+import {
+  authorizeHumanSender,
+  authorizePeerSend,
+  isVoiceMessage,
+  shouldAcceptChannelMessage,
+} from '../src/core/policy.mjs';
+import { resolveSecret } from '../src/core/secrets.mjs';
+import { RelayStateStore } from '../src/core/state.mjs';
+import { ListenerDropWatchdog, runNotifyCommand } from '../src/core/watchdog.mjs';
+import { pollUntil } from './helpers.mjs';
+
+test('plain message chunking and cross-platform secret resolution', () => {
+  const big = Array.from({ length: 12 }, (_, i) => `Section ${i}: ` + 'x'.repeat(300)).join('\n\n');
+  const chunks = splitPlainChunks(big, 1900);
+  assert.ok(chunks.length >= 2);
+  for (const c of chunks) assert.ok(c.length <= 1900);
+
+  process.env.__AGENT_RELAY_TEST_SECRET = 'demo-token-123';
+  assert.equal(resolveSecret('env:__AGENT_RELAY_TEST_SECRET'), 'demo-token-123');
+  delete process.env.__AGENT_RELAY_TEST_SECRET;
+
+  const tmpFile = path.join(os.tmpdir(), `agent-relay-sec-${process.pid}.txt`);
+  fs.writeFileSync(tmpFile, 'file-token-456\n', { mode: 0o600 });
+  try {
+    assert.equal(resolveSecret(`file:${tmpFile}`), 'file-token-456');
+  } finally {
+    fs.unlinkSync(tmpFile);
+  }
+});
+
+test('discord extractReplyContext and envelope reply_ctx format compactly', () => {
+  const ctx = extractReplyContext({
+    referenced_message: {
+      author: { global_name: 'Alice' },
+      content: 'Line 1 |\nLine 2   with extra spaces and a very long ending that should be truncated cleanly',
+    },
+  }, 40);
+  assert.match(ctx, /^Alice:"Line 1 Line 2.*…"$/);
+  assert.doesNotMatch(ctx, /\n|\|/);
+
+  const attCtx = extractReplyContext({
+    referenced_message: {
+      author: { username: 'Bob' },
+      content: '',
+      attachments: [{ filename: 'policy.pdf' }, { filename: 'chart.png' }],
+    },
+  });
+  assert.equal(attCtx, 'Bob:"[2 attachments]"');
+
+  const env = createEnvelope({
+    channel: 'discord:#shared',
+    source_type: 'human',
+    sender: { id: 'u1', name: 'Alice', role: 'partner' },
+    target: 'finance',
+    msg_id: 'm2',
+    reply_to: 'm1',
+    content: 'What is the waiting period?',
+    meta: { discord_channel_id: 'ch1', reply_to_ctx: attCtx },
+  });
+  const out = formatInboundBatch([env]);
+  assert.match(out, /reply_to=m1 \| reply_ctx=Bob:"\[2 attachments\]" \| ch_id=ch1/);
+
+  // Mention-only wrapper around an Embed card falls back to embeds[0].title / description
+  const mentionEmbedCtx = extractReplyContext({
+    referenced_message: {
+      author: { global_name: 'AlertBot' },
+      content: '<@123456> <@&999>',
+      embeds: [{ title: 'Daily Risk Report', description: '2 items pending\nextra detail' }],
+    },
+  });
+  assert.equal(mentionEmbedCtx, 'AlertBot:"Daily Risk Report — 2 items pending extra detail"');
+
+  const emptyContentEmbedCtx = extractReplyContext({
+    referenced_message: {
+      author: { username: 'Notifier' },
+      content: '',
+      embeds: [{ title: 'Alert Card' }],
+    },
+  });
+  assert.equal(emptyContentEmbedCtx, 'Notifier:"Alert Card"');
+
+  // Normal non-mention text still takes precedence over embed
+  const textWithEmbedCtx = extractReplyContext({
+    referenced_message: {
+      author: { username: 'Alice' },
+      content: 'Look at this link',
+      embeds: [{ title: 'Ignored Embed Title' }],
+    },
+  });
+  assert.equal(textWithEmbedCtx, 'Alice:"Look at this link"');
+});
+
+test('discord groupBindingsByToken pools multiple channels sharing a bot token into one connection', () => {
+  const bindings = [
+    { agent: 'main-agent', channel_id: 'c1', bot_token_ref: 'ref:botA', enabled: true },
+    { agent: 'sub-agent', channel_id: 'c2', bot_token_ref: 'ref:botA_alias', enabled: true },
+    { agent: 'disabled-agent', channel_id: 'c3', bot_token_ref: 'ref:botA', enabled: false },
+    { agent: 'other-agent', channel_id: 'c4', bot_token_ref: 'ref:botB', enabled: true },
+  ];
+  const resolver = (ref) => (ref.startsWith('ref:botA') ? 'TOKEN_A' : 'TOKEN_B');
+  const groups = groupBindingsByToken(bindings, resolver);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].token, 'TOKEN_A');
+  assert.equal(groups[0].bindings.length, 2);
+  assert.deepEqual(groups[0].bindings.map((b) => b.agent), ['main-agent', 'sub-agent']);
+  assert.equal(groups[0].tokenRefs.has('ref:botA'), true);
+  assert.equal(groups[0].tokenRefs.has('ref:botA_alias'), true);
+  assert.equal(groups[1].token, 'TOKEN_B');
+  assert.equal(groups[1].bindings.length, 1);
+});
+
+test('DiscordChannelAdapter.send() uploads multipart attachments, retries 429, and adds reactions against live HTTP server', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-http-e2e-'));
+  const attPath = path.join(tmp, 'report.txt');
+  fs.writeFileSync(attPath, 'HELLO_MULTIPART_ATTACHMENT_BODY\n');
+
+  let postAttempts = 0;
+  let capturedPostBody = '';
+  let capturedPostHeaders = null;
+  let capturedReactionUrl = '';
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks).toString('utf8');
+
+    if (req.method === 'POST' && req.url === '/channels/ch123/messages') {
+      postAttempts++;
+      if (postAttempts === 1) {
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '0.5' });
+        res.end(JSON.stringify({ message: 'rate limited', retry_after: 0.5 }));
+        return;
+      }
+      capturedPostBody = body;
+      capturedPostHeaders = req.headers;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'msg_999' }));
+      return;
+    }
+
+    if (req.method === 'PUT' && req.url?.startsWith('/channels/ch123/messages/m_orig/reactions/')) {
+      capturedReactionUrl = req.url;
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const apiBase = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    process.env.__AGENT_RELAY_HTTP_TOKEN = 'test-bot-token';
+    const adapter = new DiscordChannelAdapter();
+    const config = {
+      channels: {
+        discord: {
+          enabled: true,
+          bindings: [{ agent: 'alpha', channel_id: 'ch123', bot_token_ref: 'env:__AGENT_RELAY_HTTP_TOKEN', enabled: true }],
+        },
+      },
+    };
+    const result = await adapter.send({
+      config,
+      agent: 'alpha',
+      body: 'See attached report',
+      replyTo: 'm_orig',
+      react: '✅',
+      attachments: [attPath],
+      apiBase,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(postAttempts, 2);
+    assert.equal(result.msg_ids[0], 'msg_999');
+    assert.equal(result.reacted, '✅');
+    assert.equal(capturedPostHeaders.authorization, 'Bot test-bot-token');
+    assert.match(capturedPostHeaders['content-type'], /^multipart\/form-data/);
+    assert.match(capturedPostBody, /See attached report/);
+    assert.match(capturedPostBody, /"message_id":"m_orig"/);
+    assert.match(capturedPostBody, /report\.txt/);
+    assert.match(capturedPostBody, /HELLO_MULTIPART_ATTACHMENT_BODY/);
+    assert.match(capturedReactionUrl, /reactions\/%E2%9C%85\/@me$/);
+  } finally {
+    delete process.env.__AGENT_RELAY_HTTP_TOKEN;
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('buildPrivateChannelOverwrites deduplicates IDs and includes SEND_VOICE_MESSAGES permission bit', () => {
+  const overwrites = buildPrivateChannelOverwrites({
+    guildId: 'g1',
+    botUserId: 'bot_99',
+    allowUsers: ['u1', 'u2', 'u1', 'bot_99', ''],
+    allowRoles: ['g1', 'role_1', 'role_1'],
+  });
+
+  // 1 @everyone deny + 1 deduped role + 3 deduped users (u1, u2, bot_99)
+  assert.equal(overwrites.length, 5);
+  assert.deepEqual(overwrites[0], {
+    id: 'g1',
+    type: 0,
+    allow: '0',
+    deny: String(DISCORD_PERM_VIEW_CHANNEL),
+  });
+  const roleOw = overwrites.find((o) => o.type === 0 && o.id === 'role_1');
+  assert.ok(roleOw);
+  assert.equal(roleOw.allow, String(DISCORD_PERM_MEMBER_DEFAULT));
+
+  const botOw = overwrites.find((o) => o.type === 1 && o.id === 'bot_99');
+  assert.ok(botOw);
+  const allowBits = BigInt(botOw.allow);
+  assert.notEqual(allowBits & (1n << 10n), 0n); // VIEW_CHANNEL
+  assert.notEqual(allowBits & (1n << 11n), 0n); // SEND_MESSAGES
+  assert.notEqual(allowBits & (1n << 46n), 0n); // SEND_VOICE_MESSAGES (64-bit)
+});
+
+test('DiscordChannelAdapter createChannel resolves category by name, sets 64-bit private voice-enabled overwrites, enforces idempotency, and reports 403 clearly', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-discord-provision-'));
+  const prevToken = process.env.TEST_PROVISION_TOKEN;
+  process.env.TEST_PROVISION_TOKEN = 'mock-provision-token';
+
+  const channelsState = [
+    { id: 'cat_1', name: 'Shared Family', type: 4, position: 1, parent_id: null },
+    { id: 'ch_existing', name: 'general', type: 0, position: 0, parent_id: null },
+  ];
+  const requests = [];
+  let force403 = false;
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    const jsonBody = rawBody ? JSON.parse(rawBody) : null;
+    requests.push({ method: req.method, url: req.url, body: jsonBody });
+
+    if (req.url === '/users/@me' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'bot_99', username: 'relay-bot' }));
+      return;
+    }
+    if (req.url === '/users/@me/guilds' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 'g1', name: 'Test Guild' }]));
+      return;
+    }
+    if (req.url === '/guilds/g1/channels' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(channelsState));
+      return;
+    }
+    if (req.url === '/guilds/g1/channels' && req.method === 'POST') {
+      if (force403) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Missing Permissions', code: 50013 }));
+        return;
+      }
+      const created = {
+        id: `ch_${channelsState.length + 1}`,
+        name: jsonBody.name,
+        type: jsonBody.type,
+        parent_id: jsonBody.parent_id || null,
+        permission_overwrites: (jsonBody.permission_overwrites || []).filter((ow) => ow.id !== 'u_nonmember'),
+      };
+      channelsState.push(created);
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(created));
+      return;
+    }
+    if (req.url?.startsWith('/channels/') && req.url?.includes('/permissions/') && req.method === 'PUT') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const apiBase = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const adapter = new DiscordChannelAdapter();
+    const cfg = { users: {}, agents: {}, channels: { discord: { bindings: [] } } };
+
+    // 1. Create private channel resolving category case-insensitively
+    const first = await adapter.createChannel({
+      config: cfg,
+      tokenRef: 'env:TEST_PROVISION_TOKEN',
+      name: 'family-budget',
+      category: 'shared family',
+      isPrivate: true,
+      allowUsers: ['u1', 'u2'],
+      allowRoles: ['role_1'],
+      apiBase,
+    });
+    assert.equal(first.created, true);
+    assert.equal(first.guildId, 'g1');
+    assert.equal(first.channel.parent_id, 'cat_1');
+    assert.equal(first.overwrites.length, 5);
+    assert.notEqual(BigInt(first.overwrites.find((o) => o.id === 'u2').allow) & (1n << 46n), 0n);
+
+    // 2. Idempotent second call must not issue POST /guilds/g1/channels
+    const postsBefore = requests.filter((r) => r.method === 'POST').length;
+    const second = await adapter.createChannel({
+      config: cfg,
+      tokenRef: 'env:TEST_PROVISION_TOKEN',
+      name: 'family-budget',
+      category: 'Shared Family',
+      isPrivate: true,
+      allowUsers: ['u1'],
+      apiBase,
+    });
+    assert.equal(second.created, false);
+    assert.equal(second.channel.id, first.channel.id);
+    assert.equal(requests.filter((r) => r.method === 'POST').length, postsBefore);
+
+    // 3. Grant additional access via PUT /channels/:id/permissions/:target
+    const granted = await adapter.grantChannelAccess({
+      config: cfg,
+      tokenRef: 'env:TEST_PROVISION_TOKEN',
+      channelId: first.channel.id,
+      allowUsers: ['u3'],
+      apiBase,
+    });
+    assert.equal(granted.updated.length, 1);
+    assert.equal(requests.some((r) => r.method === 'PUT' && r.url === `/channels/${first.channel.id}/permissions/u3`), true);
+
+    // 4. End-to-end CLI smoke test without existing config.json + dropped-overwrite warning (async execFile so local HTTP server event loop runs)
+    const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+    const cliRun = await new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [
+          cliPath,
+          'discord',
+          'create-channel',
+          '--token-ref',
+          'env:TEST_PROVISION_TOKEN',
+          '--api-base',
+          apiBase,
+          '--category',
+          'shared family',
+          '--name',
+          'cli-private-room',
+          '--private',
+          '--allow-user',
+          'u1',
+          '--allow-user',
+          'u_nonmember',
+        ],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, AGENT_RELAY_CONFIG: path.join(tmp, 'missing-config.json') },
+        },
+        (err, stdout, stderr) => {
+          if (err) {
+            err.message += `\nstderr: ${stderr}`;
+            return reject(err);
+          }
+          resolve({ stdout, stderr });
+        }
+      );
+    });
+    assert.match(cliRun.stdout, /^created guild=g1 channel_id=ch_\d+ name=cli-private-room /);
+    assert.match(cliRun.stderr, /warning: Discord silently dropped permission overwrites for \[user:u_nonmember\]/);
+
+    // 5. 403 permission error surfaces actionable Manage Channels + Manage Permissions hint
+    force403 = true;
+    await assert.rejects(
+      adapter.createChannel({
+        config: cfg,
+        tokenRef: 'env:TEST_PROVISION_TOKEN',
+        name: 'blocked-room',
+        isPrivate: true,
+        allowUsers: ['u1'],
+        apiBase,
+      }),
+      /Manage Channels.*Manage Permissions/
+    );
+  } finally {
+    if (prevToken === undefined) delete process.env.TEST_PROVISION_TOKEN;
+    else process.env.TEST_PROVISION_TOKEN = prevToken;
+    server.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('DiscordChannelAdapter.send() enables replied_user ping by default, respects ping_on_reply=false, and formats proactive mentions for plain & embed messages', async () => {
+  const prevTok = process.env.TEST_BADGE_TOKEN;
+  process.env.TEST_BADGE_TOKEN = 'mock-badge-token';
+  const postedPayloads = [];
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks).toString('utf8');
+    if (req.url === '/channels/c_ping/messages' && req.method === 'POST') {
+      postedPayloads.push({ ch: 'c_ping', data: JSON.parse(body) });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: `m_${postedPayloads.length}` }));
+      return;
+    }
+    if (req.url === '/channels/c_quiet/messages' && req.method === 'POST') {
+      postedPayloads.push({ ch: 'c_quiet', data: JSON.parse(body) });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: `m_${postedPayloads.length}` }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const apiBase = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const adapter = new DiscordChannelAdapter();
+    const cfg = {
+      users: {
+        10001: { name: 'OwnerUser', role: 'owner', allowed_agents: ['*'] },
+        10002: { name: 'PartnerUser', role: 'partner', allowed_agents: ['shared'] },
+      },
+      channels: {
+        discord: {
+          bindings: [
+            {
+              agent: 'chief',
+              channel_id: 'c_ping',
+              bot_token_ref: 'env:TEST_BADGE_TOKEN',
+              default_mention_users: ['10001'],
+            },
+            {
+              agent: 'quiet-bot',
+              channel_id: 'c_quiet',
+              bot_token_ref: 'env:TEST_BADGE_TOKEN',
+              ping_on_reply: false,
+            },
+          ],
+        },
+      },
+    };
+
+    assert.deepEqual(resolveMentionUserIds(cfg, ['owner', '10002', 'OwnerUser']), ['10001', '10002']);
+
+    // 1. Reply defaults to replied_user: true and skips default_mention_users
+    await adapter.send({ config: cfg, agent: 'chief', body: 'Direct reply', replyTo: 'orig_1', apiBase });
+    assert.deepEqual(postedPayloads[0].data.allowed_mentions, { parse: ['users'], replied_user: true });
+    assert.equal(postedPayloads[0].data.content, 'Direct reply');
+
+    // 2. Explicit ping_on_reply: false mutes reply ping
+    await adapter.send({ config: cfg, agent: 'quiet-bot', body: 'Quiet reply', replyTo: 'orig_2', apiBase });
+    assert.deepEqual(postedPayloads[1].data.allowed_mentions, { parse: ['users'], replied_user: false });
+
+    // 3. Proactive plain push uses default_mention_users when no replyTo and no explicit mentions
+    await adapter.send({ config: cfg, agent: 'chief', body: 'Daily summary', apiBase });
+    assert.equal(postedPayloads[2].data.content, '<@10001>\nDaily summary');
+    assert.deepEqual(postedPayloads[2].data.allowed_mentions, { parse: ['users'] });
+
+    // 4. Proactive embed push puts <@id> in top-level content with explicit alias mention
+    await adapter.send({
+      config: cfg,
+      agent: 'chief',
+      body: 'Alert body',
+      title: 'Alert Title',
+      plain: false,
+      mentions: ['partner'],
+      apiBase,
+    });
+    assert.equal(postedPayloads[3].data.content, '<@10002>');
+    assert.equal(postedPayloads[3].data.embeds[0].title, 'Alert Title');
+    assert.deepEqual(postedPayloads[3].data.allowed_mentions, { parse: ['users'] });
+  } finally {
+    if (prevTok === undefined) delete process.env.TEST_BADGE_TOKEN;
+    else process.env.TEST_BADGE_TOKEN = prevTok;
+    server.close();
+  }
+});
+
+test('computeChannelPermissions handles role base bits, ADMINISTRATOR bypass, and 64-bit SEND_VOICE_MESSAGES overwrites', () => {
+  const textBits = String(
+    (1n << 10n) | (1n << 11n) | (1n << 14n) | (1n << 15n) | (1n << 16n) | (1n << 6n)
+  );
+  // Base grants text only; user overwrite adds 64-bit SEND_VOICE_MESSAGES
+  const permsWithVoice = computeChannelPermissions({
+    guildId: 'g1',
+    botUserId: 'bot1',
+    botRoleIds: ['r_bot'],
+    guildRoles: [
+      { id: 'g1', permissions: '0' },
+      { id: 'r_bot', permissions: textBits },
+    ],
+    overwrites: [
+      { id: 'g1', type: 0, allow: '0', deny: String(DISCORD_PERM_VIEW_CHANNEL) },
+      { id: 'bot1', type: 1, allow: String(DISCORD_PERM_VIEW_CHANNEL | DISCORD_PERM_SEND_VOICE), deny: '0' },
+    ],
+  });
+  assert.deepEqual(missingChannelPermissions(permsWithVoice, { checkVoice: true }), {
+    missingRequired: [],
+    missingVoice: false,
+  });
+
+  // Missing SEND_VOICE_MESSAGES without user overwrite
+  const permsNoVoice = computeChannelPermissions({
+    guildId: 'g1',
+    botUserId: 'bot1',
+    botRoleIds: ['r_bot'],
+    guildRoles: [
+      { id: 'g1', permissions: '0' },
+      { id: 'r_bot', permissions: textBits },
+    ],
+    overwrites: [],
+  });
+  assert.deepEqual(missingChannelPermissions(permsNoVoice, { checkVoice: true }), {
+    missingRequired: [],
+    missingVoice: true,
+  });
+
+  // ADMINISTRATOR bypasses channel denies
+  const adminPerms = computeChannelPermissions({
+    guildId: 'g1',
+    botUserId: 'bot1',
+    botRoleIds: ['r_admin'],
+    guildRoles: [
+      { id: 'g1', permissions: '0' },
+      { id: 'r_admin', permissions: String(DISCORD_PERM_ADMIN) },
+    ],
+    overwrites: [{ id: 'g1', type: 0, allow: '0', deny: String(DISCORD_PERM_VIEW_CHANNEL) }],
+  });
+  assert.deepEqual(missingChannelPermissions(adminPerms, { checkVoice: true }), {
+    missingRequired: [],
+    missingVoice: false,
+  });
+});
+
+test('Discord Thread lifecycle and hot dynamic bindings route replies without daemon restart and clean up cleanly', async () => {
+  const http = await import('node:http');
+  const { DiscordChannelAdapter, resolveDiscordBinding } = await import('../src/adapters/channel/discord.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-thread-'));
+  const requests = [];
+  let server = null;
+  const origEnvToken = process.env.RELAY_TEST_THREAD_TOKEN;
+  process.env.RELAY_TEST_THREAD_TOKEN = 'mock-thread-bot-token';
+
+  try {
+    server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let body = null;
+        try { body = raw ? JSON.parse(raw) : null; } catch {}
+        requests.push({ method: req.method, url: req.url, body });
+
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method === 'POST' && req.url === '/channels/1001/threads') {
+          res.end(JSON.stringify({ id: '9001', parent_id: '1001', name: body.name, type: body.type }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/channels/1001/messages/555/threads') {
+          res.end(JSON.stringify({ id: '9002', parent_id: '1001', name: body.name, type: 11 }));
+          return;
+        }
+        if (req.method === 'POST' && (req.url === '/channels/9001/messages' || req.url === '/channels/9002/messages')) {
+          res.end(JSON.stringify({ id: String(8000 + requests.length), channel_id: req.url.split('/')[2] }));
+          return;
+        }
+        if (req.method === 'PATCH' && req.url === '/channels/9001') {
+          res.end(
+            JSON.stringify({
+              id: '9001',
+              thread_metadata: { archived: Boolean(body.archived), locked: Boolean(body.locked) },
+            })
+          );
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: 'unexpected endpoint' }));
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const apiBase = `http://127.0.0.1:${server.address().port}`;
+    const stateDir = path.join(tmp, 'state');
+    const cfgPath = path.join(tmp, 'config.json');
+    const cli = path.resolve('bin/agent-relay.mjs');
+
+    const config = {
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      defaults: { max_hops: 3 },
+      agents: {
+        parent: { name: 'Parent Lead', runtime: 'wait-queue' },
+        sub1: { name: 'Sub Lead 1', runtime: 'wait-queue' },
+        sub2: { name: 'Sub Lead 2', runtime: 'wait-queue' },
+      },
+      users: {
+        '777': { name: 'Owner', role: 'owner', allowed_agents: ['*'] },
+      },
+      channels: {
+        discord: {
+          enabled: true,
+          bindings: [
+            {
+              agent: 'parent',
+              channel_id: '1001',
+              label: 'discord:#parent',
+              bot_token_ref: 'env:RELAY_TEST_THREAD_TOKEN',
+              allowed_roles: ['owner'],
+              require_mention: false,
+              ping_on_reply: true,
+            },
+          ],
+        },
+      },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(config, null, 2));
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const runCli = (args) =>
+      new Promise((resolve, reject) => {
+        execFile(process.execPath, [cli, ...args], { encoding: 'utf8' }, (err, stdout, stderr) =>
+          err ? reject(new Error(stderr || err.message)) : resolve(stdout)
+        );
+      });
+
+    const outCreate = await runCli([
+      'discord',
+      'create-thread',
+      '--config',
+      cfgPath,
+      '--agent',
+      'parent',
+      '--name',
+      'sub-task-alpha',
+      '--bind',
+      'sub1',
+      '--starter',
+      'Thread starter message',
+      '--api-base',
+      apiBase,
+    ]);
+    assert.match(outCreate, /created_thread thread_id=9001 parent=1001 name=sub-task-alpha private=false bound=sub1/);
+
+    const createReq = requests.find((r) => r.method === 'POST' && r.url === '/channels/1001/threads');
+    assert.equal(createReq.body.type, 11);
+    assert.equal(createReq.body.auto_archive_duration, 1440);
+    const starterReq = requests.find((r) => r.method === 'POST' && r.url === '/channels/9001/messages');
+    assert.equal(starterReq.body.content, 'Thread starter message');
+
+    // Hot-reload verification: existing store instance picks up dynamic binding created by separate CLI process
+    const resolved = resolveDiscordBinding(config, 'sub1', '', store);
+    assert.equal(resolved.channel_id, '9001');
+    assert.equal(resolved.bot_token_ref, 'env:RELAY_TEST_THREAD_TOKEN');
+    assert.deepEqual(resolved.allowed_roles, ['owner']);
+
+    const adapter = new DiscordChannelAdapter();
+    const sent = await adapter.send({
+      config,
+      store,
+      agent: 'sub1',
+      body: 'Reply straight into bound thread',
+      apiBase,
+    });
+    assert.equal(sent.channel_id, '9001');
+
+    const statusOut = JSON.parse(
+      execFileSync(process.execPath, [cli, 'status', '--json', '--config', cfgPath], { encoding: 'utf8' })
+    );
+    assert.equal(statusOut.channels.discord.dynamic_bindings, 1);
+
+    await assert.rejects(
+      () =>
+        adapter.createThread({
+          config,
+          store,
+          agent: 'parent',
+          name: 'bad-combo',
+          isPrivate: true,
+          fromMessageId: '555',
+          apiBase,
+        }),
+      /cannot create a --private thread from --from-message/
+    );
+
+    const outFromMsg = await runCli([
+      'discord',
+      'create-thread',
+      '--config',
+      cfgPath,
+      '--agent',
+      'parent',
+      '--name',
+      'from-msg-beta',
+      '--from-message',
+      '555',
+      '--bind',
+      'sub2',
+      '--api-base',
+      apiBase,
+    ]);
+    assert.match(outFromMsg, /created_thread thread_id=9002/);
+    assert.equal(store.readDynamicBindings().length, 2);
+
+    // Unregister sub2 automatically cleans up its dangling dynamic binding
+    await runCli(['unregister', '--config', cfgPath, '--id', 'sub2']);
+    assert.equal(store.readDynamicBindings().length, 1);
+
+    const outArchive = await runCli([
+      'discord',
+      'archive-thread',
+      '--config',
+      cfgPath,
+      '--agent',
+      'parent',
+      '--thread-id',
+      '9001',
+      '--summary',
+      'Task done cleanly',
+      '--api-base',
+      apiBase,
+    ]);
+    assert.match(outArchive, /archived_thread thread_id=9001 archived=true locked=false unbound=sub1/);
+    const patchReq = requests.find((r) => r.method === 'PATCH' && r.url === '/channels/9001');
+    assert.deepEqual(patchReq.body, { archived: true });
+    assert.equal(store.readDynamicBindings().length, 0);
+  } finally {
+    if (origEnvToken === undefined) delete process.env.RELAY_TEST_THREAD_TOKEN;
+    else process.env.RELAY_TEST_THREAD_TOKEN = origEnvToken;
+    if (server) await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Discord 0-token slash commands sync cleanly, enforce authorization & deferred ACK on /quota, and answer /status locally', async () => {
+  const http = await import('node:http');
+  const {
+    EPHEMERAL_FLAG,
+    INTERACTION_CALLBACK_CHANNEL_MESSAGE,
+    INTERACTION_CALLBACK_DEFERRED_CHANNEL_MESSAGE,
+    INTERACTION_CALLBACK_PONG,
+    authorizeSlashInteraction,
+    buildGuildSlashCommands,
+    handleDiscordInteraction,
+  } = await import('../src/adapters/channel/discord-interactions.mjs');
+  const { discordRest } = await import('../src/adapters/channel/discord.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-slash-'));
+  const calls = [];
+  let server = null;
+  const origEnvToken = process.env.RELAY_TEST_SLASH_TOKEN;
+  process.env.RELAY_TEST_SLASH_TOKEN = 'mock-slash-bot-token';
+
+  try {
+    server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let body = null;
+        try { body = raw ? JSON.parse(raw) : null; } catch {}
+        calls.push({ method: req.method, url: req.url, body });
+
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method === 'GET' && req.url === '/applications/@me') {
+          res.end(JSON.stringify({ id: '4444' }));
+          return;
+        }
+        if (req.method === 'PUT' && req.url === '/applications/4444/guilds/2222/commands') {
+          res.end(JSON.stringify(body));
+          return;
+        }
+        if (req.method === 'POST' && req.url.startsWith('/interactions/')) {
+          res.statusCode = 204;
+          res.end('');
+          return;
+        }
+        if (req.method === 'PATCH' && req.url.startsWith('/webhooks/4444/')) {
+          res.end(JSON.stringify({ id: '9999', embeds: body.embeds }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end('{}');
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const apiBase = `http://127.0.0.1:${server.address().port}`;
+    const stateDir = path.join(tmp, 'state');
+    const cfgPath = path.join(tmp, 'config.json');
+    const cli = path.resolve('bin/agent-relay.mjs');
+
+    assert.throws(() => buildGuildSlashCommands(['invalid_cmd']), /unknown slash command/);
+    assert.deepEqual(buildGuildSlashCommands(['quota'], { clear: true }), []);
+
+    const config = {
+      configPath: cfgPath,
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      defaults: { max_hops: 3 },
+      agents: {
+        coord: { name: 'Coordinator', runtime: 'wait-queue' },
+      },
+      users: {
+        '777': { name: 'Owner', role: 'owner', allowed_agents: ['*'] },
+        '888': { name: 'Guest', role: 'guest', allowed_agents: ['guest-bot'] },
+      },
+      channels: {
+        discord: {
+          enabled: true,
+          bindings: [
+            {
+              agent: 'coord',
+              channel_id: '1001',
+              bot_token_ref: 'env:RELAY_TEST_SLASH_TOKEN',
+            },
+          ],
+        },
+      },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(config, null, 2));
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+    const syncOut = await new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [cli, 'discord', 'sync-commands', '--config', cfgPath, '--agent', 'coord', '--guild', '2222', '--api-base', apiBase],
+        { encoding: 'utf8' },
+        (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve(stdout))
+      );
+    });
+    assert.match(syncOut, /synced_commands app=4444 guild=2222 cleared=false commands=\/quota,\/status/);
+    const putCall = calls.find((c) => c.method === 'PUT' && c.url === '/applications/4444/guilds/2222/commands');
+    assert.equal(putCall.body.length, 2);
+
+    assert.equal(authorizeSlashInteraction(config, '777').ok, true);
+    assert.equal(authorizeSlashInteraction(config, '888').ok, false);
+
+    // PING
+    const pingRes = await handleDiscordInteraction({
+      interaction: { id: 'int-0', token: 'tok-0', type: 1 },
+      initConfig: config,
+      token: 'mock-slash-bot-token',
+      store,
+      apiBase,
+      rest: discordRest,
+    });
+    assert.equal(pingRes.type, 'ping');
+    assert.equal(calls[calls.length - 1].body.type, INTERACTION_CALLBACK_PONG);
+
+    // Unauthorized guest caller -> immediate ephemeral deny
+    const denyRes = await handleDiscordInteraction({
+      interaction: { id: 'int-1', token: 'tok-1', type: 2, member: { user: { id: '888' } }, data: { name: 'status' } },
+      initConfig: config,
+      token: 'mock-slash-bot-token',
+      store,
+      apiBase,
+      rest: discordRest,
+    });
+    assert.equal(denyRes.authorized, false);
+    assert.equal(calls[calls.length - 1].body.data.flags, EPHEMERAL_FLAG);
+
+    // /status (default ephemeral)
+    await handleDiscordInteraction({
+      interaction: { id: 'int-2', token: 'tok-2', type: 2, member: { user: { id: '777' } }, data: { name: 'status' } },
+      initConfig: config,
+      token: 'mock-slash-bot-token',
+      store,
+      apiBase,
+      rest: discordRest,
+    });
+    const statusCallback = calls.find((c) => c.url === '/interactions/int-2/tok-2/callback');
+    assert.equal(statusCallback.body.type, INTERACTION_CALLBACK_CHANNEL_MESSAGE);
+    assert.equal(statusCallback.body.data.flags, EPHEMERAL_FLAG);
+    assert.match(statusCallback.body.data.embeds[0].title, /Status/);
+    assert.match(statusCallback.body.data.embeds[0].description, /`coord`/);
+
+    // /quota (public: true -> deferred ACK type=5 without ephemeral flag, then PATCH @original)
+    await handleDiscordInteraction({
+      interaction: {
+        id: 'int-3',
+        token: 'tok-3',
+        application_id: '4444',
+        type: 2,
+        member: { user: { id: '777' } },
+        data: { name: 'quota', options: [{ name: 'engine', value: 'codex' }, { name: 'public', value: true }] },
+      },
+      initConfig: config,
+      token: 'mock-slash-bot-token',
+      store,
+      apiBase,
+      rest: discordRest,
+      collectQuotaFn: async ({ engines }) => {
+        assert.equal(engines, 'codex');
+        return {
+          checked_at: '2026-12-16T00:00:00.000Z',
+          engines: {
+            codex: {
+              status: 'ok',
+              source: 'session_log',
+              observed_at: '2026-12-16T00:00:00.000Z',
+              age_seconds: 5,
+              plan_type: 'pro',
+              windows: [{ id: 'primary', window_minutes: 300, remaining_percent: 88 }],
+            },
+          },
+        };
+      },
+    });
+    const quotaAck = calls.find((c) => c.url === '/interactions/int-3/tok-3/callback');
+    const quotaPatch = calls.find((c) => c.url === '/webhooks/4444/tok-3/messages/@original');
+    assert.equal(quotaAck.body.type, INTERACTION_CALLBACK_DEFERRED_CHANNEL_MESSAGE);
+    assert.equal(quotaAck.body.data, undefined);
+    assert.match(quotaPatch.body.embeds[0].title, /Quota/);
+    assert.match(quotaPatch.body.embeds[0].description, /\[codex\] ok/);
+
+    // Phase 2 hook reservation (MESSAGE_COMPONENT type=3)
+    const compRes = await handleDiscordInteraction({
+      interaction: {
+        id: 'int-4',
+        token: 'tok-4',
+        type: 3,
+        member: { user: { id: '777' } },
+        data: { custom_id: 'approve:task-1' },
+      },
+      initConfig: config,
+      token: 'mock-slash-bot-token',
+      store,
+      apiBase,
+      rest: discordRest,
+    });
+    assert.equal(compRes.type, 'component');
+    assert.equal(compRes.custom_id, 'approve:task-1');
+  } finally {
+    if (origEnvToken === undefined) delete process.env.RELAY_TEST_SLASH_TOKEN;
+    else process.env.RELAY_TEST_SLASH_TOKEN = origEnvToken;
+    if (server) await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Discord Threads isolate push runtime thread_sessions, inherit_parent_threads covers sub-threads & Forum posts, and archival cleans up sessions', async () => {
+  const http = await import('node:http');
+  const { DiscordChannelAdapter, cleanupThreadState, matchDiscordInboundBindings } = await import(
+    '../src/adapters/channel/discord.mjs'
+  );
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-thread-push-'));
+  const postedMsgs = [];
+  let server = null;
+  const origEnvToken = process.env.RELAY_TEST_INHERIT_TOKEN;
+  process.env.RELAY_TEST_INHERIT_TOKEN = 'mock-inherit-bot-token';
+
+  try {
+    server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let body = null;
+        try { body = raw ? JSON.parse(raw) : null; } catch {}
+        postedMsgs.push({ method: req.method, url: req.url, body });
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ id: String(7000 + postedMsgs.length), channel_id: req.url.split('/')[2] }));
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const apiBase = `http://127.0.0.1:${server.address().port}`;
+    const stateDir = path.join(tmp, 'state');
+    const mockAgy = path.join(tmp, 'mock-agy.mjs');
+    const captureLog = path.join(tmp, 'agy-calls.jsonl');
+
+    fs.writeFileSync(
+      mockAgy,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const argv = process.argv.slice(2);
+const rIdx = argv.indexOf('-r');
+const resumed = rIdx >= 0 ? argv[rIdx + 1] : '';
+const pArg = argv.find((a) => a.startsWith('-p=')) || '';
+fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify({ argv, resumed, pArg }) + '\\n');
+const chMatch = pArg.match(/ch_id=([^\\s|\\]]+)/);
+const cid = chMatch ? chMatch[1] : 'unknown';
+const outSid = resumed || ('agy-sid-' + cid.replace(/[^a-zA-Z0-9_-]/g, '-'));
+console.log(JSON.stringify({ session_id: outSid, result: 'Reply for ' + cid }));
+`,
+      { mode: 0o755 }
+    );
+
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    const tokenRefs = new Set(['env:RELAY_TEST_INHERIT_TOKEN']);
+    const staticBindings = [
+      {
+        agent: 'parent-lead',
+        channel_id: '1001',
+        label: 'discord:#parent-room',
+        bot_token_ref: 'env:RELAY_TEST_INHERIT_TOKEN',
+        inherit_parent_threads: true,
+      },
+      {
+        agent: 'forum-lead',
+        channel_id: '1500',
+        label: 'discord:#forum-wall',
+        bot_token_ref: 'env:RELAY_TEST_INHERIT_TOKEN',
+        inherit_parent_threads: true,
+      },
+      {
+        agent: 'strict-lead',
+        channel_id: '2001',
+        label: 'discord:#strict-room',
+        bot_token_ref: 'env:RELAY_TEST_INHERIT_TOKEN',
+      },
+    ];
+    await store.upsertDynamicBinding({
+      channel_id: '9001',
+      parent_channel_id: '1001',
+      parent_agent: 'parent-lead',
+      agent: 'agy-worker',
+      label: 'discord:#parent-room/sub-9001',
+      bot_token_ref: 'env:RELAY_TEST_INHERIT_TOKEN',
+    });
+
+    const threadParentCache = new Map([
+      ['9001', { parentId: '1001', type: 11, archived: false }], // also has explicit dynamic binding
+      ['9002', { parentId: '1001', type: 11, archived: false }], // unbound sub-thread under parent-lead
+      ['9003', { parentId: '1500', type: 11, archived: false }], // unbound Forum type=15 post under forum-lead
+      ['9004', { parentId: '2001', type: 11, archived: false }], // unbound sub-thread under strict-lead (inherit=false)
+    ]);
+
+    const allLive = [...staticBindings, ...store.readDynamicBindings()];
+
+    // Explicit dynamic binding wins over inherit_parent_threads on parent 1001
+    const m1 = matchDiscordInboundBindings({ channelId: '9001', tokenRefs, allLiveBindings: allLive, threadParentCache });
+    assert.equal(m1.length, 1);
+    assert.equal(m1[0].binding.agent, 'agy-worker');
+    assert.equal(m1[0].inheritedFromParent, false);
+
+    // Unbound child thread inherits parent-lead
+    const m2 = matchDiscordInboundBindings({ channelId: '9002', tokenRefs, allLiveBindings: allLive, threadParentCache });
+    assert.equal(m2.length, 1);
+    assert.equal(m2[0].binding.agent, 'parent-lead');
+    assert.equal(m2[0].inheritedFromParent, true);
+    assert.equal(m2[0].parentChannelId, '1001');
+
+    // Unbound Forum post inherits forum-lead
+    const m3 = matchDiscordInboundBindings({ channelId: '9003', tokenRefs, allLiveBindings: allLive, threadParentCache });
+    assert.equal(m3.length, 1);
+    assert.equal(m3[0].binding.agent, 'forum-lead');
+    assert.equal(m3[0].inheritedFromParent, true);
+
+    // Unbound child thread under strict parent (inherit_parent_threads omitted) is ignored
+    const m4 = matchDiscordInboundBindings({ channelId: '9004', tokenRefs, allLiveBindings: allLive, threadParentCache });
+    assert.equal(m4.length, 0);
+
+    // Outbound send for inherited thread posts directly to thread 9003 (not parent 1500)
+    const cfg = {
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      defaults: { max_hops: 3 },
+      agents: {
+        'parent-lead': { name: 'Parent Lead', runtime: 'wait-queue' },
+        'forum-lead': { name: 'Forum Lead', runtime: 'wait-queue' },
+        'agy-worker': {
+          name: 'Agy Worker',
+          runtime: 'agy-cli',
+          runtime_options: { command: mockAgy, cwd: tmp, output_format: 'json', sandbox: true },
+        },
+      },
+      channels: { discord: { enabled: true, bindings: staticBindings } },
+    };
+    const discordAdapter = new DiscordChannelAdapter();
+    const sentForum = await discordAdapter.send({
+      config: cfg,
+      store,
+      agent: 'forum-lead',
+      channelId: '9003',
+      body: 'Reply directly inside Forum post 9003',
+      apiBase,
+    });
+    assert.equal(sentForum.channel_id, '9003');
+    assert.ok(postedMsgs.some((r) => r.method === 'POST' && r.url === '/channels/9003/messages'));
+
+    // Capability A: two distinct Discord threads routed to the same agy-cli worker isolate thread_sessions
+    const agyAdapter = getRuntimeAdapter('agy-cli');
+    const mkThreadEnv = (tid, text) =>
+      createEnvelope({
+        channel: `discord:#parent-room/thread-${tid}`,
+        source_type: 'human',
+        sender: { id: '777', name: 'Owner', role: 'owner' },
+        target: 'agy-worker',
+        kind: 'message',
+        thread_id: `discord:thread:${tid}`,
+        content: text,
+        meta: { discord_channel_id: tid, discord_parent_channel_id: '1001' },
+      });
+
+    await agyAdapter.deliver('agy-worker', cfg.agents['agy-worker'], mkThreadEnv('9001', 'Turn 1 on 9001'), store, {
+      awaitCompletion: true,
+    });
+    await agyAdapter.deliver('agy-worker', cfg.agents['agy-worker'], mkThreadEnv('9005', 'Turn 1 on 9005'), store, {
+      awaitCompletion: true,
+    });
+    await agyAdapter.deliver('agy-worker', cfg.agents['agy-worker'], mkThreadEnv('9001', 'Turn 2 on 9001'), store, {
+      awaitCompletion: true,
+    });
+
+    const agyCalls = fs.readFileSync(captureLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(agyCalls.length, 3);
+    assert.equal(agyCalls[0].resumed, '');
+    assert.equal(agyCalls[1].resumed, ''); // 9005 starts clean instead of inheriting 9001's session
+    assert.equal(agyCalls[2].resumed, 'agy-sid-9001'); // 9001 resumes its own session
+
+    const stBefore = store.readListenerState('agy-worker');
+    assert.ok(stBefore.thread_sessions['discord:thread:9001']);
+    assert.ok(stBefore.thread_sessions['discord:thread:9005']);
+
+    // Capability C: THREAD_UPDATE(archived=true) / cleanupThreadState prunes binding + thread_sessions for 9001 only
+    const cleaned = await cleanupThreadState({ store, threadId: '9001', reason: 'THREAD_UPDATE(archived)' });
+    assert.deepEqual(cleaned.unboundAgents, ['agy-worker']);
+    assert.deepEqual(cleaned.prunedSessions, ['agy-worker']);
+
+    const stAfter = store.readListenerState('agy-worker');
+    assert.equal(stAfter.thread_sessions['discord:thread:9001'], undefined);
+    assert.ok(stAfter.thread_sessions['discord:thread:9005']);
+    assert.equal(store.readDynamicBindings().length, 0);
+  } finally {
+    if (origEnvToken === undefined) delete process.env.RELAY_TEST_INHERIT_TOKEN;
+    else process.env.RELAY_TEST_INHERIT_TOKEN = origEnvToken;
+    if (server) await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

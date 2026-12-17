@@ -1,0 +1,885 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  buildPrivateChannelOverwrites,
+  computeChannelPermissions,
+  DISCORD_PERM_ADMIN,
+  DISCORD_PERM_MEMBER_DEFAULT,
+  DISCORD_PERM_SEND_VOICE,
+  DISCORD_PERM_VIEW_CHANNEL,
+  DiscordChannelAdapter,
+  extractReplyContext,
+  groupBindingsByToken,
+  missingChannelPermissions,
+  resolveMentionUserIds,
+  splitPlainChunks,
+} from '../src/adapters/channel/discord.mjs';
+import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
+import { createChannelAdapter, hasChannelAdapter, listChannelAdapters } from '../src/adapters/channel/registry.mjs';
+import { getRuntimeAdapter, listRuntimeAdapters } from '../src/adapters/runtime/registry.mjs';
+import { extractPushResult } from '../src/adapters/runtime/push-runner.mjs';
+import {
+  computeDiscordWaveform,
+  probeDurationSeconds,
+  sanitizeTextForSpeech,
+  transcodeToDiscordOpus,
+} from '../src/adapters/voice/audio-utils.mjs';
+import { DualTierVoiceRouter, resolveEffectiveVoiceConfig } from '../src/adapters/voice/router.mjs';
+import { loadConfig } from '../src/core/config.mjs';
+import { createEnvelope, formatInboundBatch } from '../src/core/envelope.mjs';
+import {
+  authorizeHumanSender,
+  authorizePeerSend,
+  isVoiceMessage,
+  shouldAcceptChannelMessage,
+} from '../src/core/policy.mjs';
+import { resolveSecret } from '../src/core/secrets.mjs';
+import { RelayStateStore } from '../src/core/state.mjs';
+import { ListenerDropWatchdog, runNotifyCommand } from '../src/core/watchdog.mjs';
+import { pollUntil } from './helpers.mjs';
+
+test('CLI register + directory supports cross-project discovery by alias/scope', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-cli-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    execFileSync(process.execPath, [cli, 'init', '--config', cfgPath], { encoding: 'utf8' });
+    execFileSync(
+      process.execPath,
+      [
+        cli, 'register', '--config', cfgPath,
+        '--id', 'travel',
+        '--name', 'Travel Planner',
+        '--project', 'personal',
+        '--scope', 'Flights, visas, and trip itineraries',
+        '--aliases', 'trips,flights',
+      ],
+      { encoding: 'utf8' }
+    );
+    const out = execFileSync(process.execPath, [cli, 'directory', 'visas', '--config', cfgPath], { encoding: 'utf8' });
+    assert.match(out, /travel \(Travel Planner\)/);
+    assert.match(out, /aliases=\[trips, flights\]/);
+    const jsonOut = JSON.parse(
+      execFileSync(process.execPath, [cli, 'directory', 'flights', '--json', '--config', cfgPath], { encoding: 'utf8' })
+    );
+    assert.equal(jsonOut.agents.length, 1);
+    assert.equal(jsonOut.agents[0].id, 'travel');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI init --empty creates clean agent registry and supports register + unregister', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-empty-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    const initOut = execFileSync(process.execPath, [cli, 'init', '--empty', '--config', cfgPath], { encoding: 'utf8' });
+    assert.match(initOut, /install-skill/);
+    assert.match(initOut, /recipes\.md/);
+    assert.equal(fs.existsSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../skills/agent-relay/references/recipes.md')), true);
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    assert.deepEqual(parsed.agents, {});
+    assert.deepEqual(parsed.users, {});
+    assert.equal(parsed.channels.discord.enabled, false);
+    assert.deepEqual(parsed.channels.discord.bindings, []);
+    assert.equal(parsed.watchdog.enabled, false);
+    assert.equal(parsed.voice.enabled, false);
+
+    execFileSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'alpha', '--name', 'Alpha', '--project', 'p1', '--scope', 'Testing'],
+      { encoding: 'utf8' }
+    );
+    const dirAfterReg = JSON.parse(execFileSync(process.execPath, [cli, 'directory', '--json', '--config', cfgPath], { encoding: 'utf8' }));
+    assert.equal(dirAfterReg.agents.length, 1);
+    assert.equal(dirAfterReg.agents[0].id, 'alpha');
+
+    execFileSync(process.execPath, [cli, 'unregister', '--config', cfgPath, '--id', 'alpha'], { encoding: 'utf8' });
+    const dirAfterUnreg = JSON.parse(execFileSync(process.execPath, [cli, 'directory', '--json', '--config', cfgPath], { encoding: 'utf8' }));
+    assert.equal(dirAfterUnreg.agents.length, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI install-skill creates idempotent symlink to skills/agent-relay', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-skill-'));
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  const expectedSrc = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../skills/agent-relay');
+  try {
+    execFileSync(process.execPath, [cli, 'install-skill', '--dir', tmp], { encoding: 'utf8' });
+    const dest = path.join(tmp, 'agent-relay');
+    assert.equal(fs.lstatSync(dest).isSymbolicLink(), true);
+    assert.equal(path.resolve(tmp, fs.readlinkSync(dest)), expectedSrc);
+    assert.equal(fs.existsSync(path.join(dest, 'SKILL.md')), true);
+
+    // Second invocation without --force succeeds idempotently
+    const out = execFileSync(process.execPath, [cli, 'install-skill', '--dir', tmp], { encoding: 'utf8' });
+    assert.match(out, /already installed/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('wait-queue rejects duplicate listener by default and supersedes cleanly with --replace', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-wait-dup-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    state_dir: stateDir,
+    attachment_dir: path.join(tmp, 'att'),
+    defaults: { debounce_ms: 50, max_debounce_ms: 100 },
+    agents: { alpha: { name: 'Alpha', runtime: 'wait-queue' } },
+  }));
+  const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+  const waitUntil = async (fn, timeoutMs = 4000) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (fn()) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('timed out waiting for condition');
+  };
+
+  let p1 = null;
+  let p3 = null;
+  try {
+    p1 = spawn(process.execPath, [cli, 'wait', 'alpha', '--config', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    await waitUntil(() => store.getListenerStatus('alpha').mode === 'listening');
+    const pid1 = store.getListenerStatus('alpha').pid;
+    assert.equal(pid1, p1.pid);
+
+    // Duplicate wait without --replace fails fast and keeps original PID intact
+    const dup = spawnSync(process.execPath, [cli, 'wait', 'alpha', '--config', cfgPath], { encoding: 'utf8', timeout: 4000 });
+    assert.notEqual(dup.status, 0);
+    assert.match(dup.stderr, /already listening/);
+    assert.equal(store.getListenerStatus('alpha').pid, pid1);
+
+    // --replace terminates original listener and takes over
+    let p1Exited = false;
+    p1.once('exit', () => { p1Exited = true; });
+    p3 = spawn(process.execPath, [cli, 'wait', 'alpha', '--replace', '--config', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let p3Out = '';
+    p3.stdout.on('data', (c) => { p3Out += String(c); });
+    await waitUntil(() => p1Exited && store.getListenerStatus('alpha').pid === p3.pid);
+
+    // Enqueued message goes to the replacing listener cleanly
+    let p3Code = null;
+    p3.once('exit', (code) => { p3Code = code; });
+    store.enqueue('alpha', createEnvelope({ channel: 'peer:chief->alpha', source_type: 'agent', sender: { id: 'chief', name: 'Chief', role: 'agent' }, target: 'alpha', content: 'hello-replaced' }));
+    await waitUntil(() => p3Code === 0);
+    assert.match(p3Out, /hello-replaced/);
+  } finally {
+    for (const child of [p1, p3]) {
+      if (child && child.exitCode === null) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI parseFlags preserves --body starting with "--", handles boolean flags before positionals, and rejects missing flag values', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-flags-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      agents: {
+        chief: { name: 'Chief', runtime: 'wait-queue' },
+        ops: { name: 'Ops', runtime: 'wait-queue' },
+        alpha: { name: 'Alpha', runtime: 'wait-queue' },
+      },
+    }));
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+    const r1 = spawnSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'ops', '--body', '---\nStatus update'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(r1.status, 0);
+
+    const r2 = spawnSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'ops', '--body=--leading-flag'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(r2.status, 0);
+
+    const items = store.drain('ops');
+    assert.equal(items.length, 2);
+    assert.equal(items[0].content, '---\nStatus update');
+    assert.equal(items[1].content, '--leading-flag');
+
+    // Boolean flag before positional argument does not swallow the positional query
+    const dir = JSON.parse(
+      execFileSync(process.execPath, [cli, 'directory', '--json', 'alpha', '--config', cfgPath], { encoding: 'utf8' })
+    );
+    assert.equal(dir.agents.length, 1);
+    assert.equal(dir.agents[0].id, 'alpha');
+
+    // Value flag with no following argument exits cleanly with code 2
+    const missing = spawnSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'ops', '--body'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(missing.status, 2);
+    assert.match(missing.stderr, /missing value for --body/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('wait-queue flushes large piped batches (>128KB) completely without stdout truncation', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-pipe-flush-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    state_dir: stateDir,
+    attachment_dir: path.join(tmp, 'att'),
+    defaults: { debounce_ms: 25, max_debounce_ms: 50 },
+    agents: { alpha: { name: 'Alpha', runtime: 'wait-queue' } },
+  }));
+  const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+  const bigBody = `START_MARKER\n${'A'.repeat(160 * 1024)}\nEND_MARKER`;
+  store.enqueue('alpha', createEnvelope({
+    channel: 'peer:chief->alpha',
+    source_type: 'agent',
+    sender: { id: 'chief', name: 'Chief', role: 'agent' },
+    target: 'alpha',
+    content: bigBody,
+  }));
+
+  let child = null;
+  try {
+    child = spawn(process.execPath, [cli, 'wait', 'alpha', '--config', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks = [];
+    child.stdout.on('data', (c) => chunks.push(c));
+    const exitCode = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out waiting for large flush')), 5000);
+      child.once('error', (err) => { clearTimeout(timer); reject(err); });
+      child.once('close', (code) => { clearTimeout(timer); resolve(code); });
+    });
+    assert.equal(exitCode, 0);
+    const out = Buffer.concat(chunks).toString('utf8');
+    assert.ok(out.length > 160 * 1024, `expected >160KB output, got ${out.length}`);
+    assert.match(out, /START_MARKER/);
+    assert.match(out, /END_MARKER/);
+  } finally {
+    if (child && child.exitCode === null) {
+      try { child.kill('SIGKILL'); } catch {}
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('daemon enforces single-instance guard, supersedes with --replace, and clears daemon.json on SIGTERM', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-daemon-guard-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    state_dir: stateDir,
+    attachment_dir: path.join(tmp, 'att'),
+    agents: { alpha: { name: 'Alpha', runtime: 'wait-queue' } },
+    channels: { discord: { enabled: false, bindings: [] } },
+    watchdog: { enabled: false },
+  }));
+  const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+  const waitUntil = async (fn, timeoutMs = 4000) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (fn()) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('timed out waiting for daemon condition');
+  };
+
+  let d1 = null;
+  let d2 = null;
+  const childEnv = { ...process.env, NODE_USE_ENV_PROXY: '1' };
+  try {
+    d1 = spawn(process.execPath, [cli, 'daemon', '--config', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], env: childEnv });
+    await waitUntil(() => store.getDaemonStatus().alive);
+    const pid1 = store.getDaemonStatus().pid;
+    assert.equal(pid1, d1.pid);
+
+    // Duplicate daemon without --replace fails fast
+    const dup = spawnSync(process.execPath, [cli, 'daemon', '--config', cfgPath], { encoding: 'utf8', timeout: 4000, env: childEnv });
+    assert.notEqual(dup.status, 0);
+    assert.match(dup.stderr, /already running/);
+    assert.equal(store.getDaemonStatus().pid, pid1);
+
+    // --replace terminates original daemon and takes over
+    let d1Exited = false;
+    d1.once('exit', () => { d1Exited = true; });
+    d2 = spawn(process.execPath, [cli, 'daemon', '--replace', '--config', cfgPath], { stdio: ['ignore', 'pipe', 'pipe'], env: childEnv });
+    await waitUntil(() => d1Exited && store.getDaemonStatus().pid === d2.pid);
+
+    // SIGTERM cleans up daemon.json (pid: 0)
+    let d2Code = null;
+    d2.once('exit', (code) => { d2Code = code; });
+    d2.kill('SIGTERM');
+    await waitUntil(() => d2Code !== null);
+    assert.equal(d2Code, 0);
+    assert.equal(store.getDaemonStatus().alive, false);
+  } finally {
+    for (const child of [d1, d2]) {
+      if (child && child.exitCode === null) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI register rejects unsupported runtime adapter names', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-reg-rt-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    execFileSync(process.execPath, [cli, 'init', '--empty', '--config', cfgPath], { encoding: 'utf8' });
+    const res = spawnSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'alpha', '--name', 'Alpha', '--runtime', 'nonexistent-rt'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(res.status, 2);
+    assert.match(res.stderr, /unsupported runtime/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI register and unregister serialize concurrent updates via lockfile without losing entries', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-reg-lock-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    execFileSync(process.execPath, [cli, 'init', '--empty', '--config', cfgPath], { encoding: 'utf8' });
+    const ids = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'];
+    const runReg = (id) => new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [cli, 'register', '--config', cfgPath, '--id', id, '--name', `Agent ${id}`, '--project', 'mesh'],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let stderr = '';
+      child.stderr.on('data', (c) => { stderr += String(c); });
+      child.once('error', reject);
+      child.once('exit', (code) => resolve({ id, code, stderr }));
+    });
+    const results = await Promise.all(ids.map(runReg));
+    for (const r of results) {
+      assert.equal(r.code, 0, `register ${r.id} failed: ${r.stderr}`);
+    }
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    for (const id of ids) {
+      assert.ok(parsed.agents[id], `missing agent ${id} after concurrent register`);
+    }
+    const leftovers = fs.readdirSync(tmp).filter((f) => f.includes('.lock') || f.includes('.tmp.'));
+    assert.equal(leftovers.length, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI status --json returns structured agent, queue, and daemon telemetry', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-status-json-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      agents: {
+        alpha: { name: 'Alpha', runtime: 'wait-queue' },
+        beta: { name: 'Beta', runtime: 'wait-queue' },
+      },
+      channels: {
+        discord: {
+          enabled: true,
+          bindings: [{ agent: 'alpha', channel_id: 'c1', bot_token_ref: 'env:DUMMY', enabled: true }],
+        },
+      },
+    }));
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    store.enqueue('alpha', createEnvelope({ channel: 'peer:beta->alpha', source_type: 'agent', sender: { id: 'beta', name: 'Beta', role: 'agent' }, target: 'alpha', content: 'ping' }));
+
+    const out = JSON.parse(
+      execFileSync(process.execPath, [cli, 'status', '--json', '--config', cfgPath], { encoding: 'utf8' })
+    );
+    assert.equal(out.daemon.alive, false);
+    assert.equal(out.agents.length, 2);
+    const alpha = out.agents.find((a) => a.id === 'alpha');
+    assert.equal(alpha.runtime, 'wait-queue');
+    assert.equal(alpha.runtime_mode, 'pull');
+    assert.equal(alpha.listener, 'offline');
+    assert.equal(alpha.queued, 1);
+    assert.equal(out.channels.discord.enabled, true);
+    assert.equal(out.channels.discord.enabled_bindings, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI reply --async --attach resolves relative paths to absolute and fails fast on missing files', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-reply-att-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      agents: { alpha: { name: 'Alpha', runtime: 'wait-queue' } },
+      channels: { discord: { enabled: true, bindings: [{ agent: 'alpha', channel_id: 'c1', bot_token_ref: 'env:DUMMY' }] } },
+    }));
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    store.writeDaemonState({ pid: process.pid, started_at: Date.now() });
+
+    fs.writeFileSync(path.join(tmp, 'sample.txt'), 'ok');
+    const ok = spawnSync(
+      process.execPath,
+      [cli, 'reply', '--config', cfgPath, '--channel', 'discord', '--agent', 'alpha', '--body', 'chart', '--attach', './sample.txt', '--async'],
+      { cwd: tmp, encoding: 'utf8' }
+    );
+    assert.equal(ok.status, 0, ok.stderr);
+    const claimed = store.claimOutboxJobs();
+    assert.equal(claimed.length, 1);
+    assert.equal(fs.realpathSync(claimed[0].job.attachments[0]), fs.realpathSync(path.join(tmp, 'sample.txt')));
+    fs.unlinkSync(claimed[0].file);
+
+    const missing = spawnSync(
+      process.execPath,
+      [cli, 'reply', '--config', cfgPath, '--channel', 'discord', '--agent', 'alpha', '--body', 'chart', '--attach', './missing.txt', '--async'],
+      { cwd: tmp, encoding: 'utf8' }
+    );
+    assert.equal(missing.status, 2);
+    assert.match(missing.stderr, /attachment not found/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI reply --async --mention persists mentions into daemon outbox job', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-reply-mention-'));
+  const stateDir = path.join(tmp, 'state');
+  const cfgPath = path.join(tmp, 'config.json');
+  const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+
+  try {
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    store.writeDaemonState({ pid: process.pid, started_at: Date.now() });
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schema_version: 1,
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        agents: { worker: { name: 'Worker' } },
+        users: { 10001: { name: 'Owner', role: 'owner', allowed_agents: ['*'] } },
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+
+    const out = execFileSync(
+      process.execPath,
+      [cliPath, 'reply', '--channel', 'discord', '--agent', 'worker', '--body', 'Ping alert', '--mention', 'owner,10002', '--async', '--config', cfgPath],
+      { encoding: 'utf8' }
+    );
+    assert.match(out, /queued_async job=/);
+
+    const claimed = store.claimOutboxJobs();
+    assert.equal(claimed.length, 1);
+    assert.deepEqual(claimed[0].job.mentions, ['owner', '10002']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI send and reply read literal backticks and $VARS from stdin via --body -, --body-file -, and --stdin', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-stdin-body-'));
+  const stateDir = path.join(tmp, 'state');
+  const cfgPath = path.join(tmp, 'config.json');
+  const bodyFile = path.join(tmp, 'msg.md');
+  const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+
+  const literalMarkdown = 'App `portal-web` v`1.2.3` SHA `abc1234` cost $100 $(whoami)\nLine 2';
+  fs.writeFileSync(bodyFile, literalMarkdown, 'utf8');
+
+  try {
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+    store.writeDaemonState({ pid: process.pid, started_at: Date.now() });
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schema_version: 1,
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        agents: {
+          chief: { name: 'Chief', runtime: 'wait-queue' },
+          worker: { name: 'Worker', runtime: 'wait-queue' },
+        },
+        users: {},
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+
+    execFileSync(
+      process.execPath,
+      [cliPath, 'send', '--from', 'chief', '--to', 'worker', '--body', '-', '--config', cfgPath],
+      { input: literalMarkdown, encoding: 'utf8' }
+    );
+    execFileSync(
+      process.execPath,
+      [cliPath, 'send', '--from', 'chief', '--to', 'worker', '--stdin', '--config', cfgPath],
+      { input: `${literalMarkdown}\n--stdin`, encoding: 'utf8' }
+    );
+    execFileSync(
+      process.execPath,
+      [cliPath, 'reply', '--channel', 'discord', '--agent', 'worker', '--body-file', '-', '--async', '--config', cfgPath],
+      { input: literalMarkdown, encoding: 'utf8' }
+    );
+    execFileSync(
+      process.execPath,
+      [cliPath, 'reply', '--channel', 'discord', '--agent', 'worker', '--body-file', bodyFile, '--async', '--config', cfgPath],
+      { encoding: 'utf8' }
+    );
+
+    const peerItems = store.drain('worker');
+    assert.equal(peerItems.length, 2);
+    assert.equal(peerItems[0].content, literalMarkdown);
+    assert.equal(peerItems[1].content, `${literalMarkdown}\n--stdin`);
+
+    const outboxJobs = store.claimOutboxJobs();
+    assert.equal(outboxJobs.length, 2);
+    assert.equal(outboxJobs[0].job.body, literalMarkdown);
+    assert.equal(outboxJobs[1].job.body, literalMarkdown);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI doctor verifies Bot MESSAGE_CONTENT intent, 64-bit channel permissions, and fails cleanly when intent is missing', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-doctor-'));
+  const stateDir = path.join(tmp, 'state');
+  const cfgPath = path.join(tmp, 'config.json');
+  const prevTok = process.env.TEST_DOC_BOT_TOKEN;
+  process.env.TEST_DOC_BOT_TOKEN = 'mock-doc-token';
+  let appFlags = 1 << 18; // MESSAGE_CONTENT
+
+  const allNeeded = String(DISCORD_PERM_MEMBER_DEFAULT);
+  const server = http.createServer((req, res) => {
+    if (req.url === '/users/@me' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'bot1', username: 'doc-bot' }));
+      return;
+    }
+    if (req.url === '/applications/@me' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'bot1', flags: appFlags }));
+      return;
+    }
+    if (req.url === '/channels/ch1' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'ch1',
+          guild_id: 'g1',
+          name: 'room-1',
+          permission_overwrites: [{ id: 'bot1', type: 1, allow: allNeeded, deny: '0' }],
+        })
+      );
+      return;
+    }
+    if (req.url === '/guilds/g1/roles' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 'g1', permissions: '0' }]));
+      return;
+    }
+    if (req.url === '/guilds/g1/members/bot1' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ user: { id: 'bot1' }, roles: [] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const apiBase = `http://127.0.0.1:${server.address().port}`;
+  const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+
+  try {
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schema_version: 1,
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        agents: { chief: { name: 'Chief', runtime: 'wait-queue' } },
+        users: { u1: { name: 'Owner', role: 'owner', allowed_agents: ['*'] } },
+        channels: {
+          discord: {
+            enabled: true,
+            bindings: [{ agent: 'chief', channel_id: 'ch1', bot_token_ref: 'env:TEST_DOC_BOT_TOKEN', enabled: true }],
+          },
+        },
+        voice: { enabled: false, mode: 'free' },
+      })
+    );
+
+    const runCli = () =>
+      new Promise((resolve) => {
+        execFile(
+          process.execPath,
+          [cliPath, 'doctor', '--api-base', apiBase, '--config', cfgPath, '--json'],
+          { encoding: 'utf8' },
+          (err, stdout) => resolve({ code: err ? err.code || 1 : 0, json: JSON.parse(stdout) })
+        );
+      });
+
+    const okRes = await runCli();
+    assert.equal(okRes.code, 0);
+    assert.equal(okRes.json.ok, true);
+    assert.equal(okRes.json.checks.find((c) => c.id === 'discord.intent.bot1').status, 'ok');
+    assert.equal(okRes.json.checks.find((c) => c.id === 'discord.channel.chief').status, 'ok');
+
+    appFlags = 0;
+    const failRes = await runCli();
+    assert.equal(failRes.code, 1);
+    assert.equal(failRes.json.ok, false);
+    assert.equal(failRes.json.checks.find((c) => c.id === 'discord.intent.bot1').status, 'fail');
+  } finally {
+    if (prevTok === undefined) delete process.env.TEST_DOC_BOT_TOKEN;
+    else process.env.TEST_DOC_BOT_TOKEN = prevTok;
+    server.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('doctor exits cleanly for local-bus-only configs without ffmpeg/daemon, and enforces fail when Discord voice lacks ffmpeg', async () => {
+  const { runDoctor } = await import('../src/core/doctor.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-doc-local-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const cfgPath = path.join(tmp, 'config.json');
+    const skillDir = path.join(tmp, 'skill');
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '# stub\n');
+
+    // Local-bus-only setup with legacy voice.enabled: true and missing ffmpeg/daemon
+    const localCfg = {
+      schema_version: 1,
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      agents: { chief: { name: 'Chief', runtime: 'wait-queue' } },
+      users: {},
+      channels: { discord: { enabled: false, bindings: [] } },
+      watchdog: { enabled: false },
+      voice: { enabled: true, mode: 'free' },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(localCfg));
+
+    const localDoc = await runDoctor({
+      config: localCfg,
+      configPath: cfgPath,
+      repoRoot: path.resolve('.'),
+      skillCandidates: [skillDir],
+      commandExistsFn: () => false,
+    });
+    assert.equal(localDoc.ok, true);
+    assert.equal(localDoc.checks.find((c) => c.id === 'daemon.status').status, 'ok');
+    assert.match(localDoc.checks.find((c) => c.id === 'daemon.status').detail, /not required/);
+    assert.equal(localDoc.checks.find((c) => c.id === 'voice.binaries').status, 'warn');
+
+    // Discord enabled + voice enabled without ffmpeg must hard-fail
+    const discordCfg = {
+      ...localCfg,
+      channels: { discord: { enabled: true, bindings: [] } },
+    };
+    const discordDoc = await runDoctor({
+      config: discordCfg,
+      configPath: cfgPath,
+      repoRoot: path.resolve('.'),
+      skillCandidates: [skillDir],
+      commandExistsFn: () => false,
+    });
+    assert.equal(discordDoc.ok, false);
+    assert.equal(discordDoc.checks.find((c) => c.id === 'daemon.status').status, 'warn');
+    assert.equal(discordDoc.checks.find((c) => c.id === 'voice.binaries').status, 'fail');
+
+    // Local push agent requires daemon so offline daemon warns
+    const pushCfg = {
+      ...localCfg,
+      agents: {
+        chief: { name: 'Chief', runtime: 'wait-queue' },
+        worker: { name: 'Worker', runtime: 'codex-exec', runtime_options: { command: 'codex' } },
+      },
+      voice: { enabled: false },
+    };
+    const pushDoc = await runDoctor({
+      config: pushCfg,
+      configPath: cfgPath,
+      repoRoot: path.resolve('.'),
+      skillCandidates: [skillDir],
+      commandExistsFn: () => false,
+    });
+    assert.equal(pushDoc.checks.find((c) => c.id === 'daemon.status').status, 'warn');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI register --link and --conversation-id persist optional session links and surface cleanly in directory', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-link-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  try {
+    execFileSync(process.execPath, [cli, 'init', '--empty', '--config', cfgPath], { encoding: 'utf8' });
+
+    // Agent A: explicit custom deep link via --link
+    const outA = execFileSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'lead-a', '--name', 'Lead A', '--project', 'app-a', '--link', 'vscode://workspace/session-1'],
+      { encoding: 'utf8' }
+    );
+    assert.match(outA, /link=vscode:\/\/workspace\/session-1/);
+
+    // Re-registering without --link preserves existing link
+    execFileSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'lead-a', '--scope', 'Updated scope'],
+      { encoding: 'utf8' }
+    );
+
+    // Agent B: --conversation-id auto-normalizes conversation:// link
+    execFileSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'lead-b', '--name', 'Lead B', '--project', 'app-b', '--conversation-id', 'conv-uuid-42'],
+      { encoding: 'utf8' }
+    );
+
+    // Agent C: no link registered
+    execFileSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'lead-c', '--name', 'Lead C', '--project', 'app-c'],
+      { encoding: 'utf8' }
+    );
+
+    // Agent D: manual config entry with only conversation_id
+    const rawCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    rawCfg.agents['lead-d'] = { name: 'Lead D', runtime: 'wait-queue', conversation_id: 'manual-uuid-99' };
+    fs.writeFileSync(cfgPath, JSON.stringify(rawCfg, null, 2));
+
+    const textAll = execFileSync(process.execPath, [cli, 'directory', '--config', cfgPath], { encoding: 'utf8' });
+    assert.match(textAll, /lead-a \(Lead A\).*\| link=vscode:\/\/workspace\/session-1/);
+    assert.match(textAll, /lead-b \(Lead B\).*\| link=conversation:\/\/conv-uuid-42/);
+    assert.match(textAll, /lead-d \(Lead D\).*\| link=conversation:\/\/manual-uuid-99/);
+    const lineC = textAll.split('\n').find((l) => l.includes('lead-c'));
+    assert.equal(lineC.includes('link='), false);
+
+    // Querying by conversation_id returns matching agent
+    const qJson = JSON.parse(execFileSync(process.execPath, [cli, 'directory', 'conv-uuid-42', '--json', '--config', cfgPath], { encoding: 'utf8' }));
+    assert.equal(qJson.agents.length, 1);
+    assert.equal(qJson.agents[0].id, 'lead-b');
+    assert.equal(qJson.agents[0].conversation_id, 'conv-uuid-42');
+    assert.equal(qJson.agents[0].link, 'conversation://conv-uuid-42');
+
+    // Agent C omits link and conversation_id completely
+    const allJson = JSON.parse(execFileSync(process.execPath, [cli, 'directory', '--json', '--config', cfgPath], { encoding: 'utf8' }));
+    const rowC = allJson.agents.find((a) => a.id === 'lead-c');
+    assert.equal('link' in rowC, false);
+    assert.equal('conversation_id' in rowC, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('agent-relay send --kind request prints non-blocking hint only when wait-queue sender lacks active wait listener', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-wait-hint-'));
+  let waitChild = null;
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const cfgPath = path.join(tmp, 'config.json');
+    const cli = path.resolve('bin/agent-relay.mjs');
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        defaults: { max_hops: 3 },
+        agents: {
+          chief: { name: 'Chief', runtime: 'wait-queue' },
+          peer: { name: 'Peer', runtime: 'wait-queue' },
+          worker: { name: 'Push Worker', runtime: 'codex-exec', runtime_options: { command: 'codex', cwd: tmp } },
+        },
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+    const outOffline = execFileSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'peer', '--kind', 'request', '--body', 'Hello peer'],
+      { encoding: 'utf8' }
+    );
+    assert.match(outOffline, /sent_peer from=chief to=peer/);
+    assert.match(outOffline, /hint: sender=chief has no active wait listener \(mode=offline\); run 'agent-relay wait chief'/);
+
+    store.writeListenerState('chief', { pid: 0, busy_until: Date.now() + 60_000, updated_at: Date.now() });
+    const outBusyGrace = execFileSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'peer', '--kind', 'request', '--body', 'Second ask'],
+      { encoding: 'utf8' }
+    );
+    assert.match(outBusyGrace, /hint: sender=chief has no active wait listener \(mode=busy_grace\)/);
+
+    const outNotify = execFileSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'peer', '--kind', 'notify', '--body', 'FYI only'],
+      { encoding: 'utf8' }
+    );
+    assert.doesNotMatch(outNotify, /hint:/);
+
+    store.drain('peer');
+    waitChild = spawn(process.execPath, [cli, 'wait', 'chief', '--config', cfgPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await pollUntil(() => store.getListenerStatus('chief').mode === 'listening');
+
+    const outArmed = execFileSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'peer', '--kind', 'request', '--body', 'Armed ask'],
+      { encoding: 'utf8' }
+    );
+    assert.match(outArmed, /sent_peer from=chief to=peer/);
+    assert.doesNotMatch(outArmed, /hint:/);
+  } finally {
+    if (waitChild && waitChild.exitCode === null) {
+      waitChild.kill('SIGTERM');
+      await new Promise((r) => waitChild.once('exit', r));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

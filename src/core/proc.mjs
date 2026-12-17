@@ -28,6 +28,25 @@ export function isAgentRelayProcess(pid) {
 }
 
 /**
+ * Verify that `pid` is an `agent-relay wait [agentId]` process (never killing
+ * daemon, other agents, or unrelated recycled PIDs).
+ */
+export function isAgentRelayWaitProcess(pid, agentId = '') {
+  if (!isPidAlive(pid) || pid === process.pid) return false;
+  try {
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', timeout: 2000 });
+    if (!/agent-relay/i.test(out)) return false;
+    const tokens = out.trim().split(/\s+/);
+    if (!tokens.includes('wait')) return false;
+    const targetId = String(agentId || '').trim();
+    if (targetId && !tokens.includes(targetId)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Send SIGTERM to `pid` and wait up to `timeoutMs` for it to exit.
  */
 export async function terminateAndWait(pid, { timeoutMs = 1500, pollMs = 25 } = {}) {

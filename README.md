@@ -93,7 +93,7 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 - `agent-relay init [--empty] [--force] [--config <path>]` — Create config (`--empty` starts with zero sample agents/bindings)
 - `agent-relay install-skill [--target antigravity|agents|codex] [--dir <path>] [--force]` — Symlink `skills/agent-relay`
 - `agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-exec|codex-queue] [--link "<uri>"] [--conversation-id "<id>"]`
-- `agent-relay unregister --id <id>` — Remove an agent from config
+- `agent-relay unregister --id <id> [--prune-queue]` — Remove an agent from config, stop its active `wait` listener, and prune listener state, dynamic bindings, and empty queue (non-empty queues are preserved with a warning unless `--prune-queue` is set)
 - `agent-relay directory [query] [--json]` — Discover peers across projects and live listener state
 - `agent-relay status` — Show registered agents, live listener PIDs, queue depth, daemon, and voice usage
 - `agent-relay stats [--days <n>] [--json]` — Show 30-day rolling reliability metrics (`metrics-daily.json`) and zero-token state hygiene (stale listeners, queues, and dynamic threads)

@@ -10,7 +10,7 @@ import { expandPath, loadConfig, resolveConfigPath, updateConfigFile } from '../
 import { runDoctor } from '../core/doctor.mjs';
 import { createEnvelope } from '../core/envelope.mjs';
 import { collectStatsReport, formatStatsHuman } from '../core/metrics.mjs';
-import { isAgentRelayProcess } from '../core/proc.mjs';
+import { isAgentRelayProcess, isAgentRelayWaitProcess, terminateAndWait } from '../core/proc.mjs';
 import { collectQuota, formatQuotaHuman } from '../core/quota.mjs';
 import { collectStatusSummary, safeRuntimeStatus } from '../core/status.mjs';
 import { collectListFlag, makeStore, resolveBodyInput } from './flags.mjs';
@@ -226,7 +226,7 @@ export async function cmdUnregister(flags) {
   const cfgPath = resolveConfigPath(flags.config);
   const id = String(flags.id || '').trim();
   if (!id) {
-    console.error('usage: agent-relay unregister --id <agent_id> [--config <path>]');
+    console.error('usage: agent-relay unregister --id <agent_id> [--prune-queue] [--config <path>]');
     return 2;
   }
   let found = true;
@@ -242,12 +242,34 @@ export async function cmdUnregister(flags) {
     console.error(`agent not found in config: ${id}`);
     return 1;
   }
+  let stoppedPidLabel = 'none';
+  let prunedListener = false;
+  let prunedQueueLabel = 'false';
+  let unboundThreads = 0;
   try {
     const cfgAfter = loadConfig(cfgPath);
     const cleanupStore = makeStore(cfgAfter, { quietStdout: true });
-    await cleanupStore.removeDynamicBindings({ agent: id });
+    // Stop active `wait` listener BEFORE deleting listener state so SIGTERM handler
+    // (`markOfflineIfSelf`) finishes writing before unlink.
+    const listenerSt = cleanupStore.readListenerState(id);
+    if (listenerSt && Number.isInteger(listenerSt.pid) && listenerSt.pid > 1 && isAgentRelayWaitProcess(listenerSt.pid, id)) {
+      const exited = await terminateAndWait(listenerSt.pid, { timeoutMs: 1500, pollMs: 25 });
+      stoppedPidLabel = exited ? String(listenerSt.pid) : `timeout(${listenerSt.pid})`;
+    }
+    prunedListener = cleanupStore.removeListenerState(id);
+    const qRes = cleanupStore.removeQueue(id, { force: Boolean(flags['prune-queue']) });
+    if (qRes.removed) {
+      prunedQueueLabel = 'true';
+    } else if (qRes.existed && qRes.pending > 0) {
+      prunedQueueLabel = `kept(pending=${qRes.pending})`;
+      console.error(`warning: kept non-empty queue for ${id} (${qRes.pending} pending message(s)); pass --prune-queue to delete`);
+    }
+    const unbindRes = await cleanupStore.removeDynamicBindings({ agent: id });
+    unboundThreads = Array.isArray(unbindRes?.removed) ? unbindRes.removed.length : 0;
   } catch {}
-  console.log(`unregistered agent=${id}`);
+  console.log(
+    `unregistered agent=${id} stopped_pid=${stoppedPidLabel} pruned_listener=${prunedListener} pruned_queue=${prunedQueueLabel} unbound_threads=${unboundThreads}`
+  );
   return 0;
 }
 

@@ -208,6 +208,34 @@ export class RelayStateStore {
     return { alive: false, mode: 'offline' };
   }
 
+  removeListenerState(agentId) {
+    const sPath = this.listenerPath(agentId);
+    if (!fs.existsSync(sPath)) return false;
+    try {
+      fs.unlinkSync(sPath);
+      return true;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return false;
+      throw err;
+    }
+  }
+
+  removeQueue(agentId, { force = false } = {}) {
+    const qPath = this.queuePath(agentId);
+    if (!fs.existsSync(qPath)) return { removed: false, existed: false, pending: 0 };
+    const pending = this.peekCount(agentId);
+    if (pending > 0 && !force) {
+      return { removed: false, existed: true, pending };
+    }
+    try {
+      fs.unlinkSync(qPath);
+      return { removed: true, existed: true, pending };
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return { removed: false, existed: false, pending: 0 };
+      throw err;
+    }
+  }
+
   recordMetric(key, delta = 1, opts = {}) {
     return recordDailyMetric(this.stateDir, key, delta, opts);
   }

@@ -19,6 +19,7 @@ export const BOOLEAN_FLAGS = new Set([
   'lock',
   'unbind',
   'keep-binding',
+  'prune-queue',
   'clear',
   'help',
 ]);
@@ -135,7 +136,7 @@ Usage:
   agent-relay quota [--json] [--engine agy,codex,grok] [--timeout-ms <ms>] [--config <path>]  (alias: usage)
   agent-relay directory [query] [--config <path>]
   agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-queue|codex-exec] [--link "<uri>"] [--conversation-id "<id>"]
-  agent-relay unregister --id <id> [--config <path>]
+  agent-relay unregister --id <id> [--prune-queue] [--config <path>]
   agent-relay daemon [--replace] [--quiet] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]
   agent-relay send --from <agent> --to <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]

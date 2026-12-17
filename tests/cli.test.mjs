@@ -883,3 +883,194 @@ test('agent-relay send --kind request prints non-blocking hint only when wait-qu
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('CLI unregister stops active wait listener, prunes listener state and empty queue, clears stats staleness, and supports clean same-id re-registration', async () => {
+  const { isPidAlive } = await import('../src/core/proc.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-unreg-clean-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  let waitChild = null;
+  let reWaitChild = null;
+
+  try {
+    execFileSync(process.execPath, [cli, 'init', '--empty', '--config', cfgPath], { encoding: 'utf8' });
+    const rawCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    rawCfg.state_dir = stateDir;
+    rawCfg.attachment_dir = path.join(tmp, 'att');
+    fs.writeFileSync(cfgPath, JSON.stringify(rawCfg, null, 2));
+
+    execFileSync(process.execPath, [cli, 'register', '--config', cfgPath, '--id', 'chief', '--name', 'Chief'], { encoding: 'utf8' });
+    execFileSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'temp-worker', '--name', 'Temp Worker', '--project', 'ProjA', '--scope', 'Old scope', '--aliases', 'tw,old'],
+      { encoding: 'utf8' }
+    );
+
+    const cfg = loadConfig(cfgPath);
+    const store = new RelayStateStore({ stateDir: cfg.state_dir, attachmentDir: cfg.attachment_dir });
+
+    waitChild = spawn(process.execPath, [cli, 'wait', 'temp-worker', '--config', cfgPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await pollUntil(() => store.getListenerStatus('temp-worker').mode === 'listening');
+    const waitPid = waitChild.pid;
+    assert.ok(isPidAlive(waitPid));
+
+    await store.upsertDynamicBinding({
+      channel_id: '8801',
+      parent_channel_id: '1001',
+      agent: 'temp-worker',
+      bot_token_ref: 'env:MOCK',
+      created_at: Date.now(),
+    });
+    assert.equal(store.readDynamicBindings().length, 1);
+    assert.ok(fs.existsSync(store.listenerPath('temp-worker')));
+    assert.ok(fs.existsSync(store.queuePath('temp-worker')));
+
+    const unregOut = await new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [cli, 'unregister', '--config', cfgPath, '--id', 'temp-worker'],
+        { encoding: 'utf8' },
+        (err, stdout, stderr) => {
+          if (err) reject(new Error(`${err.message}\n${stderr || ''}`));
+          else resolve(stdout);
+        }
+      );
+    });
+    assert.match(unregOut, new RegExp(`unregistered agent=temp-worker stopped_pid=${waitPid} pruned_listener=true pruned_queue=true unbound_threads=1`));
+
+    await pollUntil(() => !isPidAlive(waitPid), 3000);
+    assert.equal(fs.existsSync(store.listenerPath('temp-worker')), false);
+    assert.equal(fs.existsSync(store.queuePath('temp-worker')), false);
+    assert.equal(store.readDynamicBindings().length, 0);
+
+    const statsAfter = JSON.parse(
+      execFileSync(process.execPath, [cli, 'stats', '--days', '7', '--json', '--config', cfgPath], { encoding: 'utf8' })
+    );
+    assert.equal(statsAfter.hygiene.stale_listeners.length, 0);
+    assert.equal(statsAfter.hygiene.stale_queues.length, 0);
+    assert.equal(statsAfter.hygiene.stale_dynamic_threads.length, 0);
+
+    // Re-registering the same ID should start cleanly without stale metadata or PID conflicts
+    execFileSync(
+      process.execPath,
+      [cli, 'register', '--config', cfgPath, '--id', 'temp-worker', '--name', 'Temp Worker V2', '--project', 'ProjB'],
+      { encoding: 'utf8' }
+    );
+    const dirAfterReReg = JSON.parse(
+      execFileSync(process.execPath, [cli, 'directory', '--json', '--config', cfgPath], { encoding: 'utf8' })
+    );
+    const reRegEntry = dirAfterReReg.agents.find((a) => a.id === 'temp-worker');
+    assert.ok(reRegEntry);
+    assert.equal(reRegEntry.name, 'Temp Worker V2');
+    assert.equal(reRegEntry.project, 'ProjB');
+    assert.equal(reRegEntry.scope, '-');
+    assert.deepEqual(reRegEntry.aliases, []);
+
+    reWaitChild = spawn(process.execPath, [cli, 'wait', 'temp-worker', '--config', cfgPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let reStdout = '';
+    reWaitChild.stdout.on('data', (d) => { reStdout += String(d); });
+    await pollUntil(() => store.getListenerStatus('temp-worker').mode === 'listening');
+
+    const sendOut = execFileSync(
+      process.execPath,
+      [cli, 'send', '--config', cfgPath, '--from', 'chief', '--to', 'temp-worker', '--kind', 'notify', '--body', 'Fresh turn'],
+      { encoding: 'utf8' }
+    );
+    assert.match(sendOut, /delivered=awake/);
+    const exitCode = await new Promise((resolve) => {
+      if (reWaitChild.exitCode !== null) return resolve(reWaitChild.exitCode);
+      reWaitChild.once('exit', resolve);
+    });
+    assert.equal(exitCode, 0);
+    assert.match(reStdout, /Fresh turn/);
+  } finally {
+    for (const child of [waitChild, reWaitChild]) {
+      if (child && child.exitCode === null) {
+        child.kill('SIGTERM');
+        await new Promise((r) => child.once('exit', r));
+      }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('CLI unregister preserves non-empty queue with warning by default, deletes with --prune-queue, and refuses to kill unrelated PIDs', async () => {
+  const { isPidAlive } = await import('../src/core/proc.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-unreg-queue-'));
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/agent-relay.mjs');
+  let unrelatedChild = null;
+
+  try {
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        state_dir: stateDir,
+        attachment_dir: path.join(tmp, 'att'),
+        defaults: { max_hops: 3 },
+        agents: {
+          'ephemeral-a': { name: 'Ephemeral A', runtime: 'wait-queue' },
+          'ephemeral-b': { name: 'Ephemeral B', runtime: 'wait-queue' },
+        },
+        channels: { discord: { enabled: false, bindings: [] } },
+      })
+    );
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+    unrelatedChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], {
+      stdio: 'ignore',
+    });
+    await pollUntil(() => isPidAlive(unrelatedChild.pid));
+
+    store.writeListenerState('ephemeral-a', {
+      pid: unrelatedChild.pid,
+      armed_at: Date.now(),
+      busy_until: 0,
+    });
+    store.enqueue('ephemeral-a', createEnvelope({
+      channel: 'peer:chief->ephemeral-a',
+      sender: { id: 'chief', name: 'Chief' },
+      target: 'ephemeral-a',
+      content: 'Unconsumed message A',
+    }));
+    store.enqueue('ephemeral-b', createEnvelope({
+      channel: 'peer:chief->ephemeral-b',
+      sender: { id: 'chief', name: 'Chief' },
+      target: 'ephemeral-b',
+      content: 'Unconsumed message B',
+    }));
+
+    const resA = spawnSync(
+      process.execPath,
+      [cli, 'unregister', '--config', cfgPath, '--id', 'ephemeral-a'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(resA.status, 0);
+    assert.match(resA.stdout, /unregistered agent=ephemeral-a stopped_pid=none pruned_listener=true pruned_queue=kept\(pending=1\) unbound_threads=0/);
+    assert.match(resA.stderr, /warning: kept non-empty queue for ephemeral-a \(1 pending message\(s\)\); pass --prune-queue to delete/);
+    assert.equal(isPidAlive(unrelatedChild.pid), true);
+    assert.equal(fs.existsSync(store.listenerPath('ephemeral-a')), false);
+    assert.equal(store.peekCount('ephemeral-a'), 1);
+
+    const resB = spawnSync(
+      process.execPath,
+      [cli, 'unregister', '--config', cfgPath, '--id', 'ephemeral-b', '--prune-queue'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(resB.status, 0);
+    assert.match(resB.stdout, /unregistered agent=ephemeral-b stopped_pid=none pruned_listener=false pruned_queue=true unbound_threads=0/);
+    assert.equal(fs.existsSync(store.queuePath('ephemeral-b')), false);
+  } finally {
+    if (unrelatedChild && unrelatedChild.exitCode === null) {
+      unrelatedChild.kill('SIGTERM');
+      await new Promise((r) => unrelatedChild.once('exit', r));
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

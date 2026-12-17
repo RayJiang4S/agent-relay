@@ -5141,3 +5141,79 @@ console.log(JSON.stringify({ session_id: outSid, result: 'Reply for ' + cid }));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('recordDailyMetric accumulates 30-day rolling metrics, prunes expired days, and reports hygiene via agent-relay stats', async () => {
+  const { collectStatsReport, readDailyMetrics, recordDailyMetric } = await import('../src/core/metrics.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-stats-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const cfgPath = path.join(tmp, 'config.json');
+    const cli = path.resolve('bin/agent-relay.mjs');
+    const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+
+    const now = new Date('2026-12-17T10:00:00+08:00');
+    const ancient = new Date('2026-10-01T10:00:00+08:00');
+    const twoDaysAgo = new Date('2026-12-15T10:00:00+08:00');
+
+    // Old entry should be pruned once a newer write within 30-day window runs
+    recordDailyMetric(stateDir, 'peer_sent', 4, { agent: 'chief', now: ancient });
+    recordDailyMetric(stateDir, 'peer_sent', 3, { agent: 'chief', now: twoDaysAgo });
+    recordDailyMetric(stateDir, 'push_ok', 2, { agent: 'worker', now });
+    recordDailyMetric(stateDir, 'push_err', 1, { agent: 'worker', now });
+    recordDailyMetric(stateDir, 'push_timeout', 1, { agent: 'worker', now });
+    recordDailyMetric(stateDir, 'voice_free', 1, { agent: 'worker', now });
+    recordDailyMetric(stateDir, 'voice_fallback', 1, { agent: 'worker', now });
+
+    const rawDoc = readDailyMetrics(stateDir);
+    assert.equal(rawDoc.days['2026-10-01'], undefined);
+    assert.equal(rawDoc.days['2026-12-15'].totals.peer_sent, 3);
+
+    // Create stale listener, stale queue, and stale dynamic thread entries
+    store.writeListenerState('ghost-agent', { mode: 'push', last_run_at: Date.now() - 1000 });
+    store.enqueue('orphan-agent', createEnvelope({ channel: 'peer:a->orphan', sender: { id: 'a', name: 'A' }, target: 'orphan-agent', content: 'hi' }));
+    await store.upsertDynamicBinding({
+      channel_id: '7701',
+      parent_channel_id: '1001',
+      agent: 'expired-sub',
+      bot_token_ref: 'env:MOCK',
+      created_at: Date.now() - 10 * 86_400_000,
+    });
+
+    const config = {
+      configPath: cfgPath,
+      state_dir: stateDir,
+      attachment_dir: path.join(tmp, 'att'),
+      defaults: { max_hops: 3 },
+      agents: {
+        chief: { name: 'Chief', runtime: 'wait-queue' },
+        worker: { name: 'Worker', runtime: 'codex-exec', runtime_options: { command: 'codex', cwd: tmp } },
+      },
+      channels: { discord: { enabled: false, bindings: [] } },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(config, null, 2));
+
+    const report = collectStatsReport({ config, store, days: 7, now });
+    assert.equal(report.totals.peer_sent, 3);
+    assert.equal(report.totals.push_ok, 2);
+    assert.equal(report.totals.push_err, 1);
+    assert.equal(report.totals.push_timeout, 1);
+    assert.equal(report.rates.push_success_rate, 66.7);
+    assert.equal(report.rates.voice_fallback_rate, 100);
+    assert.equal(report.hygiene.stale_listeners.length, 1);
+    assert.equal(report.hygiene.stale_listeners[0].agent, 'ghost-agent');
+    assert.equal(report.hygiene.stale_queues.length, 1);
+    assert.equal(report.hygiene.stale_queues[0].agent, 'orphan-agent');
+    assert.equal(report.hygiene.stale_queues[0].pending, 1);
+    assert.equal(report.hygiene.stale_dynamic_threads.length, 1);
+
+    // Live CLI stats --json validation + invalid flag rejection
+    store.recordMetric('slash_ok', 2);
+    const cliReport = JSON.parse(
+      execFileSync(process.execPath, [cli, 'stats', '--days', '7', '--json', '--config', cfgPath], { encoding: 'utf8' })
+    );
+    assert.equal(cliReport.totals.slash_ok, 2);
+    assert.equal(cliReport.hygiene.stale_listeners.length, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

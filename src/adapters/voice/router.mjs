@@ -207,6 +207,7 @@ export class DualTierVoiceRouter {
       }
 
       if (fallbackReason && store) {
+        store.recordMetric?.('voice_fallback', 1, { agent });
         store.log(`VOICE_FALLBACK agent=${agent} to=${result.provider} reason=${fallbackReason}`);
       }
 
@@ -215,6 +216,7 @@ export class DualTierVoiceRouter {
       const durationSecs = this.probeDurationFn(oggPath);
       const waveform = this.waveformFn(oggPath);
       const usage = tracker.record({ tier: result.tier, chars: spokenText.length, now });
+      store?.recordMetric?.(result.tier === 'premium' ? 'voice_premium' : 'voice_free', 1, { agent });
 
       return {
         workDir,

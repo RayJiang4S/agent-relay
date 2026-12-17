@@ -792,6 +792,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
           recordedResult = true;
 
           if (ok) {
+            store.recordMetric?.('push_ok', 1, { agent: agentId });
             store.log(`PUSH_OK agent=${agentId} runtime=${this.name} items=${items.length} dur=${durationMs}ms`);
             const effectiveOnReply = typeof onReply === 'function' ? onReply : this._onReplyByAgent.get(agentId);
             if (
@@ -814,6 +815,8 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
               }
             }
           } else {
+            store.recordMetric?.('push_err', 1, { agent: agentId });
+            if (res.timedOut) store.recordMetric?.('push_timeout', 1, { agent: agentId });
             const diagnostics = await buildPushDiagnostics({
               durationMs,
               timedOut: Boolean(res.timedOut),
@@ -871,6 +874,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
               ...(curPrev.thread_sessions ? { thread_sessions: curPrev.thread_sessions } : {}),
               updated_at: finishedAt,
             });
+            store.recordMetric?.('push_err', 1, { agent: agentId });
             store.log(`PUSH_ERROR agent=${agentId} runtime=${this.name} ${err?.message || err}`);
             if (agentCfg?.runtime_options?.auto_reply === true && typeof effectiveOnError === 'function') {
               try {

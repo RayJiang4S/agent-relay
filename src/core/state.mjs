@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isPidAlive } from './proc.mjs';
+import { recordDailyMetric } from './metrics.mjs';
 
 const MAX_LOG_BYTES = 200 * 1024;
 const KEEP_LOG_BYTES = 100 * 1024;
@@ -205,6 +206,10 @@ export class RelayStateStore {
       return { alive: true, mode: 'busy_grace', busy_until: st.busy_until };
     }
     return { alive: false, mode: 'offline' };
+  }
+
+  recordMetric(key, delta = 1, opts = {}) {
+    return recordDailyMetric(this.stateDir, key, delta, opts);
   }
 
   log(message) {

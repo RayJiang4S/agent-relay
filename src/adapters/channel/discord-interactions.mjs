@@ -246,6 +246,7 @@ export async function handleDiscordInteraction({
         flags: EPHEMERAL_FLAG,
       },
     });
+    store?.recordMetric?.('slash_denied', 1);
     store?.log(`DISCORD_INTERACTION_DENIED user=${userId || '-'} reason=${auth.reason}`);
     return { handled: true, authorized: false, reason: auth.reason };
   }
@@ -281,6 +282,7 @@ export async function handleDiscordInteraction({
       type: INTERACTION_CALLBACK_CHANNEL_MESSAGE,
       data: { embeds: [embed], ...(flags ? { flags } : {}) },
     });
+    store?.recordMetric?.('slash_ok', 1);
     store?.log(`DISCORD_SLASH_OK cmd=status user=${auth.user?.name || userId} public=${isPublic}`);
     return { handled: true, type: 'command', name: 'status', public: isPublic };
   }
@@ -311,10 +313,12 @@ export async function handleDiscordInteraction({
         timeoutMs: Number(cfgQuota.command_timeout_ms ?? 10_000),
       });
       await patchOriginal({ embeds: [buildQuotaEmbed(report)] });
+      store?.recordMetric?.('slash_ok', 1);
       store?.log(`DISCORD_SLASH_OK cmd=quota user=${auth.user?.name || userId} public=${isPublic}`);
       return { handled: true, type: 'command', name: 'quota', public: isPublic };
     } catch (err) {
       await patchOriginal({ content: `✖ Quota check failed: ${String(err?.message || err).slice(0, 300)}` });
+      store?.recordMetric?.('slash_err', 1);
       store?.log(`DISCORD_SLASH_ERR cmd=quota user=${auth.user?.name || userId} ${err?.message || err}`);
       return { handled: true, type: 'command', name: 'quota', error: err?.message || String(err) };
     }

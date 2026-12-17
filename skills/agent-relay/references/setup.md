@@ -75,7 +75,7 @@ When handing the activation prompt to the user to paste into another project, **
 Please follow the global `agent-relay` skill to arm your own background `agent-relay wait` listener (processing any queued messages if present), and notify all other standing leads in this project via native `send_message` to arm theirs too.
 ```
 
-Verify live status anytime with `agent-relay status` (or `agent-relay status --json`).
+Verify live status anytime with `agent-relay status` (or `agent-relay status --json`), and inspect 30-day rolling reliability counters (`metrics-daily.json`) plus zero-token state hygiene (stale listeners, orphan queues, and expired dynamic threads) with `agent-relay stats [--days 7] [--json]`.
 
 ## 6. Optional: Headless Push Runtimes (`agy-cli` / `grok-cli` / `codex-exec` / `codex-queue`)
 

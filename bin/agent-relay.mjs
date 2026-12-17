@@ -9,6 +9,7 @@ import { createEnvelope, formatInboundBatch } from '../src/core/envelope.mjs';
 import { isAgentRelayProcess, terminateAndWait } from '../src/core/proc.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
 import { runDoctor } from '../src/core/doctor.mjs';
+import { collectStatsReport, formatStatsHuman } from '../src/core/metrics.mjs';
 import { collectQuota, formatQuotaHuman } from '../src/core/quota.mjs';
 import { collectStatusSummary, safeRuntimeStatus } from '../src/core/status.mjs';
 import { buildDropAlertBody, buildPushFailureAlertBody, ListenerDropWatchdog, runNotifyCommand } from '../src/core/watchdog.mjs';
@@ -112,6 +113,7 @@ Usage:
   agent-relay init [--empty] [--force] [--config <path>]
   agent-relay install-skill [--target antigravity|agents|codex] [--dir <path>] [--force]
   agent-relay status [--json] [--config <path>]
+  agent-relay stats [--days <n>] [--stale-thread-days <n>] [--json] [--config <path>]
   agent-relay doctor [--json] [--config <path>]
   agent-relay quota [--json] [--engine agy,codex,grok] [--timeout-ms <ms>] [--config <path>]  (alias: usage)
   agent-relay directory [query] [--config <path>]
@@ -407,6 +409,33 @@ async function cmdStatus(flags) {
   return 0;
 }
 
+async function cmdStats(flags) {
+  if (flags.days !== undefined && !/^[1-9]\d*$/.test(String(flags.days))) {
+    console.error(`error: --days must be a positive integer (got: ${flags.days})`);
+    return 2;
+  }
+  const days = flags.days !== undefined ? Number(flags.days) : 7;
+  if (days < 1 || days > 30) {
+    console.error(`error: --days must be between 1 and 30 (got: ${days})`);
+    return 2;
+  }
+  if (flags['stale-thread-days'] !== undefined && !/^[1-9]\d*$/.test(String(flags['stale-thread-days']))) {
+    console.error(`error: --stale-thread-days must be a positive integer (got: ${flags['stale-thread-days']})`);
+    return 2;
+  }
+  const staleThreadDays = flags['stale-thread-days'] !== undefined ? Number(flags['stale-thread-days']) : 7;
+
+  const config = loadConfig(flags.config);
+  const store = makeStore(config, { quietStdout: Boolean(flags.json) });
+  const report = collectStatsReport({ config, store, days, staleThreadDays });
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return 0;
+  }
+  console.log(formatStatsHuman(report));
+  return 0;
+}
+
 async function cmdDaemon(flags) {
   const config = loadConfig(flags.config);
   const store = makeStore(config, {
@@ -627,6 +656,7 @@ async function cmdDaemon(flags) {
             fallbackToText: true,
           });
           const v = res.voice;
+          store.recordMetric?.('outbox_ok', 1, { agent: job.agent });
           store.log(
             `OUTBOX_OK id=${job.id} agent=${job.agent} msg_id=${res.msg_ids[0] || ''} tier=${v.tier} provider=${v.provider}${v.model ? ` model=${v.model}` : ''} voice=${v.voice} dur=${v.duration_secs}s chars=${v.spoken_chars}${v.fallback_reason ? ` fallback=${v.fallback_reason}` : ''}${res.reacted ? ` reacted=${res.reacted}` : ''}`
           );
@@ -644,12 +674,14 @@ async function cmdDaemon(flags) {
             attachments: Array.isArray(job.attachments) ? job.attachments : [],
             mentions: Array.isArray(job.mentions) ? job.mentions : [],
           });
+          store.recordMetric?.('outbox_ok', 1, { agent: job.agent });
           store.log(
             `OUTBOX_OK id=${job.id} agent=${job.agent} msg_id=${res.msg_ids[0] || ''} chunks=${res.msg_ids.length}${res.reacted ? ` reacted=${res.reacted}` : ''}`
           );
         }
       } catch (err) {
         const cause = err?.cause ? ` (${err.cause.code || err.cause.message || err.cause})` : '';
+        store.recordMetric?.('outbox_err', 1, { agent: job.agent });
         store.log(`OUTBOX_ERROR id=${job.id} agent=${job.agent} ${err.message}${cause}`);
       } finally {
         try { fs.unlinkSync(file); } catch {}
@@ -729,6 +761,7 @@ async function cmdDaemon(flags) {
       config,
       store,
       onAlert: async (droppedAgents, liveCfg = config) => {
+        store.recordMetric?.('watchdog_drop_alert', 1);
         const body = buildDropAlertBody(droppedAgents, liveCfg);
         await dispatchWatchdogNotification(
           {
@@ -744,6 +777,7 @@ async function cmdDaemon(flags) {
         );
       },
       onPushFailure: async (failedAgents, liveCfg = config) => {
+        store.recordMetric?.('watchdog_push_alert', 1);
         const body = buildPushFailureAlertBody(failedAgents, liveCfg);
         await dispatchWatchdogNotification(
           {
@@ -1418,6 +1452,7 @@ async function main() {
   if (sub === 'init') return cmdInit(flags);
   if (sub === 'install-skill') return cmdInstallSkill(flags);
   if (sub === 'status') return cmdStatus(flags);
+  if (sub === 'stats') return cmdStats(flags);
   if (sub === 'directory' || sub === 'who' || sub === 'ls') return cmdDirectory(positionals, flags);
   if (sub === 'register') return cmdRegister(flags);
   if (sub === 'unregister') return cmdUnregister(flags);

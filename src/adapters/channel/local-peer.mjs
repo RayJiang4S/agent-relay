@@ -24,6 +24,7 @@ export async function sendPeerMessage({
     maxHops,
   });
   if (!auth.ok) {
+    store?.recordMetric?.('peer_rejected', 1, { agent: fromAgent });
     return { ok: false, error: auth.reason };
   }
 
@@ -50,6 +51,7 @@ export async function sendPeerMessage({
   const runtime = getRuntimeAdapter(runtimeName);
   if (runtime.mode === 'push' && !forceLocal && store.getDaemonStatus().alive) {
     store.enqueue(toAgent, envelope);
+    store.recordMetric?.('peer_sent', 1, { agent: fromAgent });
     store.log(
       `PEER ${fromAgent}->${toAgent} kind=${kind} hop=${hop}/${auth.effectiveMax} thread=${envelope.thread_id} delivered=queued_daemon`
     );
@@ -64,6 +66,7 @@ export async function sendPeerMessage({
     };
   }
   const result = await runtime.deliver(toAgent, auth.toCfg, envelope, store, { awaitCompletion: true });
+  store.recordMetric?.('peer_sent', 1, { agent: fromAgent });
   store.log(
     `PEER ${fromAgent}->${toAgent} kind=${kind} hop=${hop}/${auth.effectiveMax} thread=${envelope.thread_id} delivered=${result.delivered}`
   );

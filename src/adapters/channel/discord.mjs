@@ -883,6 +883,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
               });
 
               const res = await deliver(envelope, liveCfg);
+              store.recordMetric?.('discord_in', 1, { agent: targetAgent });
               store.log(
                 `DISCORD_INGEST agent=${targetAgent} from=${auth.user.name}(${auth.user.role}) mode=${voiceInput ? 'voice' : 'text'} msg_id=${msg.id}${isThreadMsg ? ` thread=${channelId}` : ''} delivered=${res.delivered}`
               );
@@ -922,6 +923,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
           }
         } catch (err) {
           const cause = err?.cause ? ` (${err.cause.code || err.cause.message || err.cause})` : '';
+          store.recordMetric?.('discord_error', 1);
           store.log(`DISCORD_MSG_ERROR bindings=[${groupTags}] ${err?.message || err}${cause}`);
         }
       });
@@ -929,12 +931,14 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       ws.addEventListener('close', (ev) => {
         stopHb();
         if (stopped) return;
+        store.recordMetric?.('discord_ws_close', 1);
         store.log(`DISCORD_CLOSED bindings=[${groupTags}] code=${ev.code} reconnect_in=${retryMs}ms`);
         reconnectTimer = setTimeout(connect, retryMs);
         retryMs = Math.min(retryMs * 2, 30000);
       });
 
       ws.addEventListener('error', (err) => {
+        store.recordMetric?.('discord_error', 1);
         store.log(`DISCORD_ERROR bindings=[${groupTags}] ${err?.message || 'ws_error'}`);
       });
     };
@@ -1014,6 +1018,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       const r = await discordRest('PUT', `/channels/${resolvedChannelId}/messages/${replyTo}/reactions/${emoji}/@me`, token, undefined, 2, apiBase);
       reacted = r.ok ? react : `FAILED(HTTP ${r.status})`;
     }
+    store?.recordMetric?.('discord_out', 1, { agent });
     return { ok: true, channel_id: resolvedChannelId, msg_ids: sentIds, reacted };
   }
 
@@ -1055,8 +1060,11 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       });
     } catch (err) {
       if (!fallbackToText) throw err;
-      if (store) store.log(`VOICE_FALLBACK_TEXT agent=${agent} stage=synth err=${String(err.message || err).slice(0, 140)}`);
-      const textRes = await this.send({ config, agent, channelId: resolvedChannelId, body, replyTo, react, plain: true });
+      if (store) {
+        store.recordMetric?.('voice_text_fallback', 1, { agent });
+        store.log(`VOICE_FALLBACK_TEXT agent=${agent} stage=synth err=${String(err.message || err).slice(0, 140)}`);
+      }
+      const textRes = await this.send({ config, store, agent, channelId: resolvedChannelId, body, replyTo, react, plain: true });
       return {
         ...textRes,
         voice: { provider: 'text-fallback', tier: 'text', voice: '-', model: '', duration_secs: 0, spoken_chars: body.length, fallback_reason: 'synth_failed' },
@@ -1144,8 +1152,11 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       };
     } catch (err) {
       if (!fallbackToText) throw err;
-      if (store) store.log(`VOICE_FALLBACK_TEXT agent=${agent} stage=upload err=${String(err.message || err).slice(0, 140)}`);
-      const textRes = await this.send({ config, agent, channelId: resolvedChannelId, body, replyTo, react, plain: true });
+      if (store) {
+        store.recordMetric?.('voice_text_fallback', 1, { agent });
+        store.log(`VOICE_FALLBACK_TEXT agent=${agent} stage=upload err=${String(err.message || err).slice(0, 140)}`);
+      }
+      const textRes = await this.send({ config, store, agent, channelId: resolvedChannelId, body, replyTo, react, plain: true });
       return {
         ...textRes,
         voice: { provider: 'text-fallback', tier: 'text', voice: '-', model: '', duration_secs: 0, spoken_chars: body.length, fallback_reason: 'upload_failed' },

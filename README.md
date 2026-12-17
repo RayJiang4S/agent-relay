@@ -96,6 +96,7 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 - `agent-relay unregister --id <id>` — Remove an agent from config
 - `agent-relay directory [query] [--json]` — Discover peers across projects and live listener state
 - `agent-relay status` — Show registered agents, live listener PIDs, queue depth, daemon, and voice usage
+- `agent-relay stats [--days <n>] [--json]` — Show 30-day rolling reliability metrics (`metrics-daily.json`) and zero-token state hygiene (stale listeners, queues, and dynamic threads)
 - `agent-relay doctor [--json]` — Read-only diagnostics for config, runtime CLIs, voice toolchain, and Discord intents/permissions
 - `agent-relay quota [--json] [--engine agy,codex,grok]` — Unified quota & telemetry across Antigravity, Codex, and Grok Build (alias: `usage`)
 - `agent-relay wait <agent_id>` — Arm standing background listener (`0% CPU` while idle)

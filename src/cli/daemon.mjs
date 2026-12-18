@@ -16,6 +16,28 @@ import {
 } from '../core/watchdog.mjs';
 import { makeStore } from './flags.mjs';
 
+export function surfaceCallbacks({ store, items, replyText, humanChannel, triggerOutbox }) {
+  if (!replyText?.trim() || replyText.trim() === 'NO_REPLY') return;
+  const seen = new Set();
+  for (const item of items || []) {
+    const surface = item?.meta?.surface_discord;
+    if (!surface?.channel_id || item.kind === 'notify') continue;
+    const { channel_id: channelId, bot_agent: agent, req_id: reqId } = surface;
+    const key = reqId || channelId;
+    if (seen.has(key) || (reqId && !store.hasSlaUnreported(reqId))) continue;
+    seen.add(key);
+    try {
+      const covered = channelId === humanChannel;
+      if (!covered) store.enqueueOutbox({ channel: 'discord', agent, channelId, body: replyText, plain: true });
+      if (reqId) store.clearSlaUnreported(reqId);
+      store.log(`PUSH_CALLBACK_SURFACED req=${reqId || '-'} channel=${channelId} agent=${agent}`);
+      if (!covered) triggerOutbox();
+    } catch (err) {
+      store.log(`PUSH_CALLBACK_ERR req=${reqId || '-'} ${err.message}`);
+    }
+  }
+}
+
 function readRequest(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
@@ -197,6 +219,7 @@ export async function cmdDaemon(positionals = [], flags = {}) {
       const lastHuman = [...(items || [])]
         .reverse()
         .find((it) => it && it.source_type === 'human' && String(it.channel || '').startsWith('discord:'));
+      let humanChannel;
       if (lastHuman) {
         let latestCfg = liveCfgFallback;
         try { latestCfg = loadConfig(config.configPath); } catch {}
@@ -222,10 +245,12 @@ export async function cmdDaemon(positionals = [], flags = {}) {
           voice,
           withText: Boolean(agentCfg?.runtime_options?.reply_with_text),
         });
+        humanChannel = channelId;
         store.log(`PUSH_AUTOREPLY_ENQUEUED id=${job.id} agent=${agentId} voice=${voice} chars=${replyText.length}`);
         triggerOutbox();
       }
 
+      surfaceCallbacks({ store, items, replyText, humanChannel, triggerOutbox });
       await replyToPeers(agentId, items, replyText, 'PUSH_PEER_AUTOREPLY');
     };
 

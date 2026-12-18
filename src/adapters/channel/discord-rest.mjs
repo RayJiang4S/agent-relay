@@ -355,7 +355,32 @@ export async function putBinaryWithRetry(url, buffer, contentType, maxAttempts =
   throw lastErr;
 }
 
-export function extractReplyContext(msg, maxChars = 60) {
+export function extractReplyDetail(msg, maxChars = 4000) {
+  const ref = msg?.referenced_message;
+  if (!ref || maxChars < 1) return null;
+  const author = String(ref.author?.global_name || ref.author?.username || '').replace(/[\r\n|]+/g, ' ').trim();
+  const parts = [];
+  const body = String(ref.content || '');
+  if (body.replace(/<@!?\d+>|<@&\d+>|<#\d+>/g, '').trim()) parts.push(body);
+  for (const embed of Array.isArray(ref.embeds) ? ref.embeds : []) {
+    for (const field of [embed?.title, embed?.description]) {
+      if (typeof field === 'string' && field.trim()) parts.push(field);
+    }
+  }
+  const files = Array.isArray(ref.attachments) ? ref.attachments : [];
+  if (files.length) {
+    const names = files.map(a => a?.filename).filter(Boolean);
+    parts.push(names.length
+      ? `[${files.length} attachment${files.length === 1 ? '' : 's'}: ${names.join(', ')}]`
+      : `[${files.length} attachments]`);
+  }
+  if (!parts.length) return null;
+  const chars = Array.from(parts.join('\n').replace(/\r\n/g, '\n'));
+  const text = chars.length > maxChars ? chars.slice(0, maxChars - 1).join('') + '…' : chars.join('');
+  return { author, text };
+}
+
+export function extractReplyContext(msg, maxChars = 4000) {
   const ref = msg?.referenced_message;
   if (!ref || typeof ref !== 'object') return '';
   const author = String(ref.author?.global_name || ref.author?.username || '').replace(/[\r\n|]+/g, ' ').trim();

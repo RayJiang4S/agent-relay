@@ -1,3 +1,4 @@
+import { surfaceCallbacks } from '../src/cli/daemon.mjs';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -2299,13 +2300,19 @@ test('Discord owner stops a live worker without errors, preserves handoff and in
   const deliver = (content, thread_id = 'topic', opts = {}) => runtime.deliver('worker',
     { runtime_options: { auto_reply: true } },
     createEnvelope({ channel: 'discord:room', target: 'worker', thread_id, msg_id: 'msg' + prompts.length,
-      content, meta: { discord_channel_id: 'room' }, attachments: content ? [] : ['a', 'b'] }),
+      content, meta: { discord_channel_id: 'room', ...(content === 'original request' ? {
+        surface_discord: { channel_id: 'room', req_id: 'stopped', bot_agent: 'owner' },
+      } : {}) }, attachments: content ? [] : ['a', 'b'] }),
     store, { awaitCompletion: true, ...opts });
   let run;
+  store.recordSlaRequest({ id: 'stopped', unreported: true, origin_channel_id: 'room', resolved_at: Date.now() });
   const running = deliver('original request', 'topic', {
     onRunStart: value => { run = value; },
     onRunFinish: (_, result) => finishes.push(result.aborted),
-    onError: () => events.push('error'), onReply: () => events.push('reply'),
+    onError: () => events.push('error'), onReply: args => {
+      events.push('reply');
+      surfaceCallbacks({ ...args, store, triggerOutbox() {} });
+    },
   });
   await pollUntil(() => run?.child?.pid);
   const child = run.child;
@@ -2323,6 +2330,7 @@ test('Discord owner stops a live worker without errors, preserves handoff and in
   assert.equal(run.killTimer, null);
   assert.deepEqual(events, []);
   assert.deepEqual(finishes, [true]);
+  assert.ok(store.hasSlaUnreported('stopped'));
   assert.ok(!metrics.includes('push_err'));
   assert.equal(clone.status, 'waiting');
   assert.equal(clone.last_error, '');
@@ -2355,4 +2363,52 @@ test('Discord owner stops a live worker without errors, preserves handoff and in
   const spec = await getRuntimeAdapter('grok-cli').buildCommand({ agentCfg: {}, prompt: 'correction', memoryOnly: true });
   assert.ok(spec.args.includes('--single=correction'));
   assert.ok(!spec.args.includes('--prompt-file'));
+});
+
+test('clone review survives worker and enqueue failures, then surfaces once through the owner', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-review-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const store = new RelayStateStore({ stateDir, quietStdout: true });
+  const config = { agents: { chief: {}, worker: {} } };
+  const clone = await store.upsertClone({ owner: 'chief', slug: 'task', agent: 'worker', channel_id: '123' });
+  const request = await sendPeerMessage({ config, store, fromAgent: clone.clone_id, toAgent: 'chief', body: 'check' });
+  store.resolveSlaByThread(request.thread_id);
+  await sendPeerMessage({ config, store, fromAgent: 'chief', toAgent: clone.clone_id, kind: 'reply', body: 'result' });
+  const [item] = store.drain('worker');
+  let triggers = 0, errors = 0;
+  const onReply = args => surfaceCallbacks({ ...args, store, triggerOutbox: () => triggers++ });
+  const runtime = new PushRuntimeAdapter('test');
+  const run = async code => {
+    runtime.buildCommand = async () => ({ bin: process.execPath, args: ['-e', code], timeoutMs: 5000 });
+    await runtime.deliver('worker', { runtime_options: { auto_reply: true } }, item, store,
+      { awaitCompletion: true, onReply, onError: () => errors++ });
+  };
+  await assert.rejects(run('process.exit(1)'), /exit_code=1/);
+  assert.equal(errors, 1);
+  const items = [item, item];
+  for (const replyText of [' ', 'NO_REPLY']) onReply({ items, replyText });
+  assert.ok(store.hasSlaUnreported(request.id));
+  const enqueue = store.enqueueOutbox;
+  store.enqueueOutbox = () => { throw new Error('disk full'); };
+  onReply({ items, replyText: 'review' });
+  assert.ok(store.hasSlaUnreported(request.id));
+  assert.equal(triggers, 0);
+  store.enqueueOutbox = enqueue;
+  await run('console.log("review")');
+  assert.equal(store.hasSlaUnreported(request.id), false);
+  onReply({ items, replyText: 'duplicate' });
+  assert.equal(triggers, 1);
+  const jobs = store.claimOutboxJobs();
+  assert.equal(jobs.length, 1);
+  const { id, created_at, ...job } = jobs[0].job;
+  assert.deepEqual(job, { channel: 'discord', agent: 'chief', channelId: '123', body: 'review', plain: true });
+});
+
+test('same-channel human delivery covers duplicate callback items', () => {
+  const item = { meta: { surface_discord: { req_id: 'r', channel_id: 'room' } } };
+  const cleared = [];
+  const store = { hasSlaUnreported: () => true, clearSlaUnreported: id => cleared.push(id),
+    log() {}, enqueueOutbox: assert.fail };
+  surfaceCallbacks({ store, items: [item, item], replyText: 'done', humanChannel: 'room', triggerOutbox: assert.fail });
+  assert.deepEqual(cleared, ['r']);
 });

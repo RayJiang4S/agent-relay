@@ -302,14 +302,15 @@ export class RelayStateStore {
       const previous = entries.find(e => e.id === entry.id);
       const next = previous?.alerted_at ? { ...entry, alerted_at: previous.alerted_at } : entry;
       return entries.filter(e =>
-        (e.alerted_at || e.expires_at) >= cutoff && e.id !== entry.id &&
-        !(e.thread_id === entry.thread_id && e.from_actor === entry.from_actor && e.to_actor === entry.to_actor)
+        (e.resolved_at || e.alerted_at || e.expires_at) >= cutoff && e.id !== entry.id &&
+        (e.unreported || e.thread_id !== entry.thread_id ||
+          e.from_actor !== entry.from_actor || e.to_actor !== entry.to_actor)
       ).concat(next);
     });
   }
 
-  resolveSlaByThread(threadId) {
-    return this.updateSlaRequests(entries => entries.filter(e => e.thread_id !== threadId));
+  resolveSlaByThread(threadId, now = Date.now()) {
+    return this.resolveSla({ threadId, kind: 'reply', now });
   }
 
   resolveSla({ threadId, fromActor, toActor, kind, now = Date.now() }) {
@@ -318,8 +319,33 @@ export class RelayStateStore {
       // Clone routing can replace the original peer thread with a Discord thread.
       const reverse = fromActor && toActor && e.to_actor === fromActor && e.from_actor === toActor &&
         (!e.created_at || now >= e.created_at);
-      return !threadReply && !reverse;
+      if (!threadReply && !reverse) return true;
+      if (!e.unreported || !e.origin_channel_id) return false;
+      e.resolved_at ||= now;
+      return true;
     }));
+  }
+
+  claimSlaSurface({ threadId, fromActor, toActor, kind, now = Date.now() }) {
+    if (kind === 'notify') return null;
+    let surface = null;
+    this.updateSlaRequests(entries => {
+      const matches = entries.filter(e => e.unreported && e.origin_channel_id &&
+        e.to_actor === fromActor && e.from_actor === toActor && (!e.created_at || now >= e.created_at));
+      const entry = matches.find(e => e.thread_id === threadId) || matches[0];
+      if (!entry) return;
+      entry.resolved_at ||= now;
+      surface = { channel_id: entry.origin_channel_id, bot_agent: entry.origin_bot_agent, req_id: entry.id };
+    });
+    return surface;
+  }
+
+  hasSlaUnreported(reqId) {
+    return this.readSlaRequests().some(e => e.id === reqId && e.unreported);
+  }
+
+  clearSlaUnreported(reqId) {
+    return this.updateSlaRequests(entries => entries.filter(e => e.id !== reqId || !e.unreported));
   }
 
   _withStateLock(file, fn) {

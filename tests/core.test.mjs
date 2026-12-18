@@ -853,14 +853,21 @@ async function cloneSlaFixture(t) {
 }
 
 for (const kind of ['request', 'notify', 'reply']) {
-  test(`reverse ${kind} to a Discord clone clears the original peer SLA`, async t => {
+  test(`reverse ${kind} to a Discord clone stops alerts while preserving pending delivery`, async t => {
     const { store, clone, alerts, watchdog, send } = await cloneSlaFixture(t);
     const original = await send(clone.clone_id, 'chief', 'request', 1);
     assert.match(original.thread_id, /^rel_/);
     assert.deepEqual(store.readSlaRequests().map(e => e.id), [original.id]);
     const response = await send('chief', clone.clone_id, kind, 60);
     assert.equal(response.thread_id, 'discord:thread:123');
-    assert.deepEqual(store.readSlaRequests().map(e => e.id), kind === 'request' ? [response.id] : []);
+    const [pending, ...active] = store.readSlaRequests();
+    assert.equal(pending.id, original.id);
+    assert.ok(pending.resolved_at && pending.unreported);
+    assert.deepEqual(active.map(e => e.id), kind === 'request' ? [response.id] : []);
+    const [incoming] = store.drain('worker');
+    assert.deepEqual(incoming.meta.surface_discord, kind === 'notify' ? undefined : {
+      channel_id: '123', bot_agent: 'chief', req_id: original.id,
+    });
     await watchdog.tick(Date.now() + 2000);
     assert.deepEqual(alerts, []);
     assert.equal(store.drain('chief').concat(store.drain('worker')).some(e => e.channel === 'system:sla-watchdog'), false);
@@ -873,10 +880,23 @@ test('Discord SLA alerts use Chinese names and durations and link only Discord t
   const [first] = store.readSlaRequests();
   await watchdog.tick(first.created_at + 90000);
   await send('chief', clone.clone_id, 'request', 60);
-  const [second] = store.readSlaRequests();
+  const second = store.readSlaRequests().find(e => !e.resolved_at);
   await watchdog.tick(second.created_at + 60000);
   assert.equal(alerts.length, 2);
   for (const alert of alerts) assert.equal(alert.title, '⏰ 协作响应超时提醒');
   assert.equal(alerts[0].body, '审阅分身 → 协调员 已等待 2 分钟（超时阈值 5 秒），当前接收方状态：离线未监听。');
   assert.equal(alerts[1].body, '协调员 → 审阅分身 已等待 1 分钟（超时阈值 1 分钟），当前接收方状态：离线未监听。 <#123>');
+});
+
+test('ordinary owner requests cannot surface, thread resolution preserves the callback', async t => {
+  const { store, clone, send } = await cloneSlaFixture(t);
+  await send('chief', clone.clone_id, 'request', 60);
+  assert.equal(store.drain('worker')[0].meta.surface_discord, undefined);
+  const original = await send(clone.clone_id, 'chief', 'request', 60);
+  const [row] = store.resolveSlaByThread(original.thread_id);
+  assert.ok(row.resolved_at && row.unreported);
+  await send('chief', clone.clone_id, 'reply', 0);
+  assert.equal(store.drain('worker')[0].meta.surface_discord.req_id, original.id);
+  store.clearSlaUnreported(original.id);
+  assert.equal(store.hasSlaUnreported(original.id), false);
 });

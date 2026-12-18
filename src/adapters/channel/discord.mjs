@@ -32,6 +32,7 @@ import {
   discordRestMultipart,
   downloadAttachments,
   extractReplyContext,
+  extractReplyDetail,
   formatDiscordHttpError,
   missingChannelPermissions,
   prependMentions,
@@ -40,6 +41,26 @@ import {
   splitPlainChunks,
   trackedRest,
 } from './discord-rest.mjs';
+
+export async function resolveReplyDetail({
+  msg, channelId, replyTo, token, store, rest = discordRest, apiBase = DISCORD_API, maxChars = 4000,
+}) {
+  if (replyTo && replyTo !== '-' && !msg.referenced_message) {
+    let timer;
+    try {
+      const res = await Promise.race([
+        trackedRest(store, rest, 'GET', `/channels/${channelId}/messages/${replyTo}`, token, undefined, 1, apiBase),
+        new Promise(resolve => { timer = setTimeout(resolve, 2000); }),
+      ]);
+      if (res?.ok && res.data) msg = { ...msg, referenced_message: res.data };
+    } catch {
+      // A deleted or inaccessible reference must never drop the incoming message.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return extractReplyDetail(msg, maxChars);
+}
 
 const GATEWAY_URL = 'wss://gateway.discord.gg/?v=10&encoding=json';
 export const INTENTS = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 15); // GUILDS | GUILD_MESSAGES | GUILD_MESSAGE_REACTIONS | MESSAGE_CONTENT
@@ -59,6 +80,7 @@ export {
   discordRest,
   discordRestJson,
   extractReplyContext,
+  extractReplyDetail,
   groupBindingsByToken,
   matchDiscordInboundBindings,
   missingChannelPermissions,
@@ -371,6 +393,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
             }
             if (matchedEntries.length === 0) return;
 
+            let replyDetail;
             for (const { binding: liveBinding, inheritedFromParent, parentChannelId } of matchedEntries) {
               const targetAgent = String(liveBinding.agent);
               const baseLabel = liveBinding.label || `discord:#${targetAgent}`;
@@ -396,7 +419,20 @@ export class DiscordChannelAdapter extends ChannelAdapter {
               const replyTo = msg.message_reference?.message_id
                 ? String(msg.message_reference.message_id)
                 : '-';
-              const replyCtx = extractReplyContext(msg);
+              if (replyDetail === undefined) {
+                replyDetail = await resolveReplyDetail({ msg, channelId, replyTo, token, store });
+              }
+              const quote = {};
+              if (replyDetail) {
+                const { text, author } = replyDetail;
+                if (!text.includes('\n') && text.length <= 80) {
+                  const snippet = text.replace(/[\r\n|]+/g, ' ').replace(/\s+/g, ' ').trim();
+                  quote.reply_to_ctx = author ? `${author}:"${snippet}"` : `"${snippet}"`;
+                } else {
+                  quote.reply_to_full = text;
+                  quote.reply_to_author = author;
+                }
+              }
               const voiceInput = isVoiceMessage(msg);
               const audioAtt = Array.isArray(msg.attachments) ? msg.attachments.find(isAudioAttachment) : null;
               const voiceDurationSecs =
@@ -426,7 +462,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                   ...(parentChannelId ? { discord_parent_channel_id: parentChannelId } : {}),
                   ...(inheritedFromParent ? { inherited_from_parent: true } : {}),
                   input_mode: voiceInput ? 'voice' : 'text',
-                  ...(replyCtx ? { reply_to_ctx: replyCtx } : {}),
+                  ...quote,
                   ...(voiceDurationSecs !== undefined ? { voice_duration_secs: voiceDurationSecs } : {}),
                 },
               });

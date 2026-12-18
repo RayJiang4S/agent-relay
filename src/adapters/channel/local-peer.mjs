@@ -50,6 +50,8 @@ export async function sendPeerMessage({
   fromAgent = from.actor;
   toAgent = to.agentId;
   meta = { ...meta };
+  delete meta.surface_discord;
+  const originalThread = threadId;
   if (to.clone) {
     if (!from.clone && threadId) meta.reply_thread_id = threadId;
     threadId = to.clone.thread_id;
@@ -91,9 +93,14 @@ export async function sendPeerMessage({
   }
   const runtimeName = auth.toCfg.runtime || 'wait-queue';
   const runtime = getRuntimeAdapter(runtimeName);
-  store.resolveSla?.({
+  const callback = {
     threadId: envelope.thread_id, fromActor: from.actor, toActor: to.actor, kind, now: Date.now(),
-  }) ?? (kind === 'reply' && store.resolveSlaByThread?.(envelope.thread_id));
+  };
+  if (to.clone && kind !== 'notify') {
+    const surface = store.claimSlaSurface?.({ ...callback, threadId: originalThread || envelope.thread_id });
+    if (surface) envelope.meta.surface_discord = surface;
+  }
+  store.resolveSla?.(callback) ?? (kind === 'reply' && store.resolveSlaByThread?.(envelope.thread_id));
   const queued = runtime.mode === 'push' && !forceLocal && (queuePush || store.getDaemonStatus().alive);
   if (queued) await store.queueClone?.(envelope.thread_id, toAgent);
   const track = kind === 'request' && slaSec > 0 && Number.isSafeInteger(slaSec);
@@ -105,6 +112,11 @@ export async function sendPeerMessage({
       from_actor: from.actor, from_agent: from.agentId, to_actor: to.actor, to_agent: to.agentId,
       to_runtime_mode: runtime.mode, created_at: now, expires_at: now + slaSec * 1000,
       sla_sec: slaSec, alerted_at: 0,
+      ...(from.clone?.channel_id && String(from.clone.thread_id || '').startsWith('discord:thread:') ? {
+        origin_channel_id: String(from.clone.channel_id),
+        origin_bot_agent: String(from.clone.owner || from.clone.parent_agent || from.agentId),
+        unreported: true,
+      } : {}),
     });
   }
   let result;

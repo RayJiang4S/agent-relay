@@ -165,7 +165,7 @@ export class ListenerDropWatchdog {
   }
 
   async _checkSla(now, cfg) {
-    const due = e => !e.alerted_at && now >= e.expires_at;
+    const due = e => !e.alerted_at && !e.resolved_at && now >= e.expires_at;
     if (!this.store.readSlaRequests().some(due)) return;
     const claimed = [];
     this.store.updateSlaRequests(entries => {

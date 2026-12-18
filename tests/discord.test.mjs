@@ -17,6 +17,8 @@ import {
   handleDiscordReactionAdd,
   INTENTS,
   extractReplyContext,
+  extractReplyDetail,
+  resolveReplyDetail,
   groupBindingsByToken,
   missingChannelPermissions,
   resolveMentionUserIds,
@@ -1730,4 +1732,65 @@ test('Discord stop checks live owner and bot scope, deduplicates clicks and fall
   await click();
   assert.equal(calls.length, 4);
   assert.equal(activePushRuns.get('room:msg'), entry);
+});
+
+test('reply detail preserves all fields and counts Unicode code points including ellipsis', () => {
+  const detail = ref => extractReplyDetail({ referenced_message: ref });
+  const suffix = '\nA\nB\nC\nD\n[2 attachments: a.pdf, b.png]';
+  const body = '🚀'.repeat(4000 - suffix.length - 2) + '\nx';
+  const ref = { author: { global_name: ' team|\nlead ' }, content: body.replace('\n', '\r\n'),
+    embeds: [{ title: 'A', description: 'B' }, { title: 'C', description: 'D' }],
+    attachments: [{ filename: 'a.pdf' }, { filename: 'b.png' }] };
+  assert.deepEqual(detail(ref), { author: 'team lead', text: body + suffix });
+  assert.equal(detail({ content: '🚀'.repeat(4001) }).text, '🚀'.repeat(3999) + '…');
+  assert.equal(detail({ content: '<@123>', embeds: ref.embeds }).text, 'A\nB\nC\nD');
+  assert.equal(detail({ attachments: [{}] }).text, '[1 attachments]');
+  assert.equal(detail({ content: '<@123>' }), null);
+  assert.equal(extractReplyContext({ referenced_message: { content: 'a'.repeat(4000) } }), '"' + 'a'.repeat(4000) + '"');
+});
+
+test('missing reply reference uses one GET and degrades on REST failures', async () => {
+  const args = { channelId: 'room', replyTo: 'id', msg: { content: 'main' }, token: 'mock', apiBase: 'mock' };
+  const calls = [];
+  const data = { content: 'source' };
+  const rest = async (...params) => { calls.push(params); return { ok: true, data }; };
+  assert.equal((await resolveReplyDetail({ ...args, rest })).text, 'source');
+  await resolveReplyDetail({ ...args, rest, msg: { referenced_message: data } });
+  await resolveReplyDetail({ ...args, rest, replyTo: '-' });
+  assert.deepEqual(calls, [['GET', '/channels/room/messages/id', 'mock', undefined, 1, 'mock']]);
+  for (const status of [403, 404, 'network', 'timeout']) {
+    let count = 0;
+    assert.equal(await resolveReplyDetail({ ...args, rest: async () => {
+      count++;
+      if (typeof status === 'string') throw new Error(status);
+      return { ok: false, status };
+    } }), null);
+    assert.equal(count, 1);
+  }
+  assert.deepEqual(args.msg, { content: 'main' });
+});
+
+test('full and legacy quotes render under the header before the body', () => {
+  for (const meta of [{ reply_to_full: 'a\nb', reply_to_author: 'team' },
+    { reply_to_ctx: 'x'.repeat(81) }, { reply_to_ctx: 'a\nb' }]) {
+    const out = formatInboundBatch([createEnvelope({ channel: 'discord:test', target: 'worker',
+      sender: { id: 'u' }, content: 'main', reply_to: 'q', meta })]);
+    assert.doesNotMatch(out, /reply_ctx=/);
+    assert.equal(out.slice(out.indexOf('\n') + 1),
+      `[QUOTED_REPLY msg_id=q${meta.reply_to_author ? ' from=team' : ''}]\n${meta.reply_to_full || meta.reply_to_ctx}\n[/QUOTED_REPLY]\nmain`);
+  }
+});
+
+test('merged batch retains each quote with its own reference ID', () => {
+  const message = (reply_to, meta) => createEnvelope({ channel: 'discord:test', target: 'worker',
+    sender: { id: 'u' }, content: 'main', reply_to, meta });
+  const out = formatInboundBatch([message('one', { reply_to_ctx: 'short' }),
+    message('two', { reply_to_full: 'long\ntext' })]);
+  assert.doesNotMatch(out, /reply_ctx=/);
+  assert.match(out, /msg_id=one\]\nshort\n\[\/QUOTED_REPLY\]\n\[QUOTED_REPLY msg_id=two\]\nlong\ntext/);
+});
+
+test('hung quote lookup releases the incoming message', { timeout: 5000 }, async () => {
+  assert.equal(await resolveReplyDetail({ msg: {}, channelId: 'room', replyTo: 'id',
+    rest: () => new Promise(() => {}) }), null);
 });

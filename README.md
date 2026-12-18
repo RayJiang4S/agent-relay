@@ -2,6 +2,8 @@
 
 **Zero-dependency, zero-CDP live-session relay bus** connecting **standing AI agent conversations across projects** (`local-peer` bus, works out of the box with **zero daemon and zero IM setup**) and optional external IM channels (Discord, with extensible adapters for Telegram, Slack, etc.).
 
+Discord replies carry up to 4,000 Unicode characters of quoted text, embed titles and descriptions, and filenames. When a Discord thread clone delegates a tracked request, the daemon posts the clone’s completed review back to that thread. Notifications and unrelated peer requests stay off Discord.
+
 ## Why `agent-relay`?
 
 Most existing bridges either:

@@ -128,7 +128,16 @@ export function formatInboundBatch(rawItems) {
     const allAttachments = bucket.flatMap((e) => e.attachments || []);
     const replyTo = bucket.map((e) => e.reply_to).find((r) => r && r !== '-') || '-';
     const replyCtx = bucket.map((e) => e.meta?.reply_to_ctx).find(Boolean) || '';
-    const replyCtxTag = replyCtx ? ` | reply_ctx=${replyCtx}` : '';
+    const quotes = [];
+    const useBlocks = bucket.some(({ meta }) => meta?.reply_to_full ||
+      meta?.reply_to_ctx?.length > 80 || meta?.reply_to_ctx?.includes('\n'));
+    for (const { meta, reply_to } of bucket) {
+      const text = meta?.reply_to_full || (useBlocks && meta?.reply_to_ctx);
+      if (!text) continue;
+      const author = String(meta.reply_to_author || '').replace(/[\r\n|]+/g, ' ').trim();
+      quotes.push(`[QUOTED_REPLY msg_id=${reply_to || '-'}${author ? ' from=' + author : ''}]\n${text}\n[/QUOTED_REPLY]`);
+    }
+    const replyCtxTag = !quotes.length && replyCtx ? ` | reply_ctx=${replyCtx}` : '';
     const mergedTag = bucket.length > 1 ? ` | merged=${bucket.length}` : '';
     const hintTag = last.sender.soft_hint ? ` | hint=${last.sender.soft_hint}` : '';
     const voiceEnv = [...bucket].reverse().find((e) => e.meta?.input_mode === 'voice');
@@ -152,7 +161,7 @@ export function formatInboundBatch(rawItems) {
     }
 
     const bodyLines = bucket.map((e) => (e.content || '').trim()).filter(Boolean);
-    const lines = [header, bodyLines.join('\n') || '(no text)'];
+    const lines = [header, ...quotes, bodyLines.join('\n') || '(no text)'];
     if (allAttachments.length > 0) {
       lines.push(`attachments: ${allAttachments.join(', ')}`);
     }

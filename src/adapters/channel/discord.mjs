@@ -94,6 +94,19 @@ function reactionPath(channelId, msgId, emoji = '🟥') {
   return `/channels/${channelId}/messages/${msgId}/reactions/${encodeURIComponent(emoji)}`;
 }
 
+async function reactionRest(store, rest, method, endpoint, token, body, apiBase, { action, channelId, msgId, ignoreStatus } = {}) {
+  try {
+    const res = await trackedRest(store, rest, method, endpoint, token, body, 3, apiBase);
+    if (!res?.ok && res?.status !== ignoreStatus) {
+      store?.log?.(`DISCORD_PUSH_REACTION_ERR action=${action} channel=${channelId} msg_id=${msgId} status=${res?.status ?? 'unknown'}`);
+    }
+    return res;
+  } catch (err) {
+    store?.log?.(`DISCORD_PUSH_REACTION_ERR action=${action} channel=${channelId} msg_id=${msgId} status=error err=${err?.message || err}`);
+    return null;
+  }
+}
+
 export async function handleDiscordReactionAdd({
   payload, botUserId, tokenRefs, initConfig, store, activePushRuns, rest = discordRest, apiBase,
 }) {
@@ -114,17 +127,17 @@ export async function handleDiscordReactionAdd({
 
   // A fast click can overtake the bot's initial PUT.
   await entry.ready;
-  const request = (method, path, body) =>
-    trackedRest(store, rest, method, path, entry.token, body, 1, apiBase).catch(() => null);
+  const sendReaction = (method, path, body, action, ignoreStatus) =>
+    reactionRest(store, rest, method, path, entry.token, body, apiBase, { action, channelId, msgId, ignoreStatus });
   const red = reactionPath(channelId, msgId);
-  const removed = await request('DELETE', red);
-  if (removed?.status === 403) await request('DELETE', red + '/@me');
-  await request('PUT', reactionPath(channelId, msgId, '⏹️') + '/@me');
-  await request('POST', `/channels/${channelId}/messages`, {
+  const removed = await sendReaction('DELETE', red, undefined, 'clear_red', 403);
+  if (removed?.status === 403) await sendReaction('DELETE', red + '/@me', undefined, 'clear_self_red');
+  await sendReaction('PUT', reactionPath(channelId, msgId, '⏹️') + '/@me', undefined, 'add_stop');
+  await sendReaction('POST', `/channels/${channelId}/messages`, {
     content: '⏹️ 已停止，前面那段话已替你留着，直接说怎么改就行。',
     message_reference: { message_id: msgId, fail_if_not_exists: false },
     allowed_mentions: { parse: [], replied_user: false },
-  });
+  }, 'confirm_stop');
 }
 
 export class DiscordChannelAdapter extends ChannelAdapter {
@@ -151,10 +164,11 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     const tokenRef = binding.bot_token_ref;
     const token = resolveSecret(tokenRef);
     if (!token) return;
-    const entry = { run, token, tokenRef, channelId, msgId };
+    const entry = { run, token, tokenRef, channelId, msgId, redAdded: false };
     this._activePushRuns.set(`${channelId}:${msgId}`, entry);
-    entry.ready = trackedRest(store, rest, 'PUT', reactionPath(channelId, msgId) + '/@me',
-      token, undefined, 1, apiBase).catch(() => {});
+    entry.ready = reactionRest(store, rest, 'PUT', reactionPath(channelId, msgId) + '/@me',
+      token, undefined, apiBase, { action: 'add_red', channelId, msgId })
+      .then((res) => { if (res?.ok) entry.redAdded = true; return res; });
     await entry.ready;
   }
 
@@ -166,9 +180,9 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     this._activePushRuns.delete(key);
     if (aborted) return;
     await entry.ready;
-    if (this._activePushRuns.has(key)) return;
-    await trackedRest(store, rest, 'DELETE', reactionPath(channelId, msgId) + '/@me',
-      entry.token, undefined, 1, apiBase).catch(() => {});
+    if (this._activePushRuns.has(key) || !entry.redAdded) return;
+    await reactionRest(store, rest, 'DELETE', reactionPath(channelId, msgId) + '/@me',
+      entry.token, undefined, apiBase, { action: 'remove_red', channelId, msgId });
   }
 
   stop() {

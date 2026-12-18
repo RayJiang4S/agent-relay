@@ -203,7 +203,8 @@ async function routeTask({ interaction, cfg, store, id, scope, channel, owner })
   requireValid(!id || menu || action);
   const archived = (menu?.[1] ?? action?.[2]) === '1';
   const clones = all.filter(c => (c.status === 'archived') === archived && (team || c.owner === scope));
-  const render = (filter, group) => taskPanel(cfg, clones, filter, archived, team, group, active && channel);
+  const waitingPeers = new Set((store.readSlaRequests?.() || []).filter(e => !e.resolved_at && e.from_actor).map(e => e.from_actor));
+  const render = (filter, group) => taskPanel(cfg, clones, filter, archived, team, group, active && channel, waitingPeers);
   if (!id) return render(scope, 1);
   if (!team && menu) return { denied: true };
   const resolve = key => resolveToken(team ? [scope, ...all.map(c => c.owner)] : [scope], key);

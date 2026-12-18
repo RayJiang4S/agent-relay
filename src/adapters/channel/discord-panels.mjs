@@ -43,10 +43,10 @@ function menu(custom_id, placeholder, items, page, pinned, selected) {
 }
 
 const TASK_STATES = {
-  running: ['🟢', '执行中'], queued: ['⏳', '排队中'], waiting: ['💤', '待命中'],
-  done: ['✅', '已完成'], failed: ['🔴', '执行失败'], archived: ['📦', '已归档'],
+  running: ['🟢', '执行中'], queued: ['⏳', '排队中'], waiting_peer: ['⏳', '等待协作中'],
+  waiting: ['💤', '待命中'], done: ['✅', '已完成'], failed: ['🔴', '执行失败'], archived: ['📦', '已归档'],
 };
-const TASK_PRIORITY = ['running', 'queued', 'failed', 'waiting', 'done', 'archived'];
+const TASK_PRIORITY = ['running', 'queued', 'waiting_peer', 'failed', 'waiting', 'done', 'archived'];
 
 function formatRelativeZh(ts, now) {
   if (!Number.isFinite(ts) || ts <= 0 || ts > now + 60_000) return '';
@@ -65,7 +65,7 @@ function taskEngine(agent, id) {
   return runtime;
 }
 
-function buildTaskEmbed(clones, scope, liveCfg, includeArchived) {
+function buildTaskEmbed(clones, scope, liveCfg, includeArchived, waitingPeers = null) {
   const ownerName = id => liveCfg.agents?.[id]?.name || id;
   const title = includeArchived ? `📦 ${scope === '*' ? '已归档任务' : short(ownerName(scope)) + ' 已归档'} · ${clones.length}` : `📋 ${scope === '*' ? '全部' : short(ownerName(scope)) + ' '}任务 · ${clones.length}`;
   if (!clones.length) return { title, description: includeArchived ? '暂无已归档任务。' : '暂无未归档任务。' };
@@ -74,13 +74,14 @@ function buildTaskEmbed(clones, scope, liveCfg, includeArchived) {
   const counts = new Map();
   const groups = new Map();
   for (const c of clones) {
-    counts.set(c.status, (counts.get(c.status) || 0) + 1);
+    const displayStatus = c.status === 'waiting' && waitingPeers?.has(c.clone_id) ? 'waiting_peer' : c.status;
+    counts.set(displayStatus, (counts.get(displayStatus) || 0) + 1);
     const ts = Math.max(Number(c.last_run_at) || 0, Number(c.updated_at) || 0);
     const time = formatRelativeZh(ts, now);
     const active = time ? ts : 0;
     const group = groups.get(c.owner) || { owner: c.owner, latest: 0, rows: [] };
     group.latest = Math.max(group.latest, active);
-    group.rows.push({ c, time, active, priority: TASK_PRIORITY.indexOf(c.status) });
+    group.rows.push({ c, displayStatus, time, active, priority: TASK_PRIORITY.indexOf(displayStatus) });
     groups.set(c.owner, group);
   }
   const coordinator = liveCfg.watchdog?.notify_agent;
@@ -96,8 +97,8 @@ function buildTaskEmbed(clones, scope, liveCfg, includeArchived) {
   let remaining = clones.length;
   for (const { owner, rows } of ordered) {
     rows.sort((a, b) => a.priority - b.priority || b.active - a.active);
-    for (const [i, { c, time }] of rows.entries()) {
-      const [icon, label] = TASK_STATES[c.status] || ['•', '未知状态'];
+    for (const [i, { c, displayStatus, time }] of rows.entries()) {
+      const [icon, label] = TASK_STATES[displayStatus] || ['•', '未知状态'];
       const engine = taskEngine(liveCfg.agents?.[c.runtime_agent], c.runtime_agent);
       // The clone store defaults missing names to the internal slug.
       const name = c.name && c.name !== c.slug && c.name !== c.clone_id ? c.name : '未命名任务';
@@ -120,7 +121,7 @@ function cleanFlowText(value) {
   return String(value ?? '').replace(/[`*~|]/g, '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-export function taskPanel(cfg, clones, scope, archived, team, group, channel) {
+export function taskPanel(cfg, clones, scope, archived, team, group, channel, waitingPeers = null) {
   const counts = new Map();
   for (const c of clones) counts.set(c.owner, (counts.get(c.owner) || 0) + 1);
   const components = [];
@@ -137,7 +138,7 @@ export function taskPanel(cfg, clones, scope, archived, team, group, channel) {
   if (channel) actions.push(button(`relay:task:arch:${tokenFor(channel)}:${flag}:${key}`, '🗂️ 归档当前任务', 4));
   components.push(row(...actions));
   const visible = clones.filter(c => scope === '*' || c.owner === scope);
-  return { embeds: [buildTaskEmbed(visible, scope, cfg, archived)], components };
+  return { embeds: [buildTaskEmbed(visible, scope, cfg, archived, waitingPeers)], components };
 }
 
 export function archivePanel(channel, clone, flag, key) {

@@ -1678,7 +1678,7 @@ test('Discord push registers 🟥 and removes only its own reaction after comple
   const binding = { agent: 'worker', channel_id: 'room', bot_token_ref: 'env:RELAY_TEST_PUSH_TOKEN' };
   const config = { channels: { discord: { bindings: [binding] } } };
   const calls = [];
-  const rest = async (method, path) => calls.push([method, path]);
+  const rest = async (method, path) => { calls.push([method, path]); return { ok: true }; };
   const path = '/channels/room/messages/msg/reactions/' + encodeURIComponent('🟥') + '/@me';
   const starting = adapter.registerPushRun({ config, run, rest });
   await adapter.finishPushRun({ run: { ...run }, rest });
@@ -1704,7 +1704,7 @@ test('Discord stop checks live owner and bot scope, deduplicates clicks and fall
     payload: { ...payload, ...change }, initConfig, botUserId: 'bot', tokenRefs: new Set(['ref']), activePushRuns,
     rest: async (method, path, token, body) => {
       calls.push([method, path, body]);
-      return { status: calls.length === 1 ? 403 : 204 };
+      return { ok: calls.length !== 1, status: calls.length === 1 ? 403 : 204 };
     }, ...opts,
   });
   for (const user_id of ['guest', 'bot', '']) await click({ user_id });
@@ -1793,4 +1793,69 @@ test('merged batch retains each quote with its own reference ID', () => {
 test('hung quote lookup releases the incoming message', { timeout: 5000 }, async () => {
   assert.equal(await resolveReplyDetail({ msg: {}, channelId: 'room', replyTo: 'id',
     rest: () => new Promise(() => {}) }), null);
+});
+
+test('Discord push reactions retry on 429, log failures and skip remove when add failed', async t => {
+  const adapter = new DiscordChannelAdapter();
+  process.env.RELAY_TEST_PUSH_RETRY_TOKEN = 'demo';
+  t.after(() => { delete process.env.RELAY_TEST_PUSH_RETRY_TOKEN; });
+  const logs = [];
+  const store = { log: line => logs.push(line), recordMetric: () => {} };
+  const binding = { agent: 'worker', channel_id: 'room', bot_token_ref: 'env:RELAY_TEST_PUSH_RETRY_TOKEN' };
+  const config = { channels: { discord: { bindings: [binding] } } };
+  let serverCalls = 0;
+  const server = http.createServer((req, res) => {
+    serverCalls++;
+    if (serverCalls === 1) {
+      res.writeHead(429, { 'Retry-After': '0.01' });
+      res.end(JSON.stringify({ message: 'rate limited' }));
+      return;
+    }
+    res.writeHead(204);
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const apiBase = 'http://127.0.0.1:' + server.address().port;
+  const run = { agentId: 'worker', channelId: 'room', msgId: 'm1' };
+  await adapter.registerPushRun({ config, store, run, apiBase });
+  assert.equal(serverCalls, 2);
+  await adapter.finishPushRun({ store, run, aborted: false, apiBase });
+  assert.equal(serverCalls, 3);
+  assert.deepEqual(logs, []);
+
+  // When PUT 🟥 fails after retries, log error and skip DELETE 🟥 on finish.
+  const failCalls = [];
+  const failRest = async (method, endpoint, _tok, _body, maxAttempts) => {
+    failCalls.push([method, endpoint, maxAttempts]);
+    return { ok: false, status: 500 };
+  };
+  const run2 = { agentId: 'worker', channelId: 'room', msgId: 'm2' };
+  await adapter.registerPushRun({ config, store, run: run2, rest: failRest });
+  await adapter.finishPushRun({ store, run: run2, aborted: false, rest: failRest });
+  assert.equal(failCalls.length, 1);
+  assert.equal(failCalls[0][2], 3);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /^DISCORD_PUSH_REACTION_ERR action=add_red channel=room msg_id=m2 status=500$/);
+});
+
+test('task panel shows ⏳ 等待协作中 for waiting clones with unresolved outbound SLA and reverts after resolution', async t => {
+  const { store, invoke, initConfig } = interactionFixture(t);
+  initConfig.agents.local = { name: '👑 本尊' };
+  await store.upsertClone({ clone_id: 'local/coop', runtime_agent: 'worker', channel_id: 'room1', status: 'waiting' });
+  await store.upsertClone({ clone_id: 'local/idle', runtime_agent: 'worker', channel_id: 'room2', status: 'waiting' });
+  store.recordSlaRequest({
+    id: 'sla-1', thread_id: 'rel_1', from_actor: 'local/coop', from_agent: 'worker',
+    to_actor: 'hub', to_agent: 'hub', created_at: Date.now(), expires_at: Date.now() + 60_000, sla_sec: 60, alerted_at: 0,
+  });
+  const activeDesc = (await invoke('task', {}, 'reader', 'local')).data.embeds[0].description;
+  assert.match(activeDesc, /⏳ 等待协作中 1 · 💤 待命中 1/);
+  assert.match(activeDesc, /⏳ <#room1>\n　Codex · 等待协作中/);
+  assert.match(activeDesc, /💤 <#room2>\n　Codex · 待命中/);
+
+  store.resolveSlaByThread('rel_1');
+  const settledDesc = (await invoke('task', {}, 'reader', 'local')).data.embeds[0].description;
+  assert.doesNotMatch(settledDesc, /等待协作中/);
+  assert.match(settledDesc, /💤 待命中 2/);
+  assert.match(settledDesc, /💤 <#room1>\n　Codex · 待命中/);
 });

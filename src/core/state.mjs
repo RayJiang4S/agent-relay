@@ -115,7 +115,7 @@ export class RelayStateStore {
     return { recovered, expired };
   }
 
-  claimOutboxJobs() {
+  claimOutboxJobs(limit = Infinity) {
     this.ensureDirs();
     this.recoverStaleOutboxJobs();
     const files = fs
@@ -130,6 +130,7 @@ export class RelayStateStore {
         fs.renameSync(src, dst);
         const job = JSON.parse(fs.readFileSync(dst, 'utf8'));
         claimed.push({ file: dst, job });
+        if (claimed.length >= limit) break;
       } catch {
         try { fs.unlinkSync(dst); } catch {}
       }

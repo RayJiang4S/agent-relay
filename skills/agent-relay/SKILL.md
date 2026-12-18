@@ -74,6 +74,8 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
 
 ## 4. Owners, Logical Clones & Runtime Switching
 
+For a supervised daemon, use `agent-relay daemon reload --drain [--timeout 300] [--json]` to finish active work and preserve queued messages across restart.
+
 A clone keeps its address and thread when its engine (`runtime_agent`) changes.
 Use `<owner>` for the standing lead, `<slug>` for a sibling, and `<owner>/<slug>` across owners.
 Static agent IDs take precedence over bare slugs. Resolve ambiguous names before sending.

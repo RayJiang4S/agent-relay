@@ -24,7 +24,8 @@ import { formatInboundBatch } from '../src/core/envelope.mjs';
 
 const NETWORK_SUBCOMMANDS = new Set(['daemon', 'reply', 'discord', 'test-push', 'doctor', 'quota', 'usage']);
 
-async function ensureEnvProxyForNetwork(sub, flags) {
+async function ensureEnvProxyForNetwork(sub, flags, positionals) {
+  if (sub === 'daemon' && positionals?.[0] === 'reload') return;
   if (!NETWORK_SUBCOMMANDS.has(sub)) return;
   if (sub === 'reply' && flags.async) return;
   if (flags['api-base'] && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(String(flags['api-base']))) {
@@ -45,9 +46,11 @@ async function ensureEnvProxyForNetwork(sub, flags) {
       };
       process.on('SIGINT', forward);
       process.on('SIGTERM', forward);
+      process.on('SIGUSR1', forward);
       child.once('exit', (code, signal) => {
         process.off('SIGINT', forward);
         process.off('SIGTERM', forward);
+        process.off('SIGUSR1', forward);
         if (typeof code === 'number') {
           process.exit(code);
         }
@@ -83,7 +86,7 @@ async function main() {
     usage();
     return 0;
   }
-  await ensureEnvProxyForNetwork(sub, flags);
+  await ensureEnvProxyForNetwork(sub, flags, positionals);
 
   if (sub === 'format-stdin') {
     const raw = fs.readFileSync(0, 'utf8');
@@ -98,7 +101,7 @@ async function main() {
   if (sub === 'directory' || sub === 'who' || sub === 'ls') return cmdDirectory(positionals, flags);
   if (sub === 'register') return cmdRegister(flags);
   if (sub === 'unregister') return cmdUnregister(flags);
-  if (sub === 'daemon') return cmdDaemon(flags);
+  if (sub === 'daemon') return cmdDaemon(positionals, flags);
   if (sub === 'wait') return cmdWait(positionals, flags);
   if (sub === 'clones') return cmdClones(positionals, flags);
   if (sub === 'send') return cmdSend(flags);

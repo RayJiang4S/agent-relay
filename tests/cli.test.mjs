@@ -1103,3 +1103,101 @@ test('wait prefixes only fresh nonempty quota hints and otherwise preserves ever
     assert.deepEqual(out, Buffer.from(prefix + formatInboundBatch([item]) + '\n'));
   }
 });
+
+async function drainFixture(t, workerMs = 700) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-drain-'));
+  const cfg = path.join(tmp, 'config.json');
+  const command = path.join(tmp, 'mock.mjs');
+  const starts = path.join(tmp, 'starts');
+  const store = new RelayStateStore({ stateDir: path.join(tmp, 'state'), attachmentDir: path.join(tmp, 'att') });
+  fs.writeFileSync(command, `#!/usr/bin/env node
+import fs from 'node:fs';
+const parent = process.ppid;
+setInterval(() => { if (process.ppid !== parent) process.exit(0); }, 50).unref();
+fs.appendFileSync(${JSON.stringify(starts)}, 'x');
+setTimeout(() => {
+  fs.writeFileSync(process.argv[process.argv.indexOf('-o') + 1], 'finished');
+}, ${workerMs});
+`, { mode: 0o755 });
+  fs.writeFileSync(cfg, JSON.stringify({
+    state_dir: store.stateDir, attachment_dir: path.join(tmp, 'att'),
+    agents: {
+      chief: { name: 'Chief', runtime: 'wait-queue' },
+      worker: { name: 'Worker', runtime: 'codex-exec',
+        runtime_options: { command, cwd: tmp, auto_reply: true, debounce_ms: 0, max_concurrency: 1 } },
+    },
+    channels: { discord: { enabled: false, bindings: [] } },
+    watchdog: { enabled: false },
+  }));
+  const children = [];
+  const start = (...args) => {
+    const child = spawn(process.execPath, [path.resolve('bin/agent-relay.mjs'), 'daemon', '--config', cfg, ...args],
+      { env: { ...process.env, NODE_USE_ENV_PROXY: '1' }, timeout: 12000 });
+    children.push(child);
+    child.output = '';
+    child.errors = '';
+    child.stdout.on('data', chunk => { child.output += chunk; });
+    child.stderr.on('data', chunk => { child.errors += chunk; });
+    child.exited = new Promise(resolve => child.once('exit', resolve));
+    return child;
+  };
+  t.after(async () => {
+    for (const child of children) if (child.exitCode === null && !child.signalCode) child.kill();
+    await Promise.all(children.map(child => child.exited));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const first = start();
+  await pollUntil(() => store.getDaemonStatus().pid === first.pid);
+  const request = { target: 'worker', source_type: 'agent', sender: { id: 'chief' },
+    kind: 'request', thread_id: 'drain-test', id: 'one', content: 'first' };
+  store.enqueue('worker', request);
+  await pollUntil(() => fs.existsSync(starts) && store.readListenerState('worker')?.running_pid);
+  const second = { ...request, id: 'two', content: 'second' };
+  store.enqueue('worker', second);
+  return { first, start, store, second, starts };
+}
+
+test('SIGUSR1 finishes the active worker and preserves the next request on disk', async t => {
+  const { first, store, second, starts } = await drainFixture(t);
+  first.kill('SIGUSR1');
+  assert.equal(await first.exited, 0, first.errors);
+  assert.equal(fs.readFileSync(starts, 'utf8'), 'x');
+  assert.deepEqual(JSON.parse(fs.readFileSync(store.queuePath('worker'), 'utf8')), second);
+  assert.equal(JSON.parse(fs.readFileSync(store.queuePath('chief'), 'utf8')).content, 'finished');
+  assert.match(fs.readFileSync(store.logFile, 'utf8'), /DAEMON_DRAIN_COMPLETE timed_out=false remaining_workers=0/);
+  assert.equal(store.getDaemonStatus().pid, 0);
+});
+
+test('daemon reload bounds a slow worker and reports missing supervisor', async t => {
+  const { first, start, store } = await drainFixture(t, 5500);
+  const reload = start('reload', '--drain', '--timeout', '1', '--respawn-timeout', '1', '--json');
+  assert.equal(await first.exited, 0);
+  await pollUntil(() => reload.exitCode !== null && reload.output);
+  assert.equal(reload.exitCode, 1);
+  const result = JSON.parse(reload.output);
+  assert.equal(result.error, 'daemon_not_respawned');
+  assert.equal(result.old_pid, first.pid);
+  assert.ok(result.drain_ms >= 950 && result.drain_ms < 4000);
+  assert.match(reload.errors, /start manually/);
+  assert.match(fs.readFileSync(store.logFile, 'utf8'), /DAEMON_DRAIN_COMPLETE timed_out=true remaining_workers=1/);
+  assert.equal(fs.existsSync(path.join(store.stateDir, 'daemon-reload.json')), false);
+});
+
+test('daemon reload detects supervisor respawn and replacement processes pending work', async t => {
+  const { first, start, store, starts } = await drainFixture(t);
+  const reload = start('reload', '--drain', '--respawn-timeout', '5', '--json');
+  assert.equal(await first.exited, 0);
+  assert.equal(store.peekCount('worker'), 1);
+  const replacement = start();
+  await pollUntil(() => reload.exitCode !== null && reload.output);
+  assert.equal(reload.exitCode, 0, reload.errors);
+  const result = JSON.parse(reload.output);
+  assert.equal(result.ok, true);
+  assert.equal(result.old_pid, first.pid);
+  assert.equal(result.new_pid, replacement.pid);
+  assert.notEqual(result.new_pid, first.pid);
+  assert.equal(result.total_ms, result.drain_ms + result.respawn_ms);
+  await pollUntil(() => store.peekCount('chief') === 2);
+  assert.equal(fs.readFileSync(starts, 'utf8'), 'xx');
+  assert.equal(store.peekCount('worker'), 0);
+});

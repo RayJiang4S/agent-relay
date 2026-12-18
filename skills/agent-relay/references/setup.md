@@ -53,6 +53,14 @@ Register standing conversations in `~/.config/agent-relay/config.json` (or via C
    - **0-Token Slash Commands (`/quota` & `/status`)**: sync Guild commands once onto a single coordinator Bot via `agent-relay discord sync-commands --agent <coordinator_id> --guild <guild_id> [--commands quota,status] [--clear]` (requires Bot `applications.commands` OAuth2 scope). Commands default to ephemeral replies (`flags: 64`, optional `public: true`), `/quota` immediately sends Deferred Thinking (`type: 5`) to beat Discord's 3s ACK limit, and callers are gated by `allowed_agents: ["*"]` or `channels.discord.slash_commands.allowed_roles` / `allowed_users`.
 4. Run `agent-relay daemon --quiet` persistently via macOS LaunchAgent (`~/Library/LaunchAgents/com.agent-relay.daemon.plist`) or Linux `systemd --user` (`--quiet` keeps rotating logs in `state/relay.log` only, preventing duplicate unrotated `stdout.log` growth).
 
+### Graceful daemon reload
+
+Run `agent-relay daemon reload --drain [--timeout 300] [--json]` with the same `--config <path>` as the daemon. Bare `daemon reload` also drains. Use this only after the running daemon has the SIGUSR1 handler. Older Node processes may start the debugger on SIGUSR1.
+
+The CLI signals the daemon locally without invoking a model. New push messages and pending outbox jobs stay on disk. Active workers and the current send share a 300-second deadline. On timeout the daemon exits even if work is unfinished. Check `DAEMON_DRAIN_COMPLETE` in `relay.log` for timeouts. Work already claimed may be interrupted.
+
+Configure launchd `KeepAlive` or systemd `Restart=always` to restart after exit code 0. The CLI waits another 15 seconds for a replacement (override with `--respawn-timeout <sec>`). If it reports `daemon_not_respawned`, start `agent-relay daemon` manually. Direct SIGUSR1 drains and exits without checking for a replacement.
+
 ## 4. Optional: Dual-Tier Voice Replies (`VoiceAdapter`)
 
 `agent-relay` detects native Discord voice messages (`flags: 8192` or audio attachments), downloads the audio file for the agent's native multimodal audio understanding, and marks the envelope header with `input_mode=voice`.

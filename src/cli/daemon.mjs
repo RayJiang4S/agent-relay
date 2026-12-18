@@ -1,11 +1,13 @@
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import fs from 'node:fs';
 import { resolveAllDiscordBindings } from '../adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../adapters/channel/local-peer.mjs';
 import { createChannelAdapter, hasChannelAdapter } from '../adapters/channel/registry.mjs';
-import { getRuntimeAdapter } from '../adapters/runtime/registry.mjs';
+import { getRuntimeAdapter, listRuntimeAdapters } from '../adapters/runtime/registry.mjs';
 import { formatPushErrorBody } from '../adapters/runtime/push-runner.mjs';
 import { loadConfig } from '../core/config.mjs';
-import { isAgentRelayProcess, terminateAndWait } from '../core/proc.mjs';
+import { isAgentRelayProcess, isPidAlive, terminateAndWait } from '../core/proc.mjs';
 import {
   buildDropAlertBody,
   buildPushFailureAlertBody,
@@ -14,7 +16,83 @@ import {
 } from '../core/watchdog.mjs';
 import { makeStore } from './flags.mjs';
 
-export async function cmdDaemon(flags) {
+function readRequest(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+
+async function poll(check, interval, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const result = check();
+    if (result) return result;
+    const left = deadline - Date.now();
+    if (left <= 0) return null;
+    await delay(Math.min(interval, left));
+  }
+}
+
+async function cmdDaemonReload(flags) {
+  const timeout = Number(flags.timeout ?? 300);
+  const respawn = Number(flags['respawn-timeout'] ?? 15);
+  if (![timeout, respawn].every(n => n > 0 && Number.isFinite(n * 1000))) {
+    console.error('daemon reload requires positive finite seconds for --timeout and --respawn-timeout');
+    return 2;
+  }
+  const store = makeStore(loadConfig(flags.config), { quietStdout: true });
+  const { alive, pid: oldPid, started_at: oldStartedAt } = store.getDaemonStatus();
+  const fail = (error, message, details = {}) => {
+    if (flags.json) console.log(JSON.stringify({ ok: false, error, ...details }));
+    console.error(`${error}: ${message}`);
+    return 1;
+  };
+  if (!alive || !isAgentRelayProcess(oldPid)) return fail('daemon_not_running', 'no running agent-relay daemon');
+
+  const file = path.join(store.stateDir, 'daemon-reload.json');
+  const tmp = `${file}.tmp.${process.pid}`;
+  const start = Date.now();
+  const cleanup = () => {
+    if (readRequest(file)?.pid === oldPid) fs.rmSync(file, { force: true });
+  };
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ pid: oldPid, timeout_ms: timeout * 1000, requested_at: start }),
+      { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, file);
+    process.kill(oldPid, 'SIGUSR1');
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    cleanup();
+    return fail('daemon_reload_failed', err.message);
+  }
+
+  const stopped = await poll(() => !isPidAlive(oldPid), 100, timeout * 1000 + 5000);
+  cleanup();
+  if (!stopped) return fail('daemon_drain_timeout', `daemon still running (pid=${oldPid})`);
+  const exited = Date.now();
+  const drain_ms = exited - start;
+  const next = await poll(() => {
+    const st = store.getDaemonStatus();
+    return st.alive && (st.pid !== oldPid || st.started_at > oldStartedAt) && isAgentRelayProcess(st.pid) && st;
+  }, 150, respawn * 1000);
+  if (!next) {
+    return fail('daemon_not_respawned',
+      `daemon exited cleanly after drain (old_pid=${oldPid}), but no supervisor respawned it within ${respawn}s; start manually with 'agent-relay daemon'`,
+      { old_pid: oldPid, drain_ms });
+  }
+  const end = Date.now();
+  const respawn_ms = end - exited;
+  console.log(flags.json
+    ? JSON.stringify({ ok: true, old_pid: oldPid, new_pid: next.pid, drain_ms, respawn_ms, total_ms: end - start })
+    : `daemon reloaded old_pid=${oldPid} new_pid=${next.pid} drain_ms=${drain_ms} respawn_ms=${respawn_ms}`);
+  return 0;
+}
+
+export async function cmdDaemon(positionals = [], flags = {}) {
+  if (!Array.isArray(positionals)) { flags = positionals || {}; positionals = []; }
+  if (positionals.length === 1 && positionals[0] === 'reload') return cmdDaemonReload(flags);
+  if (positionals.length) {
+    console.error('Usage: agent-relay daemon [--replace] | daemon reload --drain [--timeout <sec>] [--respawn-timeout <sec>]');
+    return 2;
+  }
   const config = loadConfig(flags.config);
   const store = makeStore(config, {
     quietStdout: Boolean(flags.quiet || flags.json || process.env.AGENT_RELAY_QUIET_STDOUT === '1'),
@@ -36,9 +114,10 @@ export async function cmdDaemon(flags) {
   let watchdogTimer = null;
   const activeChannels = new Map();
   let shuttingDown = false;
-  const shutdown = (code) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  let draining = false;
+  let outboxBusy = false;
+  const outboxIdleResolvers = new Set();
+  const stopPolling = () => {
     if (pruneTimer) clearInterval(pruneTimer);
     if (outboxTimer) clearInterval(outboxTimer);
     if (queueTimer) clearInterval(queueTimer);
@@ -49,6 +128,11 @@ export async function cmdDaemon(flags) {
     if (queueWatcher) {
       try { queueWatcher.close(); } catch {}
     }
+  };
+  const shutdown = (code) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    stopPolling();
     for (const adapter of activeChannels.values()) {
       try { adapter.stop(); } catch {}
     }
@@ -65,6 +149,43 @@ export async function cmdDaemon(flags) {
   };
   process.on('SIGINT', () => shutdown(130));
   process.on('SIGTERM', () => shutdown(0));
+
+  const beginDrain = async () => {
+    if (draining || shuttingDown) return;
+    draining = true;
+    const file = path.join(store.stateDir, 'daemon-reload.json');
+    const request = readRequest(file);
+    const timeoutMs = request?.pid === process.pid && Number.isFinite(request.timeout_ms) && request.timeout_ms > 0
+      ? request.timeout_ms : 300_000;
+    try { fs.unlinkSync(file); } catch {}
+    const deadline = Date.now() + timeoutMs;
+    stopPolling();
+    const adapters = listRuntimeAdapters().map(getRuntimeAdapter).filter(adapter => adapter.mode === 'push');
+    for (const adapter of adapters) adapter.pauseDispatch();
+    store.log(`DAEMON_DRAIN_START pid=${process.pid} timeout_ms=${timeoutMs}`);
+
+    const waitOutbox = async () => {
+      while (outboxBusy && Date.now() < deadline) {
+        await new Promise(resolve => {
+          const done = () => {
+            clearTimeout(timer);
+            outboxIdleResolvers.delete(done);
+            resolve();
+          };
+          const timer = setTimeout(done, Math.min(deadline - Date.now(), 2_147_483_647));
+          outboxIdleResolvers.add(done);
+        });
+      }
+    };
+    await Promise.all([
+      waitOutbox(),
+      ...adapters.map(adapter => adapter.waitIdle({ timeoutMs: Math.max(0, deadline - Date.now()) })),
+    ]);
+    const remaining = adapters.reduce((sum, adapter) => sum + adapter.activeWorkerCount(), 0);
+    store.log(`DAEMON_DRAIN_COMPLETE timed_out=${outboxBusy || remaining > 0} remaining_workers=${remaining}`);
+    shutdown(0);
+  };
+  process.on('SIGUSR1', () => void beginDrain());
 
   store.pruneOldAttachments();
   pruneTimer = setInterval(() => store.pruneOldAttachments(), 12 * 60 * 60 * 1000);
@@ -163,6 +284,7 @@ export async function cmdDaemon(flags) {
   const deliver = async (envelope, liveCfg = config) => {
     const targetCfg = liveCfg.agents?.[envelope.target] || { runtime: 'wait-queue' };
     const runtime = getRuntimeAdapter(targetCfg.runtime || 'wait-queue');
+    if (draining && runtime.mode === 'push') runtime.pauseDispatch();
     const cbs = buildPushCallbacks(liveCfg);
     return runtime.deliver(envelope.target, targetCfg, envelope, store, { awaitCompletion: false, ...cbs });
   };
@@ -173,13 +295,14 @@ export async function cmdDaemon(flags) {
     const discord = createChannelAdapter('discord');
     activeChannels.set('discord', discord);
     await discord.start({ config, store, deliver });
+    if (draining) return;
   } else {
     store.log('Discord adapter disabled; running daemon in local-peer/watchdog mode');
   }
 
   // Outbox worker: executes async replies (especially slow TTS uploads) inside the daemon's permanent host network.
   const processOutbox = async () => {
-    const claimed = store.claimOutboxJobs();
+    const claimed = store.claimOutboxJobs(1);
     for (const { file, job } of claimed) {
       let liveCfg = config;
       try { liveCfg = loadConfig(config.configPath); } catch {}
@@ -238,14 +361,15 @@ export async function cmdDaemon(flags) {
       }
     }
   };
-  let outboxBusy = false;
   triggerOutbox = () => {
-    if (outboxBusy) return;
+    if (outboxBusy || draining || shuttingDown) return;
     outboxBusy = true;
     processOutbox()
       .catch(() => {})
       .finally(() => {
         outboxBusy = false;
+        for (const done of outboxIdleResolvers) done();
+        if (draining || shuttingDown) return;
         if (fs.existsSync(store.outboxDir) && fs.readdirSync(store.outboxDir).some((f) => f.endsWith('.json') && !f.includes('.tmp.'))) {
           setImmediate(triggerOutbox);
         }
@@ -258,6 +382,7 @@ export async function cmdDaemon(flags) {
   triggerOutbox();
 
   const scanPushQueues = () => {
+    if (draining || shuttingDown) return;
     let liveCfg = config;
     try { liveCfg = loadConfig(config.configPath); } catch {}
     const cbs = buildPushCallbacks(liveCfg);

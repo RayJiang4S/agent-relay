@@ -8,6 +8,7 @@ export const BOOLEAN_FLAGS = new Set([
   'force',
   'json',
   'replace',
+  'drain',
   'quiet',
   'embed',
   'private',
@@ -139,6 +140,7 @@ Usage:
   agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-queue|codex-exec] [--link "<uri>"] [--conversation-id "<id>"]
   agent-relay unregister --id <id> [--prune-queue] [--config <path>]
   agent-relay daemon [--replace] [--quiet] [--config <path>]
+  agent-relay daemon reload --drain [--timeout <sec>] [--json] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]
   agent-relay clones list [--owner <id>] [--status <st>] [--all] [--json] [--config <path>]
   agent-relay clones resolve <target> [--from <actor>] [--owner <id>] [--json] [--config <path>]

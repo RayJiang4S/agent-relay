@@ -608,9 +608,40 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     super(name, 'push');
     this._activeThreadsByAgent = new Map();
     this._activeWorkers = new Map();
+    this._draining = false;
     this._debouncing = new Set();
     this._onReplyByAgent = new Map();
     this._onErrorByAgent = new Map();
+  }
+
+  pauseDispatch() { this._draining = true; }
+
+  resumeDispatch() { this._draining = false; }
+
+  activeWorkerCount() {
+    let count = 0;
+    for (const workers of this._activeWorkers.values()) count += workers.size;
+    return count;
+  }
+
+  async waitIdle({ timeoutMs = 300_000 } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    while (this.activeWorkerCount() && Date.now() < deadline) {
+      const workers = Array.from(this._activeWorkers.values(), group => [...group]).flat();
+      let timer;
+      try {
+        await Promise.race([
+          Promise.allSettled(workers),
+          new Promise(resolve => {
+            timer = setTimeout(resolve, Math.min(deadline - Date.now(), 2_147_483_647));
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const remaining = this.activeWorkerCount();
+    return { idle: remaining === 0, remaining };
   }
 
   getStatus(agentId, _agentCfg, store) {
@@ -644,6 +675,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
   async deliver(agentId, agentCfg, envelope, store, opts = {}) {
     await store.queueClone?.(envelope.thread_id, agentId);
     store.enqueue(agentId, envelope);
+    if (this._draining) return { delivered: 'queued', status: this.getStatus(agentId, agentCfg, store) };
     if (typeof opts.onReply === 'function') {
       this._onReplyByAgent.set(agentId, opts.onReply);
     }
@@ -674,6 +706,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
   }
 
   triggerDrain(agentId, agentCfg, store, { onReply, onError } = {}) {
+    if (this._draining) return false;
     if (typeof onReply === 'function') this._onReplyByAgent.set(agentId, onReply);
     if (typeof onError === 'function') this._onErrorByAgent.set(agentId, onError);
     return this._scheduleWorkers(agentId, agentCfg, store,
@@ -681,6 +714,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
   }
 
   _scheduleWorkers(agentId, agentCfg, store, onReply, onError, requestedKey = '', immediate = false) {
+    if (this._draining) return false;
     const active = this._activeThreadsByAgent.get(agentId);
     if (this._debouncing.has(agentId) || !store.peekCount(agentId)) return false;
     const debounceMs = Number(agentCfg?.runtime_options?.debounce_ms ?? 250);
@@ -710,6 +744,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
   }
 
   _startBatch(agentId, agentCfg, store, onReply, onError, sync) {
+    if (this._draining) return null;
     const active = this._activeThreadsByAgent.get(agentId) || new Set();
     const limit = concurrencyLimit(agentCfg);
     if (active.size >= limit || !store.peekCount(agentId)) return null;

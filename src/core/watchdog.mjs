@@ -5,6 +5,15 @@ import { getRuntimeAdapter } from '../adapters/runtime/registry.mjs';
 import { createEnvelope } from './envelope.mjs';
 import { loadConfig } from './config.mjs';
 
+const slaStatuses = new Map([
+  ['listening', '在线监听中'], ['busy_grace', '繁忙处理中'], ['offline', '离线未监听'],
+  ['ready', '待命'], ['running', '执行中'],
+]);
+
+function slaDuration(sec) {
+  return sec >= 60 ? `${Math.round(sec / 60)} 分钟` : `${Math.max(1, sec)} 秒`;
+}
+
 export function buildDropAlertBody(droppedAgents, liveCfg) {
   const names = droppedAgents.map((id) => {
     const nm = liveCfg?.agents?.[id]?.name;
@@ -170,6 +179,13 @@ export class ListenerDropWatchdog {
       const agent = cfg.agents?.[id];
       try { return agent && getRuntimeAdapter(agent.runtime); } catch { return null; }
     };
+    let clones;
+    const displayName = (actor, agentId) => {
+      if (cfg.agents?.[actor]?.name) return cfg.agents[actor].name;
+      clones ??= this.store.readClones?.({ includeArchived: true }) || [];
+      const clone = clones.find(c => c.clone_id === actor && c.name !== c.slug && c.name !== c.clone_id);
+      return clone?.name || cfg.agents?.[agentId]?.name || actor;
+    };
     await Promise.all(claimed.map(async e => {
       try {
         const runtime = adapter(e.to_agent);
@@ -191,7 +207,12 @@ export class ListenerDropWatchdog {
         if (adapter(e.from_agent)?.mode === 'pull') notify(e.from_agent, 'SLA_ALERT');
         const channel = cfg.watchdog?.notify_channel || (cfg.watchdog?.notify_cmd ? 'cmd' : 'log');
         if (!runningPush && !['log', 'none'].includes(channel)) {
-          await this.onSla?.({ event: 'sla_timeout', title: 'Request SLA timeout', body,
+          const fromName = displayName(e.from_actor, e.from_agent);
+          const toName = displayName(e.to_actor, e.to_agent);
+          const thread = /^discord:thread:(\d+)$/.exec(e.thread_id);
+          const message = `${fromName} → ${toName} 已等待 ${slaDuration(elapsed)}（超时阈值 ${slaDuration(e.sla_sec)}），` +
+            `当前接收方状态：${slaStatuses.get(status) || status}。` + (thread ? ` <#${thread[1]}>` : '');
+          await this.onSla?.({ event: 'sla_timeout', title: '⏰ 协作响应超时提醒', body: message,
             from_agent: e.from_agent, to_agent: e.to_agent, thread_id: e.thread_id },
           'SLA_TIMEOUT_ALERT ' + body, cfg);
         }

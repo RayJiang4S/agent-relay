@@ -832,3 +832,51 @@ test('peer flow skips corrupt lines and rotates only after 300 valid entries', t
   assert.deepEqual(rows.map(row => row.summary), Array.from({ length: 200 }, (_, i) => String(i + 102)));
   assert.equal(store.readPeerFlow({ limit: 0 })[0].summary, '301');
 });
+
+async function cloneSlaFixture(t) {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-clone-sla-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const store = new RelayStateStore({ stateDir, quietStdout: true });
+  const config = {
+    agents: { chief: { name: '协调员' }, worker: { name: '执行器' } },
+    watchdog: { notify_channel: 'discord' },
+  };
+  const clone = await store.upsertClone({
+    owner: 'chief', slug: 'review', name: '审阅分身', agent: 'worker', channel_id: '123',
+  });
+  const alerts = [];
+  const watchdog = new ListenerDropWatchdog({ config, store, onSla: alert => alerts.push(alert) });
+  const send = (fromAgent, toAgent, kind, slaSec) => sendPeerMessage({
+    config, store, fromAgent, toAgent, kind, slaSec, body: 'test',
+  });
+  return { store, clone, alerts, watchdog, send };
+}
+
+for (const kind of ['request', 'notify', 'reply']) {
+  test(`reverse ${kind} to a Discord clone clears the original peer SLA`, async t => {
+    const { store, clone, alerts, watchdog, send } = await cloneSlaFixture(t);
+    const original = await send(clone.clone_id, 'chief', 'request', 1);
+    assert.match(original.thread_id, /^rel_/);
+    assert.deepEqual(store.readSlaRequests().map(e => e.id), [original.id]);
+    const response = await send('chief', clone.clone_id, kind, 60);
+    assert.equal(response.thread_id, 'discord:thread:123');
+    assert.deepEqual(store.readSlaRequests().map(e => e.id), kind === 'request' ? [response.id] : []);
+    await watchdog.tick(Date.now() + 2000);
+    assert.deepEqual(alerts, []);
+    assert.equal(store.drain('chief').concat(store.drain('worker')).some(e => e.channel === 'system:sla-watchdog'), false);
+  });
+}
+
+test('Discord SLA alerts use Chinese names and durations and link only Discord threads', async t => {
+  const { store, clone, alerts, watchdog, send } = await cloneSlaFixture(t);
+  await send(clone.clone_id, 'chief', 'request', 5);
+  const [first] = store.readSlaRequests();
+  await watchdog.tick(first.created_at + 90000);
+  await send('chief', clone.clone_id, 'request', 60);
+  const [second] = store.readSlaRequests();
+  await watchdog.tick(second.created_at + 60000);
+  assert.equal(alerts.length, 2);
+  for (const alert of alerts) assert.equal(alert.title, '⏰ 协作响应超时提醒');
+  assert.equal(alerts[0].body, '审阅分身 → 协调员 已等待 2 分钟（超时阈值 5 秒），当前接收方状态：离线未监听。');
+  assert.equal(alerts[1].body, '协调员 → 审阅分身 已等待 1 分钟（超时阈值 1 分钟），当前接收方状态：离线未监听。 <#123>');
+});

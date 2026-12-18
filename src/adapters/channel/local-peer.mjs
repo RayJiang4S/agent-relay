@@ -91,7 +91,9 @@ export async function sendPeerMessage({
   }
   const runtimeName = auth.toCfg.runtime || 'wait-queue';
   const runtime = getRuntimeAdapter(runtimeName);
-  if (kind === 'reply') store.resolveSlaByThread(envelope.thread_id);
+  store.resolveSla?.({
+    threadId: envelope.thread_id, fromActor: from.actor, toActor: to.actor, kind, now: Date.now(),
+  }) ?? (kind === 'reply' && store.resolveSlaByThread?.(envelope.thread_id));
   const queued = runtime.mode === 'push' && !forceLocal && (queuePush || store.getDaemonStatus().alive);
   if (queued) await store.queueClone?.(envelope.thread_id, toAgent);
   const track = kind === 'request' && slaSec > 0 && Number.isSafeInteger(slaSec);

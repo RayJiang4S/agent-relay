@@ -312,6 +312,16 @@ export class RelayStateStore {
     return this.updateSlaRequests(entries => entries.filter(e => e.thread_id !== threadId));
   }
 
+  resolveSla({ threadId, fromActor, toActor, kind, now = Date.now() }) {
+    return this.updateSlaRequests(entries => entries.filter(e => {
+      const threadReply = kind === 'reply' && threadId && e.thread_id === threadId;
+      // Clone routing can replace the original peer thread with a Discord thread.
+      const reverse = fromActor && toActor && e.to_actor === fromActor && e.from_actor === toActor &&
+        (!e.created_at || now >= e.created_at);
+      return !threadReply && !reverse;
+    }));
+  }
+
   _withStateLock(file, fn) {
     const lock = file + '.lock';
     const deadline = Date.now() + 5000;

@@ -500,3 +500,33 @@ console.log("Error: 'grok usage' can't show your plan's usage here yet. Run /usa
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('quota hints honor freshness, normalize text and fail silently', async (t) => {
+  const { readQuotaHint } = await import('../src/core/quota.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-hint-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const file = path.join(tmp, 'hint.json');
+  const cfg = path.join(tmp, 'config.json');
+  fs.writeFileSync(cfg, '{}');
+  assert.deepEqual(loadConfig(cfg).quota, { hint_file: '', hint_max_age_sec: 86400 });
+  assert.equal(readQuotaHint(loadConfig(cfg)), '');
+  fs.writeFileSync(cfg, JSON.stringify({ quota: { hint_file: ` ${file} `, hint_max_age_sec: 10, cache_files: {} } }));
+  const config = loadConfig(cfg);
+  assert.deepEqual(config.quota, { hint_file: file, hint_max_age_sec: 10, cache_files: {} });
+  const nowMs = Date.now();
+  const read = () => readQuotaHint(config, { nowMs });
+  assert.equal(read(), '');
+  fs.writeFileSync(file, '{');
+  assert.equal(read(), '');
+  for (const [doc, expected] of [
+    [{ updated_at: nowMs - 10001, hint_line: 'old' }, ''],
+    [{ updated_at: 'invalid', hint_line: 'bad' }, ''],
+    [{ updated_at: nowMs, mode: ' Normal ' }, ''],
+    [{ updated_at: new Date(nowMs - 10000).toISOString(), mode: 'imbalance', hint_line: ' a\r\nb ' }, '[QUOTA_HINT] a b'],
+    [{ updated_at: nowMs + 100, hint_line: 'fresh' }, '[QUOTA_HINT] fresh'],
+    [{ hint_line: 'mtime' }, '[QUOTA_HINT] mtime'],
+  ]) {
+    fs.writeFileSync(file, JSON.stringify(doc));
+    assert.equal(read(), expected);
+  }
+});

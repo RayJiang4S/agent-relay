@@ -37,6 +37,7 @@ import {
   putBinaryWithRetry,
   resolveMentionUserIds,
   splitPlainChunks,
+  trackedRest,
 } from './discord-rest.mjs';
 
 const GATEWAY_URL = 'wss://gateway.discord.gg/?v=10&encoding=json';
@@ -274,7 +275,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
               const negTs = unknownChannelNegativeCache.get(channelId) || 0;
               if (Date.now() - negTs > 5 * 60 * 1000) {
                 try {
-                  const chRes = await discordRest('GET', `/channels/${channelId}`, token);
+                  const chRes = await trackedRest(store, discordRest, 'GET', `/channels/${channelId}`, token);
                   if (
                     chRes.ok &&
                     chRes.data?.parent_id &&
@@ -365,15 +366,20 @@ export class DiscordChannelAdapter extends ChannelAdapter {
               );
               const awake = res.status.alive;
               const emoji = encodeURIComponent(awake ? '👀' : '⏸️');
-              await discordRest('PUT', `/channels/${channelId}/messages/${msg.id}/reactions/${emoji}/@me`, token);
+              try {
+                await trackedRest(store, discordRest, 'PUT', `/channels/${channelId}/messages/${msg.id}/reactions/${emoji}/@me`, token);
 
-              if (!awake) {
-                await discordRest('POST', `/channels/${channelId}/messages`, token, {
-                  content:
-                    '⏸️ Target live session is not currently armed (app may have restarted). Message is safely queued and will be processed automatically once the listener re-arms.',
-                  message_reference: { message_id: String(msg.id), fail_if_not_exists: false },
-                  allowed_mentions: { replied_user: false },
-                });
+                if (!awake) {
+                  await trackedRest(store, discordRest, 'POST', `/channels/${channelId}/messages`, token, {
+                    content:
+                      '⏸️ Target live session is not currently armed (app may have restarted). Message is safely queued and will be processed automatically once the listener re-arms.',
+                    message_reference: { message_id: String(msg.id), fail_if_not_exists: false },
+                    allowed_mentions: { replied_user: false },
+                  });
+                }
+              } catch (err) {
+                store.log(`DISCORD_ACK_ERROR channel=${channelId} ${err?.message || err}`);
+                return;
               }
             }
           } else if (payload.op === 0 && payload.t === 'THREAD_DELETE') {
@@ -414,6 +420,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       });
 
       ws.addEventListener('error', (err) => {
+        store.recordMetric?.('discord_ws_err', 1);
         store.recordMetric?.('discord_error', 1);
         store.log(`DISCORD_ERROR bindings=[${groupTags}] ${err?.message || 'ws_error'}`);
       });
@@ -441,9 +448,9 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
     const postMsg = async (payload, files) => {
       if (files && files.length > 0) {
-        return discordRestMultipart('POST', `/channels/${resolvedChannelId}/messages`, token, payload, files, 3, apiBase);
+        return trackedRest(store, discordRestMultipart, 'POST', `/channels/${resolvedChannelId}/messages`, token, payload, files, 3, apiBase);
       }
-      return discordRest('POST', `/channels/${resolvedChannelId}/messages`, token, payload, 3, apiBase);
+      return trackedRest(store, discordRest, 'POST', `/channels/${resolvedChannelId}/messages`, token, payload, 3, apiBase);
     };
 
     const sentIds = [];
@@ -491,7 +498,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     let reacted = '';
     if (react && replyTo) {
       const emoji = encodeURIComponent(react);
-      const r = await discordRest('PUT', `/channels/${resolvedChannelId}/messages/${replyTo}/reactions/${emoji}/@me`, token, undefined, 2, apiBase);
+      const r = await trackedRest(store, discordRest, 'PUT', `/channels/${resolvedChannelId}/messages/${replyTo}/reactions/${emoji}/@me`, token, undefined, 2, apiBase);
       reacted = r.ok ? react : `FAILED(HTTP ${r.status})`;
     }
     store?.recordMetric?.('discord_out', 1, { agent });
@@ -551,7 +558,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       const oggBuf = fs.readFileSync(synth.oggPath);
       const filename = 'voice-message.ogg';
 
-      const reserve = await discordRest('POST', `/channels/${resolvedChannelId}/attachments`, token, {
+      const reserve = await trackedRest(store, discordRest, 'POST', `/channels/${resolvedChannelId}/attachments`, token, {
         files: [{ filename, file_size: oggBuf.length, id: '0' }],
       });
       if (!reserve.ok || !reserve.data?.attachments?.[0]?.upload_url) {
@@ -559,7 +566,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       }
       const slot = reserve.data.attachments[0];
 
-      const putRes = await putBinaryWithRetry(slot.upload_url, oggBuf, 'audio/ogg');
+      const putRes = await trackedRest(store, putBinaryWithRetry, slot.upload_url, oggBuf, 'audio/ogg');
       if (!putRes.ok) {
         throw new Error(`Discord attachment PUT HTTP ${putRes.status}: ${putRes.raw.slice(0, 180)}`);
       }
@@ -580,7 +587,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
         voicePayload.message_reference = { message_id: String(replyTo), fail_if_not_exists: false };
         voicePayload.allowed_mentions = { parse: ['users'], replied_user: binding.ping_on_reply !== false };
       }
-      const postRes = await discordRest('POST', `/channels/${resolvedChannelId}/messages`, token, voicePayload);
+      const postRes = await trackedRest(store, discordRest, 'POST', `/channels/${resolvedChannelId}/messages`, token, voicePayload);
       if (!postRes.ok) {
         throw new Error(`Discord voice message POST HTTP ${postRes.status}: ${postRes.raw.slice(0, 180)}`);
       }
@@ -604,7 +611,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       let reacted = '';
       if (react && replyTo) {
         const emoji = encodeURIComponent(react);
-        const r = await discordRest('PUT', `/channels/${resolvedChannelId}/messages/${replyTo}/reactions/${emoji}/@me`, token, undefined, 2);
+        const r = await trackedRest(store, discordRest, 'PUT', `/channels/${resolvedChannelId}/messages/${replyTo}/reactions/${emoji}/@me`, token, undefined, 2);
         reacted = r.ok ? react : `FAILED(HTTP ${r.status})`;
       }
 
@@ -879,7 +886,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
     let thread;
     try {
-      thread = await discordRestJson('POST', endpoint, token, body, apiBase);
+      thread = await trackedRest(store, discordRestJson, 'POST', endpoint, token, body, apiBase);
     } catch (err) {
       throw formatDiscordHttpError(err, 'create-thread');
     }
@@ -889,7 +896,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     const cleanStarter = String(starter || '').trim();
     if (cleanStarter && threadId) {
       for (const chunk of splitPlainChunks(cleanStarter, 1900)) {
-        const posted = await discordRestJson('POST', `/channels/${threadId}/messages`, token, { content: chunk }, apiBase);
+        const posted = await trackedRest(store, discordRestJson, 'POST', `/channels/${threadId}/messages`, token, { content: chunk }, apiBase);
         if (posted?.id) starterMsgIds.push(String(posted.id));
       }
     }
@@ -965,14 +972,14 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     const cleanSummary = String(summary || '').trim();
     if (cleanSummary) {
       for (const chunk of splitPlainChunks(cleanSummary, 1900)) {
-        const posted = await discordRestJson('POST', `/channels/${tid}/messages`, token, { content: chunk }, apiBase);
+        const posted = await trackedRest(store, discordRestJson, 'POST', `/channels/${tid}/messages`, token, { content: chunk }, apiBase);
         if (posted?.id) summaryMsgIds.push(String(posted.id));
       }
     }
 
     let patched;
     try {
-      patched = await discordRestJson(
+      patched = await trackedRest(store, discordRestJson,
         'PATCH',
         `/channels/${tid}`,
         token,

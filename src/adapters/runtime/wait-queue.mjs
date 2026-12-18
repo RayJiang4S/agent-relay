@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { formatInboundBatch } from '../../core/envelope.mjs';
 import { isAgentRelayProcess, terminateAndWait } from '../../core/proc.mjs';
+import { readQuotaHint } from '../../core/quota.mjs';
 import { RuntimeAdapter } from '../interfaces.mjs';
 
 export class WaitQueueRuntimeAdapter extends RuntimeAdapter {
@@ -100,7 +101,8 @@ export async function runWaitLoop({ agentId, config, store, replace = false }) {
       updated_at: Date.now(),
     });
 
-    const output = formatInboundBatch(items) + '\n';
+    const quotaHint = readQuotaHint(config);
+    const output = (quotaHint ? quotaHint + '\n' : '') + formatInboundBatch(items) + '\n';
     process.stdout.once('error', () => process.exit(0));
     process.stdout.write(output, () => {
       process.exit(0);

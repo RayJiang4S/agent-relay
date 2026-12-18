@@ -96,9 +96,9 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 - `agent-relay unregister --id <id> [--prune-queue]` — Remove an agent from config, stop its active `wait` listener, and prune listener state, dynamic bindings, and empty queue (non-empty queues are preserved with a warning unless `--prune-queue` is set)
 - `agent-relay directory [query] [--json]` — Discover peers across projects and live listener state
 - `agent-relay status` — Show registered agents, live listener PIDs, queue depth, daemon, and voice usage
-- `agent-relay stats [--days <n>] [--json]` — Show 30-day rolling reliability metrics (`metrics-daily.json`) and zero-token state hygiene (stale listeners, queues, and dynamic threads)
+- `agent-relay stats [--days <n>] [--json]` — Show 30-day rolling reliability metrics (`metrics-daily.json`) and zero-token state hygiene (stale listeners, queues, and dynamic threads). Discord errors include `discord_ws_err` and `discord_rest_err` alongside the legacy total `discord_error`.
 - `agent-relay doctor [--json]` — Read-only diagnostics for config, runtime CLIs, voice toolchain, and Discord intents/permissions
-- `agent-relay quota [--json] [--engine agy,codex,grok]` — Unified quota & telemetry across Antigravity, Codex, and Grok Build (alias: `usage`)
+- `agent-relay quota [--json] [--engine agy,codex,grok]` — Unified quota & telemetry across Antigravity, Codex, and Grok Build (alias: `usage`). Set `quota.hint_file` to a local JSON file to prepend a fresh `hint_line` to normal `wait` deliveries only. `quota.hint_max_age_sec` defaults to 86400.
 - `agent-relay wait <agent_id>` — Arm standing background listener (`0% CPU` while idle)
 - `agent-relay send --from <agent> --to <agent> --body <text|-> [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]`
 - `agent-relay daemon [--quiet]` / `agent-relay reply` — Optional IM & push-runtime daemon (`codex-exec`, `agy-cli`, `grok-cli`, peer auto-reply) & outbound reply (see [setup guide](skills/agent-relay/references/setup.md))

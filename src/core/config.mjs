@@ -34,6 +34,7 @@ export function loadConfig(explicitPath) {
   if (!parsed || typeof parsed !== 'object') {
     throw new Error(`invalid JSON config: ${cfgPath}`);
   }
+  const quota = parsed.quota && typeof parsed.quota === 'object' && !Array.isArray(parsed.quota) ? parsed.quota : {};
   return {
     configPath: cfgPath,
     schema_version: parsed.schema_version || 1,
@@ -52,7 +53,11 @@ export function loadConfig(explicitPath) {
     channels: parsed.channels || {},
     voice: parsed.voice || {},
     watchdog: parsed.watchdog || { enabled: false },
-    quota: parsed.quota && typeof parsed.quota === 'object' && !Array.isArray(parsed.quota) ? parsed.quota : {},
+    quota: {
+      ...quota,
+      hint_file: typeof quota.hint_file === 'string' ? quota.hint_file.trim() : '',
+      hint_max_age_sec: posNum(quota.hint_max_age_sec, 86400),
+    },
   };
 }
 

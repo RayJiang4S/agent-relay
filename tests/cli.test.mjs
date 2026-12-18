@@ -1074,3 +1074,32 @@ test('CLI unregister preserves non-empty queue with warning by default, deletes 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('wait prefixes only fresh nonempty quota hints and otherwise preserves every byte', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-wait-hint-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const cfg = path.join(tmp, 'config.json');
+  const file = path.join(tmp, 'hint.json');
+  const store = new RelayStateStore({ stateDir: tmp, attachmentDir: path.join(tmp, 'att') });
+  const now = Date.now();
+  for (const [doc, prefix] of [
+    [null, ''],
+    [{ updated_at: now - 120000, hint_line: 'old' }, ''],
+    [{ updated_at: now, mode: 'normal' }, ''],
+    [{ updated_at: now, mode: 'imbalance', hint_line: 'use\nspare capacity' }, '[QUOTA_HINT] use spare capacity\n'],
+  ]) {
+    fs.writeFileSync(cfg, JSON.stringify({
+      state_dir: tmp, attachment_dir: path.join(tmp, 'att'), defaults: { debounce_ms: 10 },
+      agents: { alpha: { name: 'Alpha', runtime: 'wait-queue' } },
+      quota: doc ? { hint_file: file, hint_max_age_sec: 60 } : {},
+    }));
+    fs.writeFileSync(file, JSON.stringify(doc || { hint_line: 'unused' }));
+    const item = createEnvelope({
+      channel: 'peer:chief->alpha', source_type: 'agent', sender: { id: 'chief', name: 'Chief', role: 'agent' },
+      target: 'alpha', content: 'hello',
+    });
+    store.enqueue('alpha', item);
+    const out = execFileSync(process.execPath, ['bin/agent-relay.mjs', 'wait', 'alpha', '--config', cfg], { timeout: 5000 });
+    assert.deepEqual(out, Buffer.from(prefix + formatInboundBatch([item]) + '\n'));
+  }
+});

@@ -2,6 +2,8 @@ import { loadConfig } from '../../core/config.mjs';
 import { collectQuota, formatQuotaHuman } from '../../core/quota.mjs';
 import { collectStatusSummary } from '../../core/status.mjs';
 
+import { trackedRest } from './discord-rest.mjs';
+
 export const INTERACTION_TYPE_PING = 1;
 export const INTERACTION_TYPE_APPLICATION_COMMAND = 2;
 export const INTERACTION_TYPE_MESSAGE_COMPONENT = 3;
@@ -208,7 +210,7 @@ export async function handleDiscordInteraction({
   token,
   store = null,
   apiBase,
-  rest,
+  rest: request,
   onComponent = null,
   collectQuotaFn = collectQuota,
   collectStatusFn = collectStatusSummary,
@@ -218,6 +220,7 @@ export async function handleDiscordInteraction({
   const interactionToken = String(interaction.token || '');
   if (!interactionId || !interactionToken) return { handled: false };
 
+  const rest = (...args) => trackedRest(store, request, ...args);
   const respondCallback = async (body) => {
     const res = await rest('POST', `/interactions/${interactionId}/${interactionToken}/callback`, token, body, 2, apiBase);
     if (!res.ok) {

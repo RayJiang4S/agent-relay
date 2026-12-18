@@ -249,6 +249,24 @@ export function splitPlainChunks(text, limit = 1900) {
   return chunks;
 }
 
+function recordRestError(store) {
+  store?.recordMetric?.('discord_rest_err', 1);
+  store?.recordMetric?.('discord_error', 1);
+}
+
+// Count only the final outcome after the transport has exhausted its retries.
+export async function trackedRest(store, request, ...args) {
+  let result;
+  try {
+    result = await request(...args);
+  } catch (err) {
+    recordRestError(store);
+    throw err;
+  }
+  if (result?.ok === false) recordRestError(store);
+  return result;
+}
+
 export async function discordRest(method, endpoint, token, body, maxAttempts = 3, apiBase = DISCORD_API) {
   let lastErr;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -450,6 +468,7 @@ export async function downloadAttachments(attachmentDir, channelId, messageId, a
       });
       clearTimeout(timer);
       if (!resp.ok) {
+        recordRestError(store);
         store?.log(`DISCORD_ATTACHMENT_ERR channel=${channelId} msg_id=${messageId} file=${att.filename || i} http=${resp.status}`);
         continue;
       }
@@ -468,6 +487,7 @@ export async function downloadAttachments(attachmentDir, channelId, messageId, a
       saved.push(dest);
     } catch (err) {
       clearTimeout(timer);
+      recordRestError(store);
       store?.log(`DISCORD_ATTACHMENT_ERR channel=${channelId} msg_id=${messageId} file=${att.filename || i} ${err?.message || err}`);
     }
   }

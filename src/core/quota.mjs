@@ -7,6 +7,28 @@ const VALID_ENGINES = ['agy', 'codex', 'grok'];
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
 
+export function readQuotaHint(config, { nowMs = Date.now() } = {}) {
+  const quota = config?.quota;
+  if (!quota?.hint_file) return '';
+  try {
+    const filePath = expandPath(quota.hint_file);
+    const doc = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const ageLimit = Number(quota.hint_max_age_sec);
+    const maxAgeSec = Number.isFinite(ageLimit) && ageLimit > 0 ? ageLimit : 86400;
+    const updated = doc.updated_at;
+    const tsMs = updated == null ? fs.statSync(filePath).mtimeMs
+      : typeof updated === 'string' ? Date.parse(updated) : updated;
+    if (!Number.isFinite(tsMs) || nowMs - tsMs > maxAgeSec * 1000) return '';
+
+    const mode = typeof doc.mode === 'string' ? doc.mode.trim().toLowerCase() : '';
+    if (mode === 'normal' && !doc.hint_line) return '';
+    const hintLine = typeof doc.hint_line === 'string' ? doc.hint_line.replace(/[\r\n]+/g, ' ').trim() : '';
+    return hintLine ? `[QUOTA_HINT] ${hintLine}` : '';
+  } catch {
+    return '';
+  }
+}
+
 export function inferWindowSeconds(windowLabel) {
   const s = String(windowLabel || '').trim().toLowerCase();
   if (!s) return null;

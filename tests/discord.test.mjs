@@ -1168,3 +1168,36 @@ console.log(JSON.stringify({ session_id: outSid, result: 'Reply for ' + cid }));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Discord socket and REST failures persist separately alongside the legacy stats total', async (t) => {
+  const { handleDiscordInteraction } = await import('../src/adapters/channel/discord-interactions.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-discord-stats-'));
+  const cfg = path.join(tmp, 'config.json');
+  const adapter = new DiscordChannelAdapter();
+  const original = globalThis.WebSocket;
+  t.after(() => {
+    adapter.stop();
+    globalThis.WebSocket = original;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const store = new RelayStateStore({ stateDir: tmp, attachmentDir: path.join(tmp, 'att') });
+  fs.writeFileSync(cfg, JSON.stringify({ state_dir: tmp, attachment_dir: path.join(tmp, 'att') }));
+  let socket;
+  globalThis.WebSocket = class extends EventTarget {
+    constructor() { super(); socket = this; }
+    close() {}
+  };
+  adapter._startTokenGroup({ bindings: [] }, {}, store, () => {});
+  socket.dispatchEvent(new Event('error'));
+  for (const rest of [async () => ({ ok: false, status: 403 }), async () => { throw new Error('offline'); }]) {
+    await assert.rejects(handleDiscordInteraction({
+      interaction: { type: 1, id: 'ping', token: 'test' }, store, rest,
+    }), /HTTP 403|offline/);
+  }
+  const stats = (...flags) => execFileSync(process.execPath, ['bin/agent-relay.mjs', 'stats', '--config', cfg, ...flags], { encoding: 'utf8' });
+  const { totals } = JSON.parse(stats('--json'));
+  assert.equal(totals.discord_ws_err, 1);
+  assert.equal(totals.discord_rest_err, 2);
+  assert.equal(totals.discord_error, 3);
+  assert.match(stats(), /Discord: .* err=3 ws_err=1 rest_err=2/);
+});

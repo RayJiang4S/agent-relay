@@ -13,7 +13,7 @@ import { runDoctor } from '../core/doctor.mjs';
 import { createEnvelope } from '../core/envelope.mjs';
 import { collectStatsReport, formatStatsHuman } from '../core/metrics.mjs';
 import { isAgentRelayProcess, isAgentRelayWaitProcess, terminateAndWait } from '../core/proc.mjs';
-import { collectQuota, formatQuotaHuman } from '../core/quota.mjs';
+import { collectQuota, formatQuotaHuman, resolveQuotaBins } from '../core/quota.mjs';
 import { collectStatusSummary, safeRuntimeStatus } from '../core/status.mjs';
 import { collectListFlag, makeStore, resolveBodyInput } from './flags.mjs';
 
@@ -697,19 +697,23 @@ export async function cmdQuota(flags) {
   }
   const timeoutMs = flags['timeout-ms'] !== undefined ? Number(flags['timeout-ms']) : undefined;
   let cfgQuota = {};
+  let quotaBins = {};
   const explicitCfg = flags.config;
   const candidateCfg = resolveConfigPath(explicitCfg);
   if (explicitCfg || fs.existsSync(candidateCfg)) {
     const cfg = loadConfig(explicitCfg);
     cfgQuota = cfg.quota || {};
+    quotaBins = resolveQuotaBins(cfg);
   }
+  const effectiveTimeout = timeoutMs ?? (cfgQuota.command_timeout_ms !== undefined ? Number(cfgQuota.command_timeout_ms) : undefined);
   let report;
   try {
     report = await collectQuota({
       engines: flags.engine,
+      ...quotaBins,
       cacheFiles: cfgQuota.cache_files,
       ...(cfgQuota.cache_max_age_seconds !== undefined ? { cacheMaxAgeSeconds: cfgQuota.cache_max_age_seconds } : {}),
-      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(effectiveTimeout !== undefined ? { timeoutMs: effectiveTimeout } : {}),
     });
   } catch (err) {
     console.error(`agent-relay quota: ${err.message}`);

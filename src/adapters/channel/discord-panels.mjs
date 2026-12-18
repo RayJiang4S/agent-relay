@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto';
 
 const BJT_OFFSET_MS = 8 * 3600_000;
 const WEEKDAYS_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-const PLAN_LABELS = { pro: 'Pro', ultra: 'Ultra', plus: 'Plus', team: 'Team', max: 'Max', enterprise: 'Enterprise' };
+const PLAN_LABELS = {
+  pro: 'Pro', ultra: 'Ultra', plus: 'Plus', team: 'Team', max: 'Max', enterprise: 'Enterprise',
+  supergrok: 'SuperGrok', 'supergrok plus': 'SuperGrok Plus', 'supergrok heavy': 'SuperGrok Heavy',
+};
 const VOICE_MODE_ZH = { auto: '自动降级', premium: '高质量优先', free: '免费语音', off: '已关闭' };
 const pad2 = n => String(n).padStart(2, '0');
 const toBjtDate = ms => new Date(ms + BJT_OFFSET_MS);
@@ -57,9 +60,11 @@ export function renderQuotaBar(pct) {
 }
 
 function formatPlanLabel(plan) {
-  const key = String(plan || '').trim().toLowerCase();
-  if (!key) return '';
-  return PLAN_LABELS[key] || key.slice(0, 1).toUpperCase() + key.slice(1);
+  const raw = String(plan || '').trim();
+  if (!raw) return '';
+  const key = raw.toLowerCase();
+  if (Object.hasOwn(PLAN_LABELS, key)) return PLAN_LABELS[key];
+  return /[A-Z]/.test(raw) ? raw : raw.slice(0, 1).toUpperCase() + raw.slice(1);
 }
 
 function formatPaceZh(win) {
@@ -613,10 +618,15 @@ function renderGrokSection(grok, checkedMs, detailed, freshPcts) {
     || (w.window_seconds && w.window_seconds >= 432000) || w.window === 'weekly')) || wins.find(w => w !== fiveH);
   const primary = weekly || fiveH;
   const hasStale = Boolean(grok?.stale || primary?.reset_passed);
-  const isFreshPlan = Boolean(grok?.status === 'ok' && !hasStale && grok?.plan_remaining_available !== false
-    && primary && finitePct(primary.remaining_percent) !== null);
-  const plan = isFreshPlan && grok.plan_type ? ' ' + formatPlanLabel(grok.plan_type) : '';
-  const out = [`**🚀 Grok${plan}**`];
+  const isUnknownSemantics = Boolean(grok?.status === 'ok' && !hasStale
+    && primary?.semantics === 'unknown' && finitePct(primary.raw_percent) !== null);
+  const isFreshPlan = Boolean(grok?.status === 'ok' && !hasStale && !isUnknownSemantics
+    && grok?.plan_remaining_available !== false && primary && finitePct(primary.remaining_percent) !== null);
+  const planLabel = (isFreshPlan || isUnknownSemantics) && grok.plan_type ? formatPlanLabel(grok.plan_type) : '';
+  const heading = planLabel
+    ? (/^(?:super)?grok\b/i.test(planLabel) ? `**🚀 ${planLabel}**` : `**🚀 Grok ${planLabel}**`)
+    : '**🚀 Grok**';
+  const out = [heading];
 
   const hasUsage = Boolean(grok?.last_24h?.total_tokens || grok?.last_7d?.total_tokens || grok?.last_7d?.sessions);
   if (!grok || (grok.status !== 'ok' && !hasUsage)) {
@@ -625,6 +635,8 @@ function renderGrokSection(grok, checkedMs, detailed, freshPcts) {
   }
   if (hasStale) {
     out.push(formatStaleNotice(grok.plan_observed_at || grok.observed_at, grok.stale_reason, primary?.reset_passed));
+  } else if (isUnknownSemantics) {
+    out.push(`⚪ 已读取进度 ${formatPct(finitePct(primary.raw_percent))}（语义未确认，暂不换算余量）`);
   } else if (!isFreshPlan) {
     out.push(hasUsage ? '⚪ 暂无套餐实时余量（当前仅统计近7天用量）' : '⚪ 暂无套餐实时余量');
   } else {

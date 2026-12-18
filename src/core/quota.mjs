@@ -1,11 +1,71 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { expandPath } from './config.mjs';
 
 const VALID_ENGINES = ['agy', 'codex', 'grok'];
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
+const inFlightProbes = new Map();
+
+function finiteNumber(v) {
+  return v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null;
+}
+
+function runSingleFlight(key, fn) {
+  if (inFlightProbes.has(key)) return inFlightProbes.get(key);
+  const promise = Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      if (inFlightProbes.get(key) === promise) inFlightProbes.delete(key);
+    });
+  inFlightProbes.set(key, promise);
+  return promise;
+}
+
+function killProcessGroup(child) {
+  if (!child?.pid) return () => {};
+  const tryKill = (sig) => {
+    if (process.platform !== 'win32') {
+      try {
+        process.kill(-child.pid, sig);
+        return true;
+      } catch {}
+    }
+    try {
+      child.kill(sig);
+      return true;
+    } catch {}
+    return false;
+  };
+  tryKill('SIGTERM');
+  const hardTimer = setTimeout(() => tryKill('SIGKILL'), 1000);
+  hardTimer.unref?.();
+  return () => clearTimeout(hardTimer);
+}
+
+export function resolveQuotaBins(config = {}) {
+  const bins = config?.quota?.bins || {};
+  const agents = Object.values(config?.agents || {});
+  const findRuntimeBin = (runtimeName) => {
+    for (const agent of agents) {
+      if (agent?.runtime === runtimeName && typeof agent?.runtime_options?.bin === 'string' && agent.runtime_options.bin.trim()) {
+        return agent.runtime_options.bin.trim();
+      }
+    }
+    return '';
+  };
+  const norm = (val, fallback) => {
+    const raw = typeof val === 'string' && val.trim() ? val.trim() : fallback;
+    return raw.startsWith('~') ? expandPath(raw) : raw;
+  };
+  return {
+    agyBin: norm(bins.agy || findRuntimeBin('agy-cli'), 'agy'),
+    codexBin: norm(bins.codex || findRuntimeBin('codex-exec'), 'codex'),
+    grokBin: norm(bins.grok || findRuntimeBin('grok-cli'), 'grok'),
+  };
+}
 
 export function readQuotaHint(config, { nowMs = Date.now() } = {}) {
   const quota = config?.quota;
@@ -219,11 +279,11 @@ function extractLatestRateLimitFromText(text, fallbackMs) {
 
 function mapCodexWindow(id, win, now) {
   if (!win || typeof win !== 'object') return null;
-  const used = Number(win.used_percent);
-  const remaining = Number.isFinite(used) ? Math.max(0, Math.round((100 - used) * 10) / 10) : null;
-  const resetsAtSec = Number(win.resets_at);
-  const resetMs = Number.isFinite(resetsAtSec) ? resetsAtSec * 1000 : NaN;
-  const windowMinutes = Number.isFinite(Number(win.window_minutes)) ? Number(win.window_minutes) : null;
+  const used = finiteNumber(win.usedPercent ?? win.used_percent);
+  const remaining = used !== null ? Math.max(0, Math.round((100 - used) * 10) / 10) : null;
+  const resetsAtSec = finiteNumber(win.resetsAt ?? win.resets_at);
+  const resetMs = resetsAtSec !== null ? (resetsAtSec > 1e12 ? resetsAtSec : resetsAtSec * 1000) : NaN;
+  const windowMinutes = finiteNumber(win.windowDurationMins ?? win.window_minutes);
   const windowSeconds = windowMinutes && windowMinutes > 0 ? Math.round(windowMinutes * 60) : null;
   const pacing = computeWindowPacing({
     remainingPercent: remaining,
@@ -234,20 +294,170 @@ function mapCodexWindow(id, win, now) {
   return {
     id,
     window_minutes: windowMinutes,
-    used_percent: Number.isFinite(used) ? used : null,
+    used_percent: used,
     remaining_percent: remaining,
     reset_time: Number.isFinite(resetMs) ? new Date(resetMs).toISOString() : null,
     ...pacing,
   };
 }
 
-export async function collectCodexQuota({ codexHome, now = Date.now() } = {}) {
+export async function collectCodexAppServerQuota({
+  codexBin = 'codex',
+  timeoutMs = 8_000,
+  now = Date.now(),
+} = {}) {
+  const source = 'cli:codex app-server';
+  const bin = String(codexBin || '').trim();
+  if (!bin) return { status: 'unavailable', source, live_status: 'unavailable', error: 'missing codex binary' };
+
+  return runSingleFlight(`codex:${bin}`, () => new Promise((resolve) => {
+    const budget = Math.max(1000, Number(timeoutMs) || 8_000);
+    let child;
+    let settled = false;
+    let buffer = '';
+    let sentRead = false;
+    let clearHardKill = () => {};
+
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child?.stdin?.end(); } catch {}
+      clearHardKill = killProcessGroup(child);
+      resolve(payload);
+    };
+
+    try {
+      child = spawn(bin, ['app-server'], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+      });
+    } catch (err) {
+      resolve({ status: 'error', source, live_status: 'error', error: err?.message || String(err) });
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      finish({ status: 'error', source, live_status: 'timeout', error: `codex app-server timed out after ${budget}ms` });
+    }, budget);
+    timer.unref?.();
+
+    const writeMsg = (obj) => {
+      if (!settled && child.stdin?.writable) {
+        try { child.stdin.write(JSON.stringify(obj) + '\n'); } catch {}
+      }
+    };
+
+    child.on('error', (err) => {
+      finish({
+        status: err?.code === 'ENOENT' ? 'unavailable' : 'error',
+        source,
+        live_status: err?.code === 'ENOENT' ? 'unavailable' : 'error',
+        error: err?.code === 'ENOENT' ? 'codex binary not found' : err?.message || String(err),
+      });
+    });
+
+    child.on('close', (code) => {
+      clearHardKill();
+      if (!settled) {
+        finish({ status: 'error', source, live_status: 'error', error: `codex app-server exited (${code ?? 'null'}) before rateLimits response` });
+      }
+    });
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk) => {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id === 1 && !sentRead) {
+          if (msg.error) {
+            finish({ status: 'error', source, live_status: 'error', error: msg.error.message || 'initialize failed' });
+            return;
+          }
+          sentRead = true;
+          writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
+          writeMsg({ jsonrpc: '2.0', id: 2, method: 'account/rateLimits/read', params: {} });
+        } else if (msg.id === 2) {
+          if (msg.error) {
+            finish({ status: 'error', source, live_status: 'error', error: msg.error.message || 'account/rateLimits/read failed' });
+            return;
+          }
+          const result = msg.result || {};
+          const rl = result.rateLimits || (result.rateLimitsByLimitId && typeof result.rateLimitsByLimitId === 'object'
+            ? Object.values(result.rateLimitsByLimitId)[0]
+            : null);
+          if (!rl || typeof rl !== 'object') {
+            finish({ status: 'error', source, live_status: 'error', error: 'codex app-server returned empty rateLimits' });
+            return;
+          }
+          const windows = [
+            mapCodexWindow('primary', rl.primary, now),
+            mapCodexWindow('secondary', rl.secondary, now),
+          ].filter(Boolean);
+          if (windows.length === 0) {
+            finish({ status: 'error', source, live_status: 'error', error: 'codex app-server returned no quota windows' });
+            return;
+          }
+          const stale = windows.every((w) => w.reset_passed === true);
+          const credits = rl.credits
+            ? {
+                has_credits: Boolean(rl.credits.hasCredits ?? rl.credits.has_credits),
+                unlimited: Boolean(rl.credits.unlimited),
+                balance: rl.credits.balance ?? null,
+              }
+            : null;
+          finish({
+            status: 'ok',
+            source,
+            live_status: 'ok',
+            observed_at: new Date(now).toISOString(),
+            age_seconds: 0,
+            stale,
+            ...(stale ? { stale_reason: 'reset_passed' } : {}),
+            plan_type: (rl.planType || rl.plan_type) ? String(rl.planType || rl.plan_type) : null,
+            limit_id: (rl.limitId || rl.limit_id) ? String(rl.limitId || rl.limit_id) : null,
+            windows,
+            credits,
+          });
+          return;
+        }
+      }
+    });
+
+    writeMsg({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'agent-relay', version: '0.1' } } });
+  }));
+}
+
+export async function collectCodexQuota({
+  codexBin = 'codex',
+  codexHome,
+  timeoutMs = 8_000,
+  cacheMaxAgeSeconds = 86_400,
+  now = Date.now(),
+  disableLive = false,
+} = {}) {
+  let live = null;
+  if (!disableLive && codexBin) {
+    live = await collectCodexAppServerQuota({ codexBin, timeoutMs, now });
+    if (live?.status === 'ok') return live;
+  }
+
   const source = 'local:codex-sessions';
   const homeDir = expandPath(String(codexHome || process.env.CODEX_HOME || '~/.codex'));
   const sessionsDir = path.join(homeDir, 'sessions');
   const files = walkFiles(sessionsDir, (name) => name.startsWith('rollout-') && name.endsWith('.jsonl'), 5);
   if (files.length === 0) {
-    return { status: 'unavailable', source, note: 'no codex rollout rate_limits found yet' };
+    return {
+      status: 'unavailable',
+      source,
+      ...(live?.live_status ? { live_status: live.live_status } : {}),
+      note: 'no codex rollout rate_limits found yet',
+    };
   }
 
   const withStat = [];
@@ -279,7 +489,12 @@ export async function collectCodexQuota({ codexHome, now = Date.now() } = {}) {
   }
 
   if (!best) {
-    return { status: 'unavailable', source, note: 'no codex rollout rate_limits found yet' };
+    return {
+      status: 'unavailable',
+      source,
+      ...(live?.live_status ? { live_status: live.live_status } : {}),
+      note: 'no codex rollout rate_limits found yet',
+    };
   }
 
   const rl = best.rateLimits;
@@ -287,12 +502,28 @@ export async function collectCodexQuota({ codexHome, now = Date.now() } = {}) {
     mapCodexWindow('primary', rl.primary, now),
     mapCodexWindow('secondary', rl.secondary, now),
   ].filter(Boolean);
+  const ageSeconds = Math.max(0, Math.round((now - best.observedMs) / 1000));
+  const rawMaxAge = Number(cacheMaxAgeSeconds);
+  const effectiveMaxAge = Number.isFinite(rawMaxAge) && rawMaxAge > 0 ? rawMaxAge : 86_400;
+  const anyResetPassed = windows.some((w) => w.reset_passed === true);
+  let stale = false;
+  let staleReason;
+  if (anyResetPassed) {
+    stale = true;
+    staleReason = 'reset_passed';
+  } else if (ageSeconds > effectiveMaxAge) {
+    stale = true;
+    staleReason = 'age_exceeded';
+  }
 
   return {
     status: 'ok',
     source,
+    ...(live?.live_status ? { live_status: live.live_status } : {}),
     observed_at: new Date(best.observedMs).toISOString(),
-    age_seconds: Math.max(0, Math.round((now - best.observedMs) / 1000)),
+    age_seconds: ageSeconds,
+    stale,
+    ...(staleReason ? { stale_reason: staleReason } : {}),
     plan_type: rl.plan_type ? String(rl.plan_type) : null,
     limit_id: rl.limit_id ? String(rl.limit_id) : null,
     windows,
@@ -485,13 +716,359 @@ export function readExternalQuotaCache(filePath, { now = Date.now(), maxAgeSecon
   };
 }
 
+const MONTHS = {
+  jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2, apr: 3, april: 3,
+  may: 4, jun: 5, june: 5, jul: 6, july: 6, aug: 7, august: 7,
+  sep: 8, sept: 8, september: 8, oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11,
+};
+
+function parseGrokResetText(rawReset, now = Date.now()) {
+  const cleaned = String(rawReset || '')
+    .replace(/\b(?:Tab switch|Esc close|scroll)\b.*$/i, '')
+    .replace(/[│┌┐└┘─]+.*$/, '')
+    .trim();
+  if (!cleaned) return NaN;
+
+  const nowDate = new Date(now);
+  const applyAmPm = (h, ampm) => {
+    let hour = Number(h);
+    const ap = String(ampm || '').toUpperCase();
+    if (ap === 'PM' && hour < 12) hour += 12;
+    else if (ap === 'AM' && hour === 12) hour = 0;
+    return hour;
+  };
+
+  let m = cleaned.match(/\b([A-Za-z]+)\s+(\d{1,2})(?:,\s*(\d{4}))?(?:,|\s+at)?\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?/i);
+  if (m) {
+    const mon = MONTHS[m[1].toLowerCase()];
+    if (mon !== undefined) {
+      const hasYear = Boolean(m[3]);
+      let year = hasYear ? Number(m[3]) : nowDate.getFullYear();
+      const day = Number(m[2]);
+      const hour = applyAmPm(m[4], m[6]);
+      const min = Number(m[5]);
+      let ms = new Date(year, mon, day, hour, min, 0, 0).getTime();
+      if (!hasYear && Number.isFinite(ms)) {
+        if (ms < now - 30 * DAY_MS) {
+          ms = new Date(year + 1, mon, day, hour, min, 0, 0).getTime();
+        } else if (ms > now + 335 * DAY_MS) {
+          ms = new Date(year - 1, mon, day, hour, min, 0, 0).getTime();
+        }
+      }
+      return ms;
+    }
+  }
+
+  m = cleaned.match(/\b(Today|Tomorrow)\b(?:,|\s+at)?\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?/i);
+  if (m) {
+    const dayOffset = m[1].toLowerCase() === 'tomorrow' ? 1 : 0;
+    const hour = applyAmPm(m[2], m[4]);
+    const min = Number(m[3]);
+    return new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + dayOffset, hour, min, 0, 0).getTime();
+  }
+
+  m = cleaned.match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
+  if (m) {
+    const hour = applyAmPm(m[1], m[3]);
+    const min = Number(m[2]);
+    let ms = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), hour, min, 0, 0).getTime();
+    if (ms < now - 60_000) ms += DAY_MS;
+    return ms;
+  }
+
+  const fallback = Date.parse(cleaned);
+  return Number.isFinite(fallback) ? fallback : NaN;
+}
+
+export function stripAnsiForTui(rawText) {
+  return String(rawText || '')
+    .replace(/\x1b\[(\d*)C/g, (_, n) => ' '.repeat(Math.min(20, Number(n || 1))))
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b[@-Z\\-_]/g, '')
+    .replace(/\r/g, '\n');
+}
+
+export function parseGrokUsageTuiOutput(rawText, { now = Date.now() } = {}) {
+  const clean = stripAnsiForTui(rawText).replace(/[│╭╮╯╰─┌┐└┘]+/g, ' ');
+  if (/Usage limits are managed by your team\./i.test(clean)) {
+    return { ok: false, reason: 'team_managed', error: 'usage limits are managed by team' };
+  }
+
+  const windowRe = /\b(Weekly|Monthly)\s+limit(?:\s*\(([^)]+)\))?[^\n%]*?([█░]{10,})?\s*(\d+(?:\.\d+)?)%(?:\s*(used|remaining|left))?/gi;
+  const latestByKind = new Map();
+  for (const match of clean.matchAll(windowRe)) {
+    const kind = match[1].toLowerCase();
+    const after = clean.slice(match.index + match[0].length, match.index + match[0].length + 220);
+    const resetMatch = after.match(/Resets:\s*([^\n]+)/i);
+    latestByKind.set(kind, {
+      kind,
+      planName: match[2]?.trim() || null,
+      barStr: match[3] || '',
+      pct: Number(match[4]),
+      explicitUnit: (match[5] || '').toLowerCase(),
+      resetRaw: resetMatch ? resetMatch[1].trim() : '',
+    });
+  }
+
+  if (latestByKind.size === 0) {
+    if (/No billing data available\.|Couldn't load usage/i.test(clean)) {
+      return { ok: false, reason: 'unavailable', error: 'no billing data available in grok /usage' };
+    }
+    return { ok: false, reason: 'parse_failed', error: 'unable to locate quota window in grok /usage output' };
+  }
+
+  let planType = null;
+  const windows = [];
+  for (const entry of latestByKind.values()) {
+    if (entry.planName) planType = entry.planName;
+    if (!Number.isFinite(entry.pct) || entry.pct < 0 || entry.pct > 100) continue;
+
+    let semantics = 'unknown';
+    let usedPercent = null;
+    let remainingPercent = null;
+    if (entry.explicitUnit === 'remaining' || entry.explicitUnit === 'left') {
+      semantics = 'remaining';
+      remainingPercent = Math.round(entry.pct * 100) / 100;
+      usedPercent = Math.round((100 - remainingPercent) * 100) / 100;
+    } else if (entry.explicitUnit === 'used') {
+      semantics = 'used';
+      usedPercent = Math.round(entry.pct * 100) / 100;
+      remainingPercent = Math.round((100 - usedPercent) * 100) / 100;
+    } else if (entry.barStr.length >= 10) {
+      const filled = (entry.barStr.match(/█/g) || []).length;
+      const fillRatio = filled / entry.barStr.length;
+      const pctRatio = entry.pct / 100;
+      // Grok TUI fills █ left-to-right for used quota against ░ unused capacity.
+      if (Math.abs(fillRatio - pctRatio) <= 0.15) {
+        semantics = 'used';
+        usedPercent = Math.round(entry.pct * 100) / 100;
+        remainingPercent = Math.round((100 - usedPercent) * 100) / 100;
+      }
+    }
+
+    const resetMs = parseGrokResetText(entry.resetRaw, now);
+    const windowMinutes = entry.kind === 'monthly' ? 43_200 : 10_080;
+    const windowSeconds = entry.kind === 'monthly' ? 30 * 86_400 : 7 * 86_400;
+    const pacing = computeWindowPacing({
+      remainingPercent,
+      resetMs,
+      windowSeconds,
+      now,
+    });
+
+    windows.push({
+      id: entry.kind,
+      window: entry.kind,
+      window_minutes: windowMinutes,
+      used_percent: usedPercent,
+      remaining_percent: remainingPercent,
+      ...(semantics === 'unknown' ? { raw_percent: entry.pct } : {}),
+      semantics,
+      reset_time: Number.isFinite(resetMs) ? new Date(resetMs).toISOString() : null,
+      ...pacing,
+    });
+  }
+
+  if (windows.length === 0) {
+    return { ok: false, reason: 'parse_failed', error: 'no valid quota percentages in grok /usage output' };
+  }
+
+  return {
+    ok: true,
+    plan_type: planType,
+    windows,
+    semantics_confirmed: windows.every((w) => w.semantics !== 'unknown'),
+  };
+}
+
+const GROK_PTY_SCRIPT = `
+import fcntl, os, pty, re, select, signal, struct, subprocess, sys, termios, time
+
+grok_bin = sys.argv[1]
+work_dir = sys.argv[2]
+timeout_sec = max(3.0, float(sys.argv[3]) / 1000.0)
+
+ansi_re = re.compile(r'\\x1b\\[[0-?]*[ -/]*[@-~]|\\x1b\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)|\\x1b[@-Z\\\\-_]')
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
+env = dict(os.environ)
+env.setdefault('TERM', 'xterm-256color')
+env.setdefault('COLORTERM', 'truecolor')
+env['COLUMNS'] = '120'
+env['LINES'] = '40'
+
+proc = subprocess.Popen(
+    [grok_bin, '--no-memory', '--no-alt-screen', '--cwd', work_dir, '--leader-socket', os.path.join(work_dir, 'leader.sock')],
+    stdin=slave, stdout=slave, stderr=slave, cwd=work_dir, env=env,
+    start_new_session=True, close_fds=True
+)
+os.close(slave)
+
+chunks = []
+sent_usage = False
+found_at = 0.0
+start = time.time()
+ready_prompt = ('\\u276f', 'Help improve Grok', 'Grok')
+
+try:
+    while time.time() - start < timeout_sec:
+        r, _, _ = select.select([master], [], [], 0.15)
+        if r:
+            try:
+                data = os.read(master, 65536).decode('utf-8', 'replace')
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+            clean = ansi_re.sub('', ''.join(chunks))
+            if not sent_usage and any(tok in clean for tok in ready_prompt):
+                os.write(master, b'/usage\\r')
+                sent_usage = True
+            if sent_usage:
+                has_window = ('Weekly limit' in clean or 'Monthly limit' in clean)
+                has_done = ('Resets:' in clean or '%' in clean)
+                has_terminal_notice = (
+                    'Usage limits are managed by your team.' in clean
+                    or 'No billing data available.' in clean
+                    or "Couldn't load usage" in clean
+                )
+                if (has_window and has_done) or has_terminal_notice:
+                    if not found_at:
+                        found_at = time.time()
+                    elif time.time() - found_at >= 0.35:
+                        break
+        elif not sent_usage and time.time() - start >= 1.5:
+            os.write(master, b'/usage\\r')
+            sent_usage = True
+        if found_at and time.time() - found_at >= 0.35:
+            break
+    if found_at:
+        drain_end = time.time() + 0.15
+        while time.time() < drain_end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if not r:
+                break
+            try:
+                data = os.read(master, 65536).decode('utf-8', 'replace')
+                if not data:
+                    break
+                chunks.append(data)
+            except OSError:
+                break
+finally:
+    try:
+        os.write(master, b'\\x1b\\x03')
+    except OSError:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=1.5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        os.close(master)
+    except OSError:
+        pass
+
+sys.stdout.write(''.join(chunks))
+`;
+
+export async function collectGrokPtyQuota({
+  grokBin = 'grok',
+  grokHome,
+  pythonBin = 'python3',
+  timeoutMs = 10_000,
+  now = Date.now(),
+} = {}) {
+  const bin = String(grokBin || '').trim();
+  if (!bin) return { ok: false, reason: 'unavailable', error: 'missing grok binary' };
+
+  return runSingleFlight(`grok-pty:${bin}`, () => new Promise((resolve) => {
+    const budget = Math.max(3000, Number(timeoutMs) || 10_000);
+    const homeDir = expandPath(String(grokHome || process.env.GROK_HOME || '~/.grok'));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-grok-usage-'));
+    let realTmpDir = tmpDir;
+    try { realTmpDir = fs.realpathSync(tmpDir); } catch {}
+    const cleanup = () => {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+      const encoded = encodeURIComponent(realTmpDir);
+      const sessDir = path.join(homeDir, 'sessions', encoded);
+      try { fs.rmSync(sessDir, { recursive: true, force: true }); } catch {}
+    };
+
+    let child;
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    let clearHardKill = () => {};
+
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearHardKill();
+      cleanup();
+      resolve(payload);
+    };
+
+    try {
+      child = spawn(pythonBin, ['-c', GROK_PTY_SCRIPT, bin, realTmpDir, String(budget)], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+      });
+    } catch (err) {
+      cleanup();
+      resolve({ ok: false, reason: 'error', error: err?.message || String(err) });
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      clearHardKill = killProcessGroup(child);
+      finish({ ok: false, reason: 'timeout', error: `grok /usage PTY timed out after ${budget}ms` });
+    }, budget + 1500);
+    timer.unref?.();
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk) => { stdout += chunk; });
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk) => { stderr += chunk; });
+
+    child.on('error', (err) => {
+      clearHardKill = killProcessGroup(child);
+      finish({ ok: false, reason: err?.code === 'ENOENT' ? 'unavailable' : 'error', error: err?.message || String(err) });
+    });
+
+    child.on('close', () => {
+      clearHardKill();
+      if (settled) return;
+      const parsed = parseGrokUsageTuiOutput(stdout, { now });
+      if (parsed.ok) {
+        finish(parsed);
+      } else {
+        const msg = parsed.error || stderr.trim() || 'grok /usage PTY failed';
+        finish({ ok: false, reason: parsed.reason || 'error', error: msg });
+      }
+    });
+  }));
+}
+
 export async function collectGrokQuota({
   grokBin = 'grok',
   grokHome,
+  pythonBin = 'python3',
   cacheFile,
   cacheMaxAgeSeconds = 86_400,
   timeoutMs = 10_000,
   now = Date.now(),
+  disablePty = false,
 } = {}) {
   const res = await runCliCommand(grokBin, ['usage', '--json'], timeoutMs);
   let livePlan = null;
@@ -512,6 +1089,21 @@ export async function collectGrokQuota({
   if (!livePlan && liveStatus === 'error') {
     if (/can't show|\/usage/i.test(combined)) {
       liveStatus = 'unsupported';
+    }
+  }
+
+  let ptyPlan = null;
+  let ptyError = null;
+  if (!livePlan && liveStatus !== 'unavailable' && !disablePty) {
+    const ptyRes = await collectGrokPtyQuota({ grokBin, grokHome, pythonBin, timeoutMs, now });
+    if (ptyRes?.ok) {
+      ptyPlan = ptyRes;
+      liveStatus = 'ok';
+    } else if (ptyRes?.reason === 'team_managed') {
+      liveStatus = 'team_managed';
+      ptyError = ptyRes.error;
+    } else if (ptyRes?.error) {
+      ptyError = ptyRes.error;
     }
   }
 
@@ -574,31 +1166,48 @@ export async function collectGrokQuota({
   }
 
   let cached = null;
-  if (!livePlan && cacheFile) {
+  if (!livePlan && !ptyPlan && cacheFile) {
     cached = readExternalQuotaCache(cacheFile, { now, maxAgeSeconds: cacheMaxAgeSeconds });
   }
 
   const hasCachedPlan = Boolean(cached && cached.ok);
-  const status = livePlan || hasCachedPlan || parsedAnyFile ? 'ok' : 'unavailable';
+  const status = livePlan || ptyPlan || hasCachedPlan || parsedAnyFile ? 'ok' : 'unavailable';
   const sources = [];
   if (livePlan) sources.push('cli:grok usage --json');
+  else if (ptyPlan) sources.push('cli:grok /usage (pty)');
   if (hasCachedPlan) sources.push('cache:file');
   if (parsedAnyFile) sources.push('local:grok-sessions');
   const note =
-    !livePlan && !hasCachedPlan
-      ? liveStatus === 'unsupported'
-        ? 'grok plan remaining % requires interactive /usage (or quota.cache_files.grok); local session telemetry reported'
-        : liveStatus === 'unavailable'
-          ? 'grok binary not found'
-          : undefined
+    !livePlan && !ptyPlan && !hasCachedPlan
+      ? liveStatus === 'team_managed'
+        ? 'usage limits are managed by your team'
+        : liveStatus === 'unsupported'
+          ? 'grok plan remaining % requires interactive /usage (or quota.cache_files.grok); local session telemetry reported'
+          : liveStatus === 'unavailable'
+            ? 'grok binary not found'
+            : ptyError || undefined
       : undefined;
+
+  const ptyStale = ptyPlan ? ptyPlan.windows.length > 0 && ptyPlan.windows.every((w) => w.reset_passed === true) : false;
 
   return {
     status,
     source: sources.join('+') || 'local:grok-sessions',
-    plan_remaining_available: Boolean(livePlan || hasCachedPlan),
+    plan_remaining_available: Boolean(livePlan || ptyPlan?.semantics_confirmed || hasCachedPlan),
     live_status: liveStatus,
     ...(livePlan ? { live_plan: livePlan, plan_source: 'cli' } : {}),
+    ...(ptyPlan
+      ? {
+          plan_source: 'pty_tui',
+          plan_type: ptyPlan.plan_type,
+          plan_observed_at: new Date(now).toISOString(),
+          plan_age_seconds: 0,
+          stale: ptyStale,
+          ...(ptyStale ? { stale_reason: 'reset_passed' } : {}),
+          semantics_confirmed: ptyPlan.semantics_confirmed,
+          windows: ptyPlan.windows,
+        }
+      : {}),
     ...(hasCachedPlan
       ? {
           plan_source: 'cache_file',
@@ -621,13 +1230,17 @@ export async function collectGrokQuota({
 export async function collectQuota({
   engines,
   agyBin = 'agy',
+  codexBin = 'codex',
   grokBin = 'grok',
+  pythonBin = 'python3',
   codexHome,
   grokHome,
   cacheFiles = {},
   cacheMaxAgeSeconds = 86_400,
   now = Date.now(),
   timeoutMs = 10_000,
+  disableCodexLive = false,
+  disableGrokPty = false,
 } = {}) {
   let selected = VALID_ENGINES;
   if (engines !== undefined && engines !== null && engines !== '') {
@@ -670,16 +1283,25 @@ export async function collectQuota({
         const res = await collectAgyQuota({ agyBin, timeoutMs, now });
         results.agy = applyGenericCacheFallback(res, 'agy');
       } else if (name === 'codex') {
-        const res = await collectCodexQuota({ codexHome, now });
+        const res = await collectCodexQuota({
+          codexBin,
+          codexHome,
+          timeoutMs,
+          cacheMaxAgeSeconds,
+          now,
+          disableLive: disableCodexLive,
+        });
         results.codex = applyGenericCacheFallback(res, 'codex');
       } else if (name === 'grok') {
         results.grok = await collectGrokQuota({
           grokBin,
           grokHome,
+          pythonBin,
           cacheFile: safeCacheFiles.grok,
           cacheMaxAgeSeconds,
           timeoutMs,
           now,
+          disablePty: disableGrokPty,
         });
       }
     })
@@ -734,6 +1356,10 @@ function formatWindowsLines(lines, windows) {
   for (const w of windows || []) {
     const winLabel = w.window_minutes ? `${w.window_minutes}m` : w.window || w.id;
     const resetInfo = formatResetSummary(w);
+    if (w.semantics === 'unknown' && w.raw_percent !== undefined) {
+      lines.push(`  - ${w.id} (${winLabel}): raw=${w.raw_percent}% (semantics unknown${resetInfo ? `, ${resetInfo}` : ''})`);
+      continue;
+    }
     const pct = w.remaining_percent !== null && w.remaining_percent !== undefined ? `${w.remaining_percent}%` : '?';
     const usedPart = w.used_percent !== null && w.used_percent !== undefined ? `${w.used_percent}% used` : '';
     const paren = [usedPart, resetInfo].filter(Boolean).join(', ');
@@ -780,8 +1406,9 @@ export function formatQuotaHuman(report) {
       lines.push(`[codex] ${c.status}: ${c.note || c.error || '-'}`);
     } else {
       const staleTag = c.stale ? ` [STALE: ${c.stale_reason}]` : '';
+      const srcTag = c.source && !c.source.startsWith('local:') ? ` (${c.source})` : '';
       lines.push(
-        `[codex] ok${c.source === 'cache:file' ? ' (cache:file)' : ''} plan=${c.plan_type || '-'} observed=${formatAge(c.age_seconds)} (${c.observed_at})${staleTag}`
+        `[codex] ok${srcTag} plan=${c.plan_type || '-'} observed=${formatAge(c.age_seconds)} (${c.observed_at})${staleTag}`
       );
       formatWindowsLines(lines, c.windows);
       if (c.credits) {
@@ -797,8 +1424,8 @@ export function formatQuotaHuman(report) {
     if (g.status !== 'ok') {
       lines.push(`[grok] ${g.status}: ${g.note || g.error || '-'}`);
     } else {
-      const planMeta = g.plan_source === 'cache_file'
-        ? ` plan=${g.plan_type || '-'} plan_observed=${formatAge(g.plan_age_seconds)} (${g.plan_observed_at})${g.stale ? ` [STALE: ${g.stale_reason}]` : ''}`
+      const planMeta = g.plan_source === 'cache_file' || g.plan_source === 'pty_tui'
+        ? ` plan=${g.plan_type || '-'} plan_observed=${formatAge(g.plan_age_seconds)} (${g.plan_observed_at}) plan_source=${g.plan_source}${g.stale ? ` [STALE: ${g.stale_reason}]` : ''}`
         : '';
       lines.push(
         `[grok] ok live=${g.live_status} plan_remaining_available=${g.plan_remaining_available}${planMeta}${g.observed_at ? ` telemetry_observed=${g.observed_at}` : ''}`

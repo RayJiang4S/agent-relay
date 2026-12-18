@@ -2062,6 +2062,39 @@ test('quota mobile card renders structured bars, Beijing reset times, and grey s
     engines: { grok: { status: 'ok', stale: true, stale_reason: 'age_exceeded', plan_observed_at: '2026-12-17T10:00:00Z' } },
   }, 'grok');
   assert.match(ageExpired.description, /已超有效期/);
+
+  // Live SuperGrok Heavy and semantics=unknown rendering
+  const superGrok = buildQuotaEmbed({
+    checked_at: '2026-12-18T16:00:00.000Z',
+    engines: {
+      grok: {
+        status: 'ok',
+        plan_source: 'pty_tui',
+        plan_remaining_available: true,
+        plan_type: 'SuperGrok Heavy',
+        plan_observed_at: '2026-12-18T16:00:00.000Z',
+        stale: false,
+        windows: [{ id: 'weekly', window: 'weekly', remaining_percent: 99, used_percent: 1, semantics: 'used', reset_time: '2026-12-23T12:41:00.000Z', reset_passed: false }],
+      },
+    },
+  }, 'all');
+  assert.match(superGrok.description, /\*\*🚀 SuperGrok Heavy\*\*\n🟩{10} \*\*99%\*\* · 周三 20:41 重置/u);
+
+  const unknownGrok = buildQuotaEmbed({
+    checked_at: '2026-12-18T16:00:00.000Z',
+    engines: {
+      grok: {
+        status: 'ok',
+        plan_source: 'pty_tui',
+        plan_remaining_available: false,
+        plan_type: 'SuperGrok Heavy',
+        stale: false,
+        windows: [{ id: 'weekly', window: 'weekly', remaining_percent: null, used_percent: null, raw_percent: 1, semantics: 'unknown', reset_passed: false }],
+      },
+    },
+  }, 'grok');
+  assert.match(unknownGrok.description, /\*\*🚀 SuperGrok Heavy\*\*\n⚪ 已读取进度 1%（语义未确认，暂不换算余量）/);
+  assert.doesNotMatch(unknownGrok.description, /\*\*0%\*\*|🟩|🟨|🟥/);
 });
 
 test('status card highlights abnormal/queued/offline members, toggles member expansion and hides technical IDs', async t => {

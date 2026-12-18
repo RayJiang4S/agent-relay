@@ -167,6 +167,7 @@ console.log("Error: 'grok usage' can't show your plan's usage here yet. Run /usa
 
     const report = await collectQuota({
       agyBin: mockAgy,
+      codexBin: path.join(tmp, 'no-such-codex'),
       grokBin: mockGrok,
       codexHome,
       grokHome,
@@ -270,6 +271,7 @@ console.log(JSON.stringify({ remaining_percent: 64.5, window: 'weekly' }));
 
     const report = await collectQuota({
       agyBin: path.join(tmp, 'no-such-agy'),
+      codexBin: path.join(tmp, 'no-such-codex'),
       grokBin: mockGrokLive,
       codexHome: path.join(tmp, 'empty-codex'),
       grokHome: path.join(tmp, 'empty-grok'),
@@ -299,6 +301,13 @@ test('CLI agent-relay quota --json and usage alias work end-to-end with --engine
       path.join(binDir, 'agy'),
       `#!/usr/bin/env node
 console.log(JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [] } } }));
+`,
+      { mode: 0o755 }
+    );
+    fs.writeFileSync(
+      path.join(binDir, 'codex'),
+      `#!/usr/bin/env node
+process.exit(1);
 `,
       { mode: 0o755 }
     );
@@ -441,6 +450,13 @@ console.log("Error: 'grok usage' can't show your plan's usage here yet. Run /usa
 `,
       { mode: 0o755 }
     );
+    fs.writeFileSync(
+      path.join(binDir, 'codex'),
+      `#!/usr/bin/env node
+process.exit(1);
+`,
+      { mode: 0o755 }
+    );
 
     const nowIso = new Date().toISOString();
     const futureReset = new Date(Date.now() + 86_400_000).toISOString();
@@ -529,4 +545,218 @@ test('quota hints honor freshness, normalize text and fail silently', async (t) 
     fs.writeFileSync(file, JSON.stringify(doc));
     assert.equal(read(), expected);
   }
+});
+
+test('collectCodexQuota uses live codex app-server JSON-RPC with single-flight and falls back to stale local rollout on timeout', async (t) => {
+  const { collectCodexQuota } = await import('../src/core/quota.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-codex-live-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const countFile = path.join(tmp, 'spawns.txt');
+  const mockCodex = path.join(tmp, 'mock-codex.mjs');
+  fs.writeFileSync(
+    mockCodex,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+fs.appendFileSync(${JSON.stringify(countFile)}, '1\\n');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ id: msg.id, result: { userAgent: 'mock' } }));
+  } else if (msg.method === 'account/rateLimits/read') {
+    setTimeout(() => {
+      console.log(JSON.stringify({
+        id: msg.id,
+        result: {
+          rateLimits: {
+            limitId: 'codex',
+            planType: 'pro',
+            primary: { usedPercent: 16, windowDurationMins: 10080, resetsAt: 1798000000 },
+            secondary: { usedPercent: null, windowDurationMins: 300, resetsAt: 1797700000 },
+            credits: { hasCredits: true, unlimited: false, balance: '58584.15' },
+          },
+        },
+      }));
+    }, 60);
+  }
+});
+`,
+    { mode: 0o755 }
+  );
+
+  const now = Date.parse('2026-12-18T16:00:00Z');
+  const [r1, r2] = await Promise.all([
+    collectCodexQuota({ codexBin: mockCodex, now }),
+    collectCodexQuota({ codexBin: mockCodex, now }),
+  ]);
+  assert.equal(r1.status, 'ok');
+  assert.equal(r1.source, 'cli:codex app-server');
+  assert.equal(r1.age_seconds, 0);
+  assert.equal(r1.stale, false);
+  assert.equal(r1.plan_type, 'pro');
+  assert.equal(r1.windows[0].used_percent, 16);
+  assert.equal(r1.windows[0].remaining_percent, 84);
+  assert.equal(r1.windows[1].remaining_percent, null);
+  assert.equal(r1.credits.balance, '58584.15');
+  assert.deepEqual(r1, r2);
+  assert.equal(fs.readFileSync(countFile, 'utf8').trim().split('\n').length, 1);
+
+  // Timeout falls back to local rollout and flags stale age_exceeded.
+  const hangCodex = path.join(tmp, 'hang-codex.mjs');
+  fs.writeFileSync(hangCodex, '#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n', { mode: 0o755 });
+  const codexHome = path.join(tmp, 'codex-home');
+  const rollout = path.join(codexHome, 'sessions', '2026', '12', '18', 'rollout-1.jsonl');
+  fs.mkdirSync(path.dirname(rollout), { recursive: true });
+  fs.writeFileSync(
+    rollout,
+    JSON.stringify({
+      timestamp: '2026-12-18T10:00:00Z',
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        rate_limits: { plan_type: 'pro', primary: { used_percent: 20, window_minutes: 10080, resets_at: 1798000000 } },
+      },
+    }) + '\n'
+  );
+  const fb = await collectCodexQuota({
+    codexBin: hangCodex,
+    codexHome,
+    timeoutMs: 1000,
+    cacheMaxAgeSeconds: 3600,
+    now,
+  });
+  assert.equal(fb.status, 'ok');
+  assert.equal(fb.source, 'local:codex-sessions');
+  assert.equal(fb.live_status, 'timeout');
+  assert.equal(fb.stale, true);
+  assert.equal(fb.stale_reason, 'age_exceeded');
+  assert.equal(fb.windows[0].remaining_percent, 80);
+});
+
+test('parseGrokUsageTuiOutput verifies progress bar semantics, rejects mismatched bars, and handles year rollover', async () => {
+  const { parseGrokUsageTuiOutput } = await import('../src/core/quota.mjs');
+  const nowDec18 = Date.parse('2026-12-18T16:00:00Z');
+  const realSample = [
+    '\x1b[2J\x1b[HLoading usage…',
+    'Weekly limit (SuperGrok Heavy)\x1b[1C' + '░'.repeat(30) + '1%Resets: December 23, 20:41Tab switch',
+  ].join('\n');
+  const parsed = parseGrokUsageTuiOutput(realSample, { now: nowDec18 });
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.semantics_confirmed, true);
+  assert.equal(parsed.plan_type, 'SuperGrok Heavy');
+  assert.equal(parsed.windows[0].semantics, 'used');
+  assert.equal(parsed.windows[0].used_percent, 1);
+  assert.equal(parsed.windows[0].remaining_percent, 99);
+  const resetDate = new Date(parsed.windows[0].reset_time);
+  assert.equal(resetDate.getFullYear(), 2026);
+  assert.equal(resetDate.getMonth(), 11);
+  assert.equal(resetDate.getDate(), 23);
+  assert.equal(resetDate.getHours(), 20);
+  assert.equal(resetDate.getMinutes(), 41);
+
+  // Year rollover (Dec 28 -> January 3 next year)
+  const dec28 = new Date(2026, 11, 28, 12, 0, 0).getTime();
+  const rollover = parseGrokUsageTuiOutput(
+    'Weekly limit (SuperGrok Heavy)' + '█'.repeat(15) + '░'.repeat(15) + '50%Resets: January 3, 10:00',
+    { now: dec28 }
+  );
+  assert.equal(rollover.ok, true);
+  assert.equal(rollover.windows[0].remaining_percent, 50);
+  assert.equal(new Date(rollover.windows[0].reset_time).getFullYear(), 2027);
+
+  // Bar filled 100% contradicting "1%": reject conversion and mark unknown!
+  const mismatch = parseGrokUsageTuiOutput(
+    'Weekly limit (SuperGrok Heavy)' + '█'.repeat(30) + '1%Resets: December 23, 20:41',
+    { now: nowDec18 }
+  );
+  assert.equal(mismatch.ok, true);
+  assert.equal(mismatch.semantics_confirmed, false);
+  assert.equal(mismatch.windows[0].semantics, 'unknown');
+  assert.equal(mismatch.windows[0].remaining_percent, null);
+  assert.equal(mismatch.windows[0].used_percent, null);
+  assert.equal(mismatch.windows[0].raw_percent, 1);
+
+  // Team-managed notice
+  assert.deepEqual(parseGrokUsageTuiOutput('Usage limits are managed by your team.'), {
+    ok: false,
+    reason: 'team_managed',
+    error: 'usage limits are managed by team',
+  });
+});
+
+test('collectGrokQuota prefers isolated PTY /usage over stale cache, shares single-flight, and cleans temp session dirs', async (t) => {
+  const { collectGrokQuota, resolveQuotaBins } = await import('../src/core/quota.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-grok-pty-test-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const grokHome = path.join(tmp, 'grok-home');
+  const staleCache = path.join(tmp, 'stale-grok-cache.json');
+  const ptySpawnCount = path.join(tmp, 'pty-spawns.txt');
+  const mockGrok = path.join(tmp, 'mock-grok-tui.mjs');
+
+  fs.writeFileSync(
+    staleCache,
+    JSON.stringify({
+      observed_at: '2026-12-10T00:00:00Z',
+      plan_type: 'ultra',
+      windows: [{ id: 'weekly', remaining_percent: 50, reset_time: '2026-12-11T00:00:00Z' }],
+    })
+  );
+
+  fs.writeFileSync(
+    mockGrok,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+if (process.argv[2] === 'usage') {
+  console.error("Error: 'grok usage' can't show your plan's usage here yet. Run /usage inside grok instead.");
+  process.exit(1);
+}
+fs.appendFileSync(${JSON.stringify(ptySpawnCount)}, '1\\n');
+const cwdIdx = process.argv.indexOf('--cwd');
+const workDir = cwdIdx >= 0 ? process.argv[cwdIdx + 1] : '';
+if (workDir) {
+  fs.mkdirSync(path.join(${JSON.stringify(grokHome)}, 'sessions', encodeURIComponent(workDir), 's1'), { recursive: true });
+}
+process.stdout.write('❯ ');
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  if (chunk.includes('/usage')) {
+    setTimeout(() => {
+      process.stdout.write('Weekly limit (SuperGrok Heavy)' + '░'.repeat(30) + '1%Resets: December 23, 20:41\\n');
+    }, 60);
+  }
+});
+setTimeout(() => process.exit(0), 4000);
+`,
+    { mode: 0o755 }
+  );
+
+  const now = Date.parse('2026-12-18T16:00:00Z');
+  const [g1, g2] = await Promise.all([
+    collectGrokQuota({ grokBin: mockGrok, grokHome, cacheFile: staleCache, now }),
+    collectGrokQuota({ grokBin: mockGrok, grokHome, cacheFile: staleCache, now }),
+  ]);
+  assert.equal(g1.status, 'ok');
+  assert.equal(g1.plan_source, 'pty_tui');
+  assert.equal(g1.plan_type, 'SuperGrok Heavy');
+  assert.equal(g1.plan_remaining_available, true);
+  assert.equal(g1.stale, false);
+  assert.equal(g1.windows[0].used_percent, 1);
+  assert.equal(g1.windows[0].remaining_percent, 99);
+  assert.deepEqual(g1, g2);
+  assert.equal(fs.readFileSync(ptySpawnCount, 'utf8').trim().split('\n').length, 1);
+  const leftoverSessions = fs.existsSync(path.join(grokHome, 'sessions'))
+    ? fs.readdirSync(path.join(grokHome, 'sessions'))
+    : [];
+  assert.deepEqual(leftoverSessions, []);
+
+  const bins = resolveQuotaBins({
+    agents: {
+      a: { runtime: 'codex-exec', runtime_options: { bin: '/opt/bin/codex' } },
+      b: { runtime: 'grok-cli', runtime_options: { bin: '/opt/bin/grok' } },
+    },
+    quota: { bins: { agy: '/opt/bin/agy' } },
+  });
+  assert.deepEqual(bins, { agyBin: '/opt/bin/agy', codexBin: '/opt/bin/codex', grokBin: '/opt/bin/grok' });
 });

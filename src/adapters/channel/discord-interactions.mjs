@@ -1,7 +1,7 @@
 import { getRuntimeAdapter } from '../runtime/registry.mjs';
 import { createEnvelope } from '../../core/envelope.mjs';
 import { loadConfig } from '../../core/config.mjs';
-import { collectQuota } from '../../core/quota.mjs';
+import { collectQuota, resolveQuotaBins } from '../../core/quota.mjs';
 import { collectStatusSummary } from '../../core/status.mjs';
 
 import { trackedRest } from './discord-rest.mjs';
@@ -504,6 +504,7 @@ export async function handleDiscordInteraction({
       const cfgQuota = liveCfg?.quota || {};
       const report = await collectQuotaFn({
         engines: active === 'all' ? undefined : active,
+        ...resolveQuotaBins(liveCfg),
         cacheFiles: cfgQuota.cache_files,
         ...(cfgQuota.cache_max_age_seconds !== undefined ? { cacheMaxAgeSeconds: cfgQuota.cache_max_age_seconds } : {}),
         timeoutMs: Number(cfgQuota.command_timeout_ms ?? 10_000),

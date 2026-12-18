@@ -81,8 +81,8 @@ export function buildConfirmButtons(agentId, { action } = {}) {
 const command = (name, description) => ({ name, description, options: [] });
 const COMMAND_DEFS = {
   flow: command('flow', '查看全队后台协作流水（点选筛选与翻页，仅自己可见）'),
-  task: command('task', '查看与管理任务卡片（点选筛选与归档，仅自己可见）'),
-  switch: command('switch', '在当前任务线程内点选切换执行引擎（仅 Owner）'),
+  task: command('task', '只读查看任务卡片（筛选、查看已归档与跳转，仅自己可见）'),
+  switch: command('switch', '在当前任务线程内点选调整执行引擎、模型与思考强度（仅 Owner）'),
   quota: command('quota', '查看与点选切换各引擎实时额度（仅自己可见）'),
   status: command('status', '查看守护进程、监听、队列与语音运行状态（仅自己可见）'),
 };

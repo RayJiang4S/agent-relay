@@ -161,6 +161,45 @@ function taskEngine(agent, id) {
   return agent?.name?.trim() || '执行引擎';
 }
 
+function switchEngineBaseName(agent, id) {
+  const runtime = String(agent?.runtime || '').trim();
+  if (runtime.startsWith('codex')) return 'Codex';
+  if (runtime.startsWith('agy')) return 'AGY';
+  if (runtime.startsWith('grok')) return 'Grok Build';
+  return taskEngine(agent, id);
+}
+
+export function resolveSwitchEngineLabels(cfg, ids) {
+  const agents = cfg?.agents || {};
+  const list = [...new Set(ids.filter(Boolean))];
+  const baseGroups = new Map();
+  for (const id of list) {
+    const base = switchEngineBaseName(agents[id], id);
+    baseGroups.set(base, [...(baseGroups.get(base) || []), id]);
+  }
+  const labels = new Map();
+  const namedGroups = new Map();
+  for (const [base, groupIds] of baseGroups) {
+    if (groupIds.length === 1) {
+      labels.set(groupIds[0], short(base));
+      continue;
+    }
+    for (const id of groupIds) {
+      const rawName = String(agents[id]?.name || '').trim();
+      const candidate = rawName && rawName !== base ? `${base} · ${rawName}` : base;
+      namedGroups.set(candidate, [...(namedGroups.get(candidate) || []), id]);
+    }
+  }
+  for (const [candidate, groupIds] of namedGroups) {
+    if (groupIds.length === 1) {
+      labels.set(groupIds[0], short(candidate));
+    } else {
+      groupIds.forEach((id, idx) => labels.set(id, short(`${candidate} #${idx + 1}`)));
+    }
+  }
+  return id => labels.get(id) || short(switchEngineBaseName(agents[id], id));
+}
+
 export function resolveAgentLabels(cfg, ids) {
   const agents = cfg?.agents || {};
   const list = [...new Set(ids.filter(Boolean))];
@@ -299,7 +338,7 @@ export function switchDraftPanel({
   compat,
   highCostWarning = '',
 }) {
-  const labels = resolveAgentLabels(cfg, [...Object.keys(cfg?.agents || {}), clone.runtime_agent, ...targets]);
+  const labels = resolveSwitchEngineLabels(cfg, [clone.runtime_agent, ...targets]);
   const target = summarizeSwitchTarget(draft, catalog, cfg, labels);
   const engineChanged = draft.engine !== clone.runtime_agent;
   const currentEffortComparable = currentEffective.modelEntry?.embeddedEffort ? '' : currentEffective.effort.value;
@@ -447,7 +486,7 @@ export function switchHighCostConfirmPanel({
   highCostWarning,
   readiness,
 }) {
-  const labels = resolveAgentLabels(cfg, [...Object.keys(cfg?.agents || {}), clone.runtime_agent, draft.engine]);
+  const labels = resolveSwitchEngineLabels(cfg, [clone.runtime_agent, draft.engine]);
   const target = summarizeSwitchTarget(draft, catalog, cfg, labels);
   const crossEngine = draft.engine !== clone.runtime_agent;
   const busy = clone.status === 'running';
@@ -492,7 +531,7 @@ export function switchAppliedPanel({
   crossEngine = false,
   handoffDetail = '',
 }) {
-  const labels = resolveAgentLabels(cfg, [...Object.keys(cfg?.agents || {}), fromRuntime, toRuntime]);
+  const labels = resolveSwitchEngineLabels(cfg, [fromRuntime, toRuntime]);
   const lines = [
     `<#${channel}>`,
     `・引擎：${crossEngine ? `${labels(fromRuntime)} → **${labels(toRuntime)}**` : labels(toRuntime)}`,
@@ -516,7 +555,7 @@ export function switchAppliedPanel({
 }
 
 export function switchRestoredPanel({ cfg, channel, restoredRuntime, restoredModel, restoredEffort }) {
-  const labels = resolveAgentLabels(cfg, [...Object.keys(cfg?.agents || {}), restoredRuntime]);
+  const labels = resolveSwitchEngineLabels(cfg, [restoredRuntime]);
   const lines = [
     `<#${channel}>`,
     `・引擎：**${labels(restoredRuntime)}**`,

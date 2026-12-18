@@ -1,9 +1,31 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { getRuntimeAdapter } from '../adapters/runtime/registry.mjs';
 import { createEnvelope } from './envelope.mjs';
-import { loadConfig } from './config.mjs';
+import { expandPath, loadConfig } from './config.mjs';
+
+function probeAgentActivity(agentCfg) {
+  if (!agentCfg || typeof agentCfg !== 'object') return null;
+  let candidate = String(agentCfg.activity_log || '').trim();
+  if (candidate) {
+    candidate = expandPath(candidate);
+  } else {
+    const convId = String(agentCfg.conversation_id || '').trim();
+    if (convId) {
+      candidate = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+    }
+  }
+  if (!candidate) return null;
+  try {
+    const stat = fs.statSync(candidate);
+    if (stat.isFile() && Number.isFinite(stat.mtimeMs) && stat.mtimeMs > 0) {
+      return { path: candidate, mtimeMs: stat.mtimeMs };
+    }
+  } catch {}
+  return null;
+}
 
 const slaStatuses = new Map([
   ['listening', '在线监听中'], ['busy_grace', '繁忙处理中'], ['offline', '离线未监听'],
@@ -167,18 +189,45 @@ export class ListenerDropWatchdog {
   async _checkSla(now, cfg) {
     const due = e => !e.alerted_at && !e.resolved_at && now >= e.expires_at;
     if (!this.store.readSlaRequests().some(due)) return;
-    const claimed = [];
-    this.store.updateSlaRequests(entries => {
-      for (const e of entries.filter(due)) {
-        e.alerted_at = now;
-        claimed.push(e);
-      }
-    });
-    const maxHops = Number(cfg.defaults?.max_hops || 3);
     const adapter = id => {
       const agent = cfg.agents?.[id];
       try { return agent && getRuntimeAdapter(agent.runtime); } catch { return null; }
     };
+    const activeWindowMs = Math.max(1000, Number(cfg.watchdog?.sla_active_window_ms ?? 300_000));
+    const staleWindowMs = Math.max(activeWindowMs, Number(cfg.watchdog?.sla_stale_window_ms ?? 600_000));
+    const hardCapMs = Math.max(staleWindowMs, Number(cfg.watchdog?.sla_hard_cap_ms ?? 5_400_000));
+
+    const claimed = [];
+    const extendLogs = [];
+    this.store.updateSlaRequests(entries => {
+      for (const e of entries.filter(due)) {
+        const agentCfg = cfg.agents?.[e.to_agent];
+        const runtime = adapter(e.to_agent);
+        const st = runtime?.getStatus(e.to_agent, agentCfg, this.store);
+        const isOnlinePull = runtime?.mode === 'pull' && st?.alive && st?.mode !== 'offline';
+        const activity = isOnlinePull ? probeAgentActivity(agentCfg) : null;
+        const totalElapsedMs = Math.max(0, now - Number(e.created_at || now));
+        const idleMs = activity ? Math.max(0, now - activity.mtimeMs) : null;
+        const hitHardCap = Boolean(isOnlinePull && activity && totalElapsedMs >= hardCapMs);
+
+        if (isOnlinePull && activity && !hitHardCap && idleMs < staleWindowMs) {
+          const nextExpires = idleMs <= activeWindowMs
+            ? now + activeWindowMs
+            : Math.min(now + activeWindowMs, activity.mtimeMs + staleWindowMs);
+          e.expires_at = nextExpires;
+          extendLogs.push(
+            `SLA_ACTIVE_EXTEND ${e.from_actor} -> ${e.to_actor} thread=${e.thread_id} idle=${Math.round(idleMs / 1000)}s next_check=${Math.round((nextExpires - now) / 1000)}s`
+          );
+          continue;
+        }
+        e.alerted_at = now;
+        claimed.push({ e, runtime, st, idleMs, hitHardCap });
+      }
+    });
+    for (const msg of extendLogs) this.store.log(msg);
+    if (!claimed.length) return;
+
+    const maxHops = Number(cfg.defaults?.max_hops || 3);
     let clones;
     const displayName = (actor, agentId) => {
       if (cfg.agents?.[actor]?.name) return cfg.agents[actor].name;
@@ -186,15 +235,15 @@ export class ListenerDropWatchdog {
       const clone = clones.find(c => c.clone_id === actor && c.name !== c.slug && c.name !== c.clone_id);
       return clone?.name || cfg.agents?.[agentId]?.name || actor;
     };
-    await Promise.all(claimed.map(async e => {
+    await Promise.all(claimed.map(async ({ e, runtime, st, idleMs, hitHardCap }) => {
       try {
-        const runtime = adapter(e.to_agent);
-        const st = runtime?.getStatus(e.to_agent, cfg.agents[e.to_agent], this.store);
         const elapsed = Math.floor((now - e.created_at) / 1000);
         const runningPush = runtime?.mode === 'push' && st.mode === 'running';
         const status = runningPush
           ? `push_running(elapsed=${elapsed}s)` : st?.mode || 'unknown';
-        const body = `${e.from_actor} -> ${e.to_actor} thread=${e.thread_id} sla=${e.sla_sec}s status=${status}`;
+        const idleSec = idleMs !== null ? Math.floor(idleMs / 1000) : null;
+        const body = `${e.from_actor} -> ${e.to_actor} thread=${e.thread_id} sla=${e.sla_sec}s status=${status}` +
+          (idleSec !== null ? ` idle=${idleSec}s` : '');
         const notify = (target, tag) => this.store.enqueue(target, createEnvelope({
           target, channel: 'system:sla-watchdog', kind: 'notify', source_type: 'system',
           sender: { id: 'relay-watchdog', name: 'SLA Watchdog', role: 'system' },
@@ -210,8 +259,11 @@ export class ListenerDropWatchdog {
           const fromName = displayName(e.from_actor, e.from_agent);
           const toName = displayName(e.to_actor, e.to_agent);
           const thread = /^discord:thread:(\d+)$/.exec(e.thread_id);
+          const activityHint = idleSec !== null
+            ? `（最近活跃：${slaDuration(idleSec)}前${hitHardCap ? '，已达最长追踪上限' : ''}）`
+            : '';
           const message = `${fromName} → ${toName} 已等待 ${slaDuration(elapsed)}（超时阈值 ${slaDuration(e.sla_sec)}），` +
-            `当前接收方状态：${slaStatuses.get(status) || status}。` + (thread ? ` <#${thread[1]}>` : '');
+            `当前接收方状态：${slaStatuses.get(status) || status}。${activityHint}` + (thread ? ` <#${thread[1]}>` : '');
           await this.onSla?.({ event: 'sla_timeout', title: '⏰ 协作响应超时提醒', body: message,
             from_agent: e.from_agent, to_agent: e.to_agent, thread_id: e.thread_id },
           'SLA_TIMEOUT_ALERT ' + body, cfg);

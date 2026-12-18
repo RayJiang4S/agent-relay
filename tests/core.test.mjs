@@ -900,3 +900,78 @@ test('ordinary owner requests cannot surface, thread resolution preserves the ca
   store.clearSlaUnreported(original.id);
   assert.equal(store.hasSlaUnreported(original.id), false);
 });
+
+test('SLA activity probe extends silently when online pull agent is active, and alerts on stall, offline, or hard cap', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-sla-act-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const actFile = path.join(stateDir, 'transcript.jsonl');
+  fs.writeFileSync(actFile, '{"step":1}\n');
+
+  const store = new RelayStateStore({ stateDir, quietStdout: true });
+  const config = {
+    agents: {
+      caller: { name: '发起方' },
+      receiver: { name: '接收方', activity_log: actFile },
+    },
+    watchdog: { notify_channel: 'discord', default_request_sla_sec: 10 },
+    defaults: { max_hops: 3 },
+  };
+  const slaAlerts = [];
+  const watchdog = new ListenerDropWatchdog({ config, store, onSla: a => slaAlerts.push(a) });
+
+  // Bring receiver online with an active wait listener PID (current process)
+  store.writeListenerState('receiver', { pid: process.pid, mode: 'pull', updated_at: Date.now() });
+
+  // 1. Online + activity updated < 5m ago => extends silently without Discord/peer alert
+  const req1 = await sendPeerMessage({
+    config, store, fromAgent: 'caller', toAgent: 'receiver', kind: 'request', threadId: 't-active', slaSec: 10, body: 'work',
+  });
+  store.drain('receiver');
+  const createdAt = store.readSlaRequests().find(e => e.id === req1.id).created_at;
+  const freshMtimeSec = (createdAt + 20_000) / 1000;
+  fs.utimesSync(actFile, freshMtimeSec, freshMtimeSec);
+  await watchdog.tick(createdAt + 60_000); // idle = 40s <= 300s
+  assert.equal(slaAlerts.length, 0);
+  assert.equal(store.drain('receiver').length, 0);
+  const extendedRow = store.readSlaRequests().find(e => e.id === req1.id);
+  assert.equal(extendedRow.alerted_at, 0);
+  assert.equal(extendedRow.expires_at, createdAt + 60_000 + 300_000);
+  assert.match(fs.readFileSync(path.join(stateDir, 'relay.log'), 'utf8'), /SLA_ACTIVE_EXTEND/);
+
+  // 2. Stale activity >= 10m without writes => alerts with 最近活跃时长
+  const staleAt = extendedRow.expires_at + 1000;
+  const staleMtimeSec = (staleAt - 720_000) / 1000; // idle = 12 min
+  fs.utimesSync(actFile, staleMtimeSec, staleMtimeSec);
+  await watchdog.tick(staleAt);
+  assert.equal(slaAlerts.length, 1);
+  assert.match(slaAlerts[0].body, /最近活跃：12 分钟前/);
+  assert.doesNotMatch(slaAlerts[0].body, /已达最长追踪上限/);
+  assert.equal(store.drain('receiver').filter(e => e.channel === 'system:sla-watchdog').length, 1);
+
+  // 3. Offline receiver => even if file was just updated 1s ago, alerts normally
+  const req2 = await sendPeerMessage({
+    config, store, fromAgent: 'caller', toAgent: 'receiver', kind: 'request', threadId: 't-offline', slaSec: 10, body: 'work2',
+  });
+  store.drain('receiver');
+  store.writeListenerState('receiver', { pid: 9999999, mode: 'pull', updated_at: Date.now() });
+  const offRow = store.readSlaRequests().find(e => e.id === req2.id);
+  const justNowSec = (offRow.expires_at + 500) / 1000;
+  fs.utimesSync(actFile, justNowSec, justNowSec);
+  await watchdog.tick(offRow.expires_at + 1000);
+  assert.equal(slaAlerts.length, 2);
+  assert.match(slaAlerts[1].body, /离线未监听/);
+
+  // 4. Online + fresh activity + exceeds 90m hard cap => alerts with cap indicator
+  store.writeListenerState('receiver', { pid: process.pid, mode: 'pull', updated_at: Date.now() });
+  const req3 = await sendPeerMessage({
+    config, store, fromAgent: 'caller', toAgent: 'receiver', kind: 'request', threadId: 't-cap', slaSec: 10, body: 'work3',
+  });
+  store.drain('receiver');
+  const capRow = store.readSlaRequests().find(e => e.id === req3.id);
+  const capNow = capRow.created_at + 5_500_000; // > 90m
+  const activeSec = (capNow - 5_000) / 1000;
+  fs.utimesSync(actFile, activeSec, activeSec);
+  await watchdog.tick(capNow);
+  assert.equal(slaAlerts.length, 3);
+  assert.match(slaAlerts[2].body, /已达最长追踪上限/);
+});

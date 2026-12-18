@@ -1319,8 +1319,8 @@ test('all five commands use Chinese descriptions and no arguments', async () => 
   const { buildGuildSlashCommands } = await import('../src/adapters/channel/discord-interactions.mjs');
   const expected = {
     flow: '查看全队后台协作流水（点选筛选与翻页，仅自己可见）',
-    task: '查看与管理任务卡片（点选筛选与归档，仅自己可见）',
-    switch: '在当前任务线程内点选切换执行引擎（仅 Owner）',
+    task: '只读查看任务卡片（筛选、查看已归档与跳转，仅自己可见）',
+    switch: '在当前任务线程内点选调整执行引擎、模型与思考强度（仅 Owner）',
     quota: '查看与点选切换各引擎实时额度（仅自己可见）',
     status: '查看守护进程、监听、队列与语音运行状态（仅自己可见）',
   };
@@ -1411,7 +1411,7 @@ test('task scope, coordinator, owner archive, thread switch and busy rejection',
   assert.equal(preview.type, 5);
   assert.equal(controls(preview).find(c => c.label?.includes('应用更改')).disabled, true);
   const selected = patched(await invoke(controls(preview)[0].custom_id, { values: ['next'] }));
-  assert.match(selected.data.embeds[0].description, /跨引擎智能交接.*next/s);
+  assert.match(selected.data.embeds[0].description, /跨引擎智能交接.*AGY/s);
   assert.equal(store.findCloneByThread('room').runtime_agent, 'worker');
   const ok = findId(selected, '应用更改');
   assert.equal((await invoke(ok, {}, 'reader')).data.flags, 64);
@@ -1718,7 +1718,7 @@ test('team and engine menus page safely, preserve long targets and reject expire
       assert.deepEqual(back.data.embeds, selected.data.embeds);
       assert.ok(buttons.some(b => b.custom_id.endsWith(hashed)));
     } else {
-      assert.match(back.data.embeds[0].description, new RegExp(long.slice(0, 20)));
+      assert.match(back.data.embeds[0].description, /Codex #\d+/);
       delete initConfig.agents[long];
       assert.equal((await invoke(findId(back, '应用更改'))).data.flags, 64);
     }
@@ -2332,14 +2332,14 @@ test('switch, archive confirm and flow hide technical IDs and disambiguate dupli
 
   const preview = patched(await invoke('switch'));
   const menu = controls(preview)[0];
-  assert.deepEqual(menu.options.map(o => o.label), ['⚡ 极速助手（当前）', '通用专家 · AGY', '通用专家 · Codex']);
-  assert.match(preview.data.embeds[0].description, /・引擎：⚡ 极速助手/);
+  assert.deepEqual(menu.options.map(o => o.label), ['Codex · ⚡ 极速助手（当前）', 'AGY', 'Codex · 通用专家']);
+  assert.match(preview.data.embeds[0].description, /・引擎：Codex · ⚡ 极速助手/);
   assert.doesNotMatch(preview.data.embeds[0].description, /codex-main/);
 
   const picked = patched(await invoke(menu.custom_id, { values: [menu.options[1].value] }));
-  assert.match(picked.data.embeds[0].description, /・引擎：⚡ 极速助手 → \*\*通用专家 · AGY\*\*/);
+  assert.match(picked.data.embeds[0].description, /・引擎：Codex · ⚡ 极速助手 → \*\*AGY\*\*/);
   const ok = patched(await invoke(findId(picked, '应用更改')));
-  assert.match(ok.data.embeds[0].description, /⚡ 极速助手 → \*\*通用专家 · AGY\*\*/);
+  assert.match(ok.data.embeds[0].description, /Codex → \*\*AGY\*\*/);
   assert.doesNotMatch(ok.data.embeds[0].description, /codex-main|agy-dup/);
 
   const taskCard = await invoke('task');

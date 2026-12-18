@@ -17,7 +17,7 @@ import { trackedRest } from './discord-rest.mjs';
 
 import {
   digest, tokenFor, resolveToken, flowModel, flowPanel, taskPanel,
-  switchDraftPanel, switchHighCostConfirmPanel, switchAppliedPanel, switchRestoredPanel,
+  switchDraftPanel, switchHighCostConfirmPanel, switchAppliedPanel, switchRestoredPanel, switchReopenRow,
   statusPanel, buildQuotaEmbed, buildQuotaButtons,
 } from './discord-panels.mjs';
 export { buildStatusEmbed, buildQuotaEmbed } from './discord-panels.mjs';
@@ -154,20 +154,109 @@ export function authorizeSlashInteraction(config, userId) {
 }
 
 const expired = '⚠️ 该卡片操作已失效或参数无效，请重新执行命令。';
-const legacySwitchExpired = '⚠️ 该旧版切换卡片已停用（当前仅支持保留上下文的智能交接），请重新执行 `/switch`。';
+const legacySwitchExpired = '⚠️ 该旧版切换卡片已停用（当前仅支持保留上下文的智能交接），请点击下方按钮重新打开切换面板。';
 const legacyTaskArchiveDisabled = '⚠️ `/task` 归档按钮已停用（当前 `/task` 仅支持只读查看），请通过与本尊对话归档任务。';
 const SWITCH_DRAFT_TTL = 15 * 60 * 1000;
 const defaultSwitchDrafts = new Map();
+const activeSwitchApplies = new Set();
+const latestSwitchOpSeq = new Map();
 
-function pruneSwitchDrafts(drafts) {
-  const cutoff = Date.now() - SWITCH_DRAFT_TTL;
+function serializeSwitchDraft(draft) {
+  return {
+    draftId: String(draft.draftId || ''),
+    userId: String(draft.userId || ''),
+    channelId: String(draft.channelId || ''),
+    cloneId: String(draft.cloneId || ''),
+    originRuntime: String(draft.originRuntime || ''),
+    engine: String(draft.engine || ''),
+    model: String(draft.model || ''),
+    effort: String(draft.effort || ''),
+    engPage: Number(draft.engPage || 1),
+    modPage: Number(draft.modPage || 1),
+    seq: Number(draft.seq || 1),
+    confirmedStep2Seq: Number(draft.confirmedStep2Seq || 0),
+    configVersion: String(draft.configVersion || ''),
+    createdAt: Number(draft.createdAt || Date.now()),
+    updatedAt: Number(draft.updatedAt || draft.createdAt || Date.now()),
+  };
+}
+
+function computeSwitchConfigVersion(cfg, clone, userId, isOwner) {
+  const targets = listSwitchableAgents(cfg, clone, userId, { isOwner });
+  const cloneDomain = String(clone?.trust_domain || cfg?.agents?.[clone?.owner]?.trust_domain || '').trim() || 'default';
+  const payload = {
+    cloneDomain,
+    targets: targets.map((id) => {
+      const a = cfg?.agents?.[id] || {};
+      const o = a.runtime_options || {};
+      return {
+        id,
+        runtime: a.runtime || '',
+        switchable: a.switchable ?? null,
+        trust_domain: a.trust_domain || '',
+        deny_peer_to: Array.isArray(a.deny_peer_to) ? a.deny_peer_to : [],
+        model: o.model || '',
+        effort: o.reasoning_effort ?? o.effort ?? '',
+        allowed_models: o.allowed_models ?? null,
+        allowed_efforts: o.allowed_efforts ?? null,
+        supported_efforts: o.supported_efforts ?? null,
+        model_efforts: o.model_efforts ?? null,
+        high_cost_models: o.high_cost_models ?? null,
+      };
+    }),
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 12);
+}
+
+function pruneSwitchDrafts(drafts, now = Date.now()) {
+  const cutoff = now - SWITCH_DRAFT_TTL;
   for (const [k, v] of drafts) {
-    if ((v?.createdAt || 0) < cutoff) drafts.delete(k);
+    if (Number(v?.updatedAt || v?.createdAt || 0) < cutoff) drafts.delete(k);
   }
   while (drafts.size > 200) {
     const oldestKey = drafts.keys().next().value;
     if (oldestKey === undefined) break;
     drafts.delete(oldestKey);
+  }
+}
+
+function loadSwitchDraft({ store, switchDrafts, draftId }) {
+  const mem = switchDrafts?.get(draftId) || null;
+  const disk = typeof store?.readSwitchDrafts === 'function'
+    ? store.readSwitchDrafts({ ttlMs: Infinity })?.[draftId] || null
+    : null;
+  const picked = disk && (!mem || Number(disk.seq || 1) >= Number(mem.seq || 1))
+    ? { ...disk, ...(mem?.applying ? { applying: true } : {}) }
+    : mem ? { ...mem } : null;
+  return picked;
+}
+
+function saveSwitchDraft({ store, switchDrafts, draft, minSeq = 0, now = Date.now() }) {
+  const clean = serializeSwitchDraft({ ...draft, updatedAt: now });
+  let saved = true;
+  if (typeof store?.updateSwitchDrafts === 'function') {
+    saved = store.updateSwitchDrafts((drafts) => {
+      const existing = drafts[clean.draftId];
+      if (minSeq && existing && Number(existing.seq || 1) > clean.seq) return false;
+      drafts[clean.draftId] = clean;
+      return true;
+    }, { now, ttlMs: SWITCH_DRAFT_TTL });
+  }
+  if (saved && switchDrafts) {
+    pruneSwitchDrafts(switchDrafts, now);
+    const prevMem = switchDrafts.get(clean.draftId);
+    switchDrafts.set(clean.draftId, { ...clean, ...(prevMem?.applying ? { applying: true } : {}) });
+  }
+  return saved;
+}
+
+function deleteSwitchDraft({ store, switchDrafts, draftId, now = Date.now() }) {
+  switchDrafts?.delete(draftId);
+  latestSwitchOpSeq.delete(draftId);
+  if (typeof store?.updateSwitchDrafts === 'function') {
+    store.updateSwitchDrafts((drafts) => {
+      delete drafts[draftId];
+    }, { now, ttlMs: SWITCH_DRAFT_TTL });
   }
 }
 
@@ -513,22 +602,35 @@ export async function handleDiscordInteraction({
   }
 
   if (cmdName === 'switch') {
-    if (id && (/^relay:switch:(?:mode|ok|rt):/.test(id) || id === 'relay:switch:cancel')) {
-      return problem(legacySwitchExpired);
-    }
+    const problemWithReopen = async (content) => {
+      await respondCallback({ type: INTERACTION_CALLBACK_CHANNEL_MESSAGE, data: {
+        content, flags: EPHEMERAL_FLAG, components: switchReopenRow(), allowed_mentions: { parse: [] },
+      } });
+      store?.recordMetric?.('slash_err', 1);
+      store?.log?.(`DISCORD_INTERACTION_ERR cmd=switch user=${userId} denied=false`);
+      return { handled: true, authorized: true, error: content };
+    };
     const clone = channelId && store?.findCloneByThread?.(channelId);
     if (!clone || clone.status === 'archived') {
       return problem(id ? expired : '⚠️ 此频道未绑定活跃任务分身，请在任务 Thread 内使用 /switch。');
     }
+    if (id && (/^relay:switch:(?:mode|ok|rt):/.test(id) || id === 'relay:switch:cancel')) {
+      return problemWithReopen(legacySwitchExpired);
+    }
 
     let parsedAction = '';
     let draft = null;
-    if (!id) {
-      const targets = listSwitchableAgents(liveCfg, clone, userId, { isOwner: owner });
+    let opSeq = 0;
+    let holdsApplyLock = false;
+    const isFreshOpen = !id || id === 'relay:switch:reopen';
+    const currentConfigVersion = computeSwitchConfigVersion(liveCfg, clone, userId, owner);
+    const targets = listSwitchableAgents(liveCfg, clone, userId, { isOwner: owner });
+
+    if (isFreshOpen) {
       if (!targets.length) {
         return problem('当前没有可供此任务调整的授权通用引擎。');
       }
-      pruneSwitchDrafts(switchDrafts);
+      const now = Date.now();
       const draftId = crypto.randomBytes(6).toString('hex');
       draft = {
         draftId,
@@ -542,25 +644,44 @@ export async function handleDiscordInteraction({
         effort: clone.reasoning_effort || '',
         engPage: 1,
         modPage: 1,
-        applying: false,
-        createdAt: Date.now(),
+        seq: 1,
+        confirmedStep2Seq: 0,
+        configVersion: currentConfigVersion,
+        createdAt: now,
+        updatedAt: now,
       };
-      switchDrafts.set(draftId, draft);
+      opSeq = 1;
+      latestSwitchOpSeq.set(draftId, 1);
+      saveSwitchDraft({ store, switchDrafts, draft, now });
     } else {
       const m = /^relay:switch:(eng|mod|eff|apply|step2|confirm|back|restore|unqueue|cancel):([a-f0-9]{12})(?::([1-9]\d*))?$/.exec(id);
-      if (!m) return problem(expired);
+      if (!m) return problemWithReopen(expired);
       parsedAction = m[1];
       const draftId = m[2];
-      pruneSwitchDrafts(switchDrafts);
-      draft = switchDrafts.get(draftId);
-      if (!draft || draft.userId !== userId || draft.channelId !== channelId || draft.cloneId !== clone.clone_id) {
-        return problem('⚠️ 该切换卡片已过期、无权限或不属于当前会话，请重新执行 `/switch`。');
+      const buttonSeq = m[3] ? Number(m[3]) : 0;
+      const now = Date.now();
+      draft = loadSwitchDraft({ store, switchDrafts, draftId });
+
+      if (!draft) {
+        return problemWithReopen('⚠️ 未找到该切换草稿（可能已提交、已取消，或来自旧版未持久化的面板），请点击下方按钮重新打开安全预览。');
       }
-      if (draft.applying) {
+      const lastActiveAt = Number(draft.updatedAt || draft.createdAt || 0);
+      if (now - lastActiveAt > SWITCH_DRAFT_TTL) {
+        deleteSwitchDraft({ store, switchDrafts, draftId, now });
+        return problemWithReopen('⚠️ 该切换草稿已超过 15 分钟未操作并自动失效，请点击下方按钮重新打开安全预览。');
+      }
+      if (draft.userId !== userId || draft.channelId !== channelId || draft.cloneId !== clone.clone_id) {
+        return problem('⚠️ 无权操作此切换卡片，或卡片不属于当前会话，请重新执行 `/switch`。', true);
+      }
+      if (activeSwitchApplies.has(draftId) || switchDrafts?.get(draftId)?.applying) {
         return problem('⏳ 正在处理上一次切换请求，请勿重复点击。');
       }
+      if (draft.configVersion && draft.configVersion !== currentConfigVersion) {
+        deleteSwitchDraft({ store, switchDrafts, draftId, now });
+        return problemWithReopen('⚠️ 服务配置已在重载后变更，原切换草稿已安全作废，请点击下方按钮重新打开安全预览。');
+      }
       if (parsedAction === 'cancel') {
-        switchDrafts.delete(draftId);
+        deleteSwitchDraft({ store, switchDrafts, draftId, now });
         await respondCallback({
           type: INTERACTION_CALLBACK_UPDATE_MESSAGE,
           data: { embeds: [{ title: '已取消调整', description: `<#${channelId}>` }], components: [], allowed_mentions: { parse: [] } },
@@ -570,7 +691,7 @@ export async function handleDiscordInteraction({
       }
       if (parsedAction === 'unqueue') {
         await store.setPendingCloneSwitch(clone.clone_id, null);
-        switchDrafts.delete(draftId);
+        deleteSwitchDraft({ store, switchDrafts, draftId, now });
         await respondCallback({
           type: INTERACTION_CALLBACK_UPDATE_MESSAGE,
           data: { embeds: [{ title: '🗑️ 已取消待生效切换', description: `<#${channelId}>` }], components: [], allowed_mentions: { parse: [] } },
@@ -581,17 +702,34 @@ export async function handleDiscordInteraction({
       if (parsedAction === 'restore' && clone.status === 'running') {
         return problem('⏳ 当前任务正在执行中，请等待本轮结束后再恢复原会话。');
       }
-      if (['mod', 'eff', 'step2', 'apply', 'confirm'].includes(parsedAction)
-        && (!liveCfg.agents?.[draft.engine] || !listSwitchableAgents(liveCfg, clone, userId, { isOwner: owner }).includes(draft.engine))) {
-        switchDrafts.delete(draftId);
-        return problem('⚠️ 目标引擎已失效或无权限，请重新执行 `/switch`。');
+      if (clone.runtime_agent !== draft.originRuntime) {
+        deleteSwitchDraft({ store, switchDrafts, draftId, now });
+        return problemWithReopen('⚠️ 该分身的执行引擎已发生变化，原切换草稿已安全作废，请点击下方按钮重新打开安全预览。');
       }
-      if ((parsedAction === 'apply' || parsedAction === 'confirm') && clone.runtime_agent !== draft.originRuntime) {
-        switchDrafts.delete(draftId);
-        return problem('⚠️ 该分身的执行引擎已发生变化，请重新执行 `/switch`。');
+      if (['mod', 'eff', 'step2', 'apply', 'confirm'].includes(parsedAction)
+        && (!liveCfg.agents?.[draft.engine] || !targets.includes(draft.engine))) {
+        deleteSwitchDraft({ store, switchDrafts, draftId, now });
+        return problemWithReopen('⚠️ 目标引擎已失效或无权限，请点击下方按钮重新打开安全预览。');
+      }
+      const draftSeq = Number(draft.seq || 1);
+      if (['apply', 'step2', 'confirm'].includes(parsedAction) && buttonSeq !== draftSeq) {
+        return problemWithReopen('⚠️ 预览状态已更新，当前按钮已过期，请以最新卡片为准或点击下方按钮重新打开。');
+      }
+      if (parsedAction === 'confirm' && Number(draft.confirmedStep2Seq || 0) !== draftSeq) {
+        return problemWithReopen('⚠️ 尚未完成当前配置的高耗额二次确认，请重新执行确认或重开面板。');
+      }
+      if (['eng', 'mod', 'eff', 'back'].includes(parsedAction)) {
+        opSeq = Math.max(draftSeq, Number(latestSwitchOpSeq.get(draftId) || 0)) + 1;
+        latestSwitchOpSeq.set(draftId, opSeq);
+        draft = { ...draft, seq: opSeq, confirmedStep2Seq: 0, isOwner: owner, updatedAt: now };
+      } else {
+        opSeq = draftSeq;
+        draft = { ...draft, isOwner: owner };
       }
       if (parsedAction === 'apply' || parsedAction === 'confirm' || parsedAction === 'restore') {
-        draft.applying = true;
+        activeSwitchApplies.add(draftId);
+        if (switchDrafts?.has(draftId)) switchDrafts.get(draftId).applying = true;
+        holdsApplyLock = true;
       }
     }
 
@@ -613,25 +751,28 @@ export async function handleDiscordInteraction({
     try {
       const liveClone = store.findCloneByThread(channelId);
       if (!liveClone || liveClone.status === 'archived') {
-        switchDrafts.delete(draft.draftId);
-        await patchOriginal({ embeds: [{ title: '⚠️ 操作已失效', description: '当前任务已归档或不存在。' }], components: [] });
+        deleteSwitchDraft({ store, switchDrafts, draftId: draft.draftId });
+        await patchOriginal({ content: '', embeds: [{ title: '⚠️ 操作已失效', description: '当前任务已归档或不存在。' }], components: [] });
         return result;
       }
 
-      if (!id) {
+      if (isFreshOpen) {
         const curCat = await getCatalogFn(draft.engine, liveCfg.agents[draft.engine], { config: liveCfg });
         const curEff = resolveEffectiveCloneSettings(liveClone, liveCfg.agents[liveClone.runtime_agent], curCat);
         draft.model = curEff.model.value;
         draft.effort = curEff.modelEntry?.embeddedEffort ? '' : curEff.effort.value;
+        if (Number(latestSwitchOpSeq.get(draft.draftId) || 1) === opSeq) {
+          saveSwitchDraft({ store, switchDrafts, draft, minSeq: opSeq });
+        }
         const view = await prepareSwitchView({ cfg: liveCfg, store, clone: liveClone, draft, getCatalogFn, channel: channelId });
-        await patchOriginal(view.panel);
+        await patchOriginal({ ...(id === 'relay:switch:reopen' ? { content: '' } : {}), ...view.panel });
         store?.recordMetric?.('slash_ok', 1);
         return result;
       }
 
       if (parsedAction === 'restore') {
         const restored = await store.restoreCloneFromFailedHandoff(liveClone.clone_id);
-        switchDrafts.delete(draft.draftId);
+        deleteSwitchDraft({ store, switchDrafts, draftId: draft.draftId });
         await patchOriginal(switchRestoredPanel({
           cfg: liveCfg,
           channel: channelId,
@@ -644,7 +785,6 @@ export async function handleDiscordInteraction({
       }
 
       if (parsedAction === 'eng' || parsedAction === 'mod' || parsedAction === 'eff') {
-        const targets = listSwitchableAgents(liveCfg, liveClone, userId, { isOwner: owner });
         const values = interaction.data?.values;
         if (!Array.isArray(values) || values.length !== 1) throw new Error('invalid switch selection');
         const nav = /^__opt(?:prev|next):(\d+)$/.exec(values[0]);
@@ -693,14 +833,22 @@ export async function handleDiscordInteraction({
           const allowedEff = entry && !entry.embeddedEffort ? (entry.efforts || []) : [];
           draft.effort = resolveToken(allowedEff, values[0]);
         }
+        if (latestSwitchOpSeq.get(draft.draftId) !== opSeq) return result;
         const view = await prepareSwitchView({ cfg: liveCfg, store, clone: liveClone, draft, getCatalogFn, channel: channelId });
+        if (latestSwitchOpSeq.get(draft.draftId) !== opSeq) return result;
+        const saved = saveSwitchDraft({ store, switchDrafts, draft, minSeq: opSeq });
+        if (!saved || latestSwitchOpSeq.get(draft.draftId) !== opSeq) return result;
         await patchOriginal(view.panel);
         store?.recordMetric?.('slash_ok', 1);
         return result;
       }
 
       if (parsedAction === 'back') {
+        if (latestSwitchOpSeq.get(draft.draftId) !== opSeq) return result;
         const view = await prepareSwitchView({ cfg: liveCfg, store, clone: liveClone, draft, getCatalogFn, channel: channelId });
+        if (latestSwitchOpSeq.get(draft.draftId) !== opSeq) return result;
+        const saved = saveSwitchDraft({ store, switchDrafts, draft, minSeq: opSeq });
+        if (!saved || latestSwitchOpSeq.get(draft.draftId) !== opSeq) return result;
         await patchOriginal(view.panel);
         store?.recordMetric?.('slash_ok', 1);
         return result;
@@ -716,7 +864,9 @@ export async function handleDiscordInteraction({
         return result;
       }
 
-      if (parsedAction === 'step2') {
+      if (parsedAction === 'step2' || (parsedAction === 'apply' && view.highCostWarning)) {
+        draft.confirmedStep2Seq = Number(draft.seq || 1);
+        saveSwitchDraft({ store, switchDrafts, draft, minSeq: draft.seq });
         await patchOriginal(switchHighCostConfirmPanel({
           cfg: liveCfg,
           channel: channelId,
@@ -726,20 +876,7 @@ export async function handleDiscordInteraction({
           highCostWarning: view.highCostWarning,
           readiness: view.readiness,
         }));
-        store?.recordMetric?.('slash_ok', 1);
-        return result;
-      }
-
-      if (parsedAction === 'apply' && view.highCostWarning) {
-        await patchOriginal(switchHighCostConfirmPanel({
-          cfg: liveCfg,
-          channel: channelId,
-          clone: liveClone,
-          draft,
-          catalog: view.catalog,
-          highCostWarning: view.highCostWarning,
-          readiness: view.readiness,
-        }));
+        if (parsedAction === 'step2') store?.recordMetric?.('slash_ok', 1);
         return result;
       }
 
@@ -748,7 +885,7 @@ export async function handleDiscordInteraction({
         await store.setPendingCloneSwitch(liveClone.clone_id, crossEngine
           ? { kind: 'cross_engine', toRuntime: draft.engine, model: draft.model, reasoning_effort: nextEffVal }
           : { kind: 'same_engine', model: draft.model, reasoning_effort: nextEffVal });
-        switchDrafts.delete(draft.draftId);
+        deleteSwitchDraft({ store, switchDrafts, draftId: draft.draftId });
         await patchOriginal(switchAppliedPanel({
           cfg: liveCfg,
           channel: channelId,
@@ -770,7 +907,7 @@ export async function handleDiscordInteraction({
           model: draft.model,
           reasoning_effort: nextEffVal,
         });
-        switchDrafts.delete(draft.draftId);
+        deleteSwitchDraft({ store, switchDrafts, draftId: draft.draftId });
         await patchOriginal(switchAppliedPanel({
           cfg: liveCfg,
           channel: channelId,
@@ -803,7 +940,7 @@ export async function handleDiscordInteraction({
           }],
           components: [],
         });
-        switchDrafts.delete(draft.draftId);
+        deleteSwitchDraft({ store, switchDrafts, draftId: draft.draftId });
         return result;
       }
 
@@ -816,7 +953,7 @@ export async function handleDiscordInteraction({
         managedHandoff: true,
         preserveSourceSession: true,
       });
-      switchDrafts.delete(draft.draftId);
+      deleteSwitchDraft({ store, switchDrafts, draftId: draft.draftId });
       await patchOriginal(switchAppliedPanel({
         cfg: liveCfg,
         channel: channelId,
@@ -835,11 +972,6 @@ export async function handleDiscordInteraction({
       store?.recordMetric?.('slash_ok', 1);
       return result;
     } catch (err) {
-      if (draft && !['apply', 'confirm', 'restore'].includes(parsedAction)) {
-        // Keep draft usable for transient UI errors unless applying.
-      } else if (draft) {
-        draft.applying = false;
-      }
       await patchOriginal({
         embeds: [{ title: '⚠️ 切换操作失败', description: String(err?.message || err).slice(0, 500), color: 0xe74c3c }],
         components: [],
@@ -847,7 +979,10 @@ export async function handleDiscordInteraction({
       store?.recordMetric?.('slash_err', 1);
       return { handled: true, type: component ? 'component' : 'command', name: 'switch', error: err?.message || String(err) };
     } finally {
-      if (draft) draft.applying = false;
+      if (holdsApplyLock && draft?.draftId) {
+        activeSwitchApplies.delete(draft.draftId);
+        if (switchDrafts?.has(draft.draftId)) switchDrafts.get(draft.draftId).applying = false;
+      }
     }
   }
 

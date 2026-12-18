@@ -383,28 +383,44 @@ test('high-cost 2-step confirmation, concurrent lock & foreign replay protection
   const pHigh = await invoke(effMenu, { values: ['xhigh'] });
   const step2Btn = pHigh.body.components.flatMap(r => r.components).find(b => b.label?.includes('确认高耗额'));
   assert.ok(step2Btn);
+  const seq = Number(step2Btn.custom_id.split(':').at(-1));
+  assert.equal(seq, 2);
 
-  // Even a forged direct apply cannot bypass the 2-step confirmation gate
-  const forgedApply = await invoke(`relay:switch:apply:${draftId}`);
+  // Stale-seq button and unconfirmed direct confirm cannot bypass step 2
+  const staleSeqApply = await invoke(`relay:switch:apply:${draftId}:1`);
+  assert.equal(staleSeqApply.body.flags, 64);
+  assert.match(staleSeqApply.body.content, /预览状态已更新/);
+  const unconfirmed = await invoke(`relay:switch:confirm:${draftId}:${seq}`);
+  assert.equal(unconfirmed.body.flags, 64);
+  assert.match(unconfirmed.body.content, /二次确认/);
+
+  // Even a forged direct apply with current seq cannot bypass the 2-step confirmation gate
+  const forgedApply = await invoke(`relay:switch:apply:${draftId}:${seq}`);
   assert.match(forgedApply.body.embeds[0].title, /确认启用高耗额配置/);
 
-  // Non-owner or different user cannot confirm
-  const outsiderRes = await invoke(`relay:switch:confirm:${draftId}`, { user: 'outsider' });
+  const confirmId = `relay:switch:confirm:${draftId}:${seq}`;
+  // Non-owner or different user cannot confirm, and rightful owner draft stays intact
+  const outsiderRes = await invoke(confirmId, { user: 'outsider' });
   assert.equal(outsiderRes.body.flags, 64);
-  const wrongChan = await invoke(`relay:switch:confirm:${draftId}`, { channel_id: 'thr-other' });
+  const wrongChan = await invoke(confirmId, { channel_id: 'thr-other' });
   assert.equal(wrongChan.body.flags, 64);
 
   // Simulated concurrent double-click rejection when draft.applying = true
   switchDrafts.get(draftId).applying = true;
-  const dbl = await invoke(`relay:switch:confirm:${draftId}`);
+  const dbl = await invoke(confirmId);
   assert.match(dbl.body.content, /请勿重复点击/);
   switchDrafts.get(draftId).applying = false;
 
   // Valid confirmation applies xhigh preference while keeping codex session intact
-  const confirmed = await invoke(`relay:switch:confirm:${draftId}`);
+  const confirmed = await invoke(confirmId);
   assert.match(confirmed.body.embeds[0].title, /已更新任务配置/);
   assert.equal(store.findCloneByThread('thr-100').reasoning_effort, 'xhigh');
   assert.equal(store.readListenerState('codex-astra').thread_sessions['thr-100'].session_id, 'sess-c1');
+
+  // Replay of already-applied confirm fails cleanly with one-click reopen button
+  const replayed = await invoke(confirmId);
+  assert.equal(replayed.body.flags, 64);
+  assert.ok(replayed.body.components[0].components.some(b => b.custom_id === 'relay:switch:reopen'));
 });
 
 test('cross-engine smart handoff cleans managed temp only on target success, preserves user handoff.md, allows rollback on failure, and blocks cross-domain replay', async t => {
@@ -607,4 +623,171 @@ test('busy pending_switch applies cleanly post-turn and migrates queued items ac
   // Archive cleanup removes unused managed handoff file cleanly
   await store.archiveClone(cloneId);
   assert.equal(fs.existsSync(updatedClone.handoff_path), false);
+});
+
+test('switch draft recovers across daemon reload, renews sliding 15m TTL, invalidates on config change, guards rapid clicks, and offers one-click reopen', async t => {
+  const { stateDir, store: storeA } = makeTempStore(t, 'relay-switch-reload-');
+  const makeConfig = (allowedModels = ['gpt-6.3-astra', 'gpt-6.4-sol']) => ({
+    users: { owner1: { role: 'Owner', allowed_agents: ['*'] }, attacker: { allowed_agents: ['*'] } },
+    channels: { discord: { slash_commands: { owner_users: ['owner1'] } } },
+    agents: {
+      'codex-astra': { runtime: 'codex-exec', runtime_options: { allowed_models: allowedModels } },
+      'agy-claude': { runtime: 'agy-cli' },
+      'grok-worker': { runtime: 'grok-cli' },
+    },
+  });
+  await storeA.upsertClone({
+    clone_id: 'codex-astra/live-1',
+    owner: 'codex-astra',
+    runtime_agent: 'codex-astra',
+    channel_id: 'thr-live',
+    thread_id: 'thr-live',
+    status: 'waiting',
+  });
+  await storeA.writeListenerState('codex-astra', { thread_sessions: { 'thr-live': { session_id: 'sess-live' } } });
+
+  const catalogFn = (delays = {}) => async (agentId) => {
+    const ms = delays[agentId] || 0;
+    if (ms > 0) await new Promise(r => setTimeout(r, ms));
+    if (agentId === 'agy-claude') {
+      return {
+        agentId, runtime: 'agy-cli', source: 'mock', defaultModel: 'gemini-4-carbon-medium',
+        models: [{ id: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (medium)', efforts: [], embeddedEffort: 'medium', isDefault: true }],
+      };
+    }
+    if (agentId === 'grok-worker') {
+      return {
+        agentId, runtime: 'grok-cli', source: 'mock', defaultModel: 'grok-4.7',
+        models: [{ id: 'grok-4.7', label: 'grok-4.7', efforts: [], embeddedEffort: '', isDefault: true }],
+      };
+    }
+    return {
+      agentId, runtime: 'codex-exec', source: 'mock', defaultModel: 'gpt-6.3-astra',
+      models: [
+        { id: 'gpt-6.3-astra', label: 'gpt-6.3-astra', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', embeddedEffort: '', isDefault: true },
+        { id: 'gpt-6.4-sol', label: 'gpt-6.4-sol', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', embeddedEffort: '', isDefault: false },
+      ],
+    };
+  };
+
+  const runOnProcess = async ({ store, switchDrafts, cfg, name, values, user = 'owner1', channel_id = 'thr-live', delays }) => {
+    const calls = [];
+    const component = name.startsWith('relay:');
+    await handleDiscordInteraction({
+      initConfig: cfg,
+      store,
+      botBindings: [{ agent: 'codex-astra' }],
+      switchDrafts,
+      getCatalogFn: catalogFn(delays),
+      buildHandoffFn: async ({ store: s, clone }) => {
+        fs.mkdirSync(s.managedHandoffsDir(), { recursive: true });
+        const hp = path.join(s.managedHandoffsDir(), 'handoff-reloaded.md');
+        fs.writeFileSync(hp, '<!-- AGENT_RELAY_HANDOFF ' + JSON.stringify({
+          clone_id: clone.clone_id, thread_id: clone.thread_id, trust_domain: 'default',
+        }) + ' -->\n目标：验证跨重启交接。\n');
+        return { ok: true, handoffPath: hp, managed: true, mode: 'session_summary', bytes: 64 };
+      },
+      interaction: {
+        id: 'ix-' + Math.random().toString(36).slice(2, 7),
+        application_id: 'app1',
+        token: 'tok1',
+        user: { id: user },
+        channel_id,
+        type: component ? 3 : 2,
+        data: component ? { custom_id: name, values } : { name },
+      },
+      rest: async (method, route, _t, body) => { calls.push({ method, route, body }); return { ok: true }; },
+    });
+    const patch = calls.findLast(c => c.method === 'PATCH');
+    return { calls, patch: patch?.body || null, body: patch ? patch.body : calls[0]?.body?.data };
+  };
+
+  // Control fake clock for sliding TTL testing
+  let fakeNow = 1_700_000_000_000;
+  t.mock.method(Date, 'now', () => fakeNow);
+
+  const cfg1 = makeConfig();
+  // 1. Process A opens /switch
+  const p0 = await runOnProcess({ store: storeA, switchDrafts: new Map(), cfg: cfg1, name: 'switch' });
+  const modMenu = p0.body.components[1].components[0].custom_id;
+  const draftId = /relay:switch:mod:([a-f0-9]{12}):/.exec(modMenu)[1];
+
+  // 2. Simulate daemon reload right after 20s: brand new storeB + brand new empty Map!
+  fakeNow += 20_000;
+  const storeB = new RelayStateStore({ stateDir, quietStdout: true });
+  const draftsB = new Map();
+
+  // Unauthorized user denied & does NOT erase owner draft
+  const badActor = await runOnProcess({ store: storeB, switchDrafts: draftsB, cfg: cfg1, name: modMenu, values: ['gpt-6.4-sol'], user: 'attacker' });
+  assert.equal(badActor.body.flags, 64);
+  assert.ok(storeB.readSwitchDrafts({ now: fakeNow })[draftId]);
+
+  // Owner selects Sol on reloaded daemon process B -> preview MUST update cleanly to gpt-6.4-sol!
+  const pSol = await runOnProcess({ store: storeB, switchDrafts: draftsB, cfg: cfg1, name: modMenu, values: ['gpt-6.4-sol'] });
+  assert.match(pSol.body.embeds[0].description, /gpt-6\.3-astra（默认） → \*\*gpt-6\.4-sol\*\*/);
+
+  // 3. Sliding 15m TTL: +10m -> valid click renews; +10m again (20m total, 10m idle) -> still valid & applies!
+  fakeNow += 10 * 60 * 1000;
+  const effMenu = pSol.body.components[2].components[0].custom_id;
+  const pEff = await runOnProcess({ store: storeB, switchDrafts: draftsB, cfg: cfg1, name: effMenu, values: ['high'] });
+  assert.match(pEff.body.embeds[0].description, /高（high）/);
+
+  fakeNow += 10 * 60 * 1000; // 20m20s since open, only 10m since last action!
+  const storeC = new RelayStateStore({ stateDir, quietStdout: true });
+  const applyBtn = pEff.body.components.flatMap(r => r.components).find(b => b.label?.includes('应用更改')).custom_id;
+  const applied = await runOnProcess({ store: storeC, switchDrafts: new Map(), cfg: cfg1, name: applyBtn });
+  assert.match(applied.body.embeds[0].title, /已更新任务配置/);
+  assert.equal(storeC.findCloneByThread('thr-live').model, 'gpt-6.4-sol');
+  assert.equal(storeC.findCloneByThread('thr-live').reasoning_effort, 'high');
+
+  // 4. Hard expiry (>15m idle) -> clear notice + one-click reopen, reopen does NOT auto-apply
+  const pExp0 = await runOnProcess({ store: storeC, switchDrafts: new Map(), cfg: cfg1, name: 'switch' });
+  const engExp = pExp0.body.components[0].components[0].custom_id;
+  fakeNow += 16 * 60 * 1000;
+  const expiredRes = await runOnProcess({ store: storeC, switchDrafts: new Map(), cfg: cfg1, name: engExp, values: ['grok-worker'] });
+  assert.equal(expiredRes.body.flags, 64);
+  assert.match(expiredRes.body.content, /15 分钟/);
+  assert.equal(expiredRes.body.components[0].components[0].custom_id, 'relay:switch:reopen');
+  assert.equal(storeC.findCloneByThread('thr-live').runtime_agent, 'codex-astra');
+
+  // Click reopen -> opens fresh clean card anchored to current live clone (gpt-6.4-sol)
+  const reopened = await runOnProcess({ store: storeC, switchDrafts: new Map(), cfg: cfg1, name: 'relay:switch:reopen' });
+  assert.match(reopened.body.embeds[0].title, /调整当前任务引擎与模型/);
+  assert.equal(storeC.findCloneByThread('thr-live').runtime_agent, 'codex-astra');
+
+  // 5. Config change across reload invalidates draft safely with reopen button
+  const cfgChanged = makeConfig(['gpt-6.3-astra']); // removed gpt-6.4-sol
+  const engReopened = reopened.body.components[0].components[0].custom_id;
+  const cfgInvalid = await runOnProcess({ store: storeC, switchDrafts: new Map(), cfg: cfgChanged, name: engReopened, values: ['grok-worker'] });
+  assert.equal(cfgInvalid.body.flags, 64);
+  assert.match(cfgInvalid.body.content, /配置已在重载后变更/);
+  assert.equal(cfgInvalid.body.components[0].components[0].custom_id, 'relay:switch:reopen');
+
+  // 6. Fast consecutive clicks with slow older catalog vs fast newer catalog: older response must NOT overwrite newer preview or disk
+  const pRace = await runOnProcess({ store: storeC, switchDrafts: new Map(), cfg: cfg1, name: 'switch' });
+  const engRace = pRace.body.components[0].components[0].custom_id;
+  const raceDraftId = /relay:switch:eng:([a-f0-9]{12}):/.exec(engRace)[1];
+  const draftsRace = new Map();
+  const slowClick = runOnProcess({
+    store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: engRace, values: ['agy-claude'],
+    delays: { 'agy-claude': 120 },
+  });
+  await new Promise(r => setTimeout(r, 15));
+  const fastClick = runOnProcess({
+    store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: engRace, values: ['grok-worker'],
+    delays: { 'grok-worker': 5 },
+  });
+  const [slowOut, fastOut] = await Promise.all([slowClick, fastClick]);
+  assert.equal(slowOut.patch, null, 'superseded slow click must skip PATCH @original');
+  assert.ok(fastOut.patch, 'latest fast click updates card cleanly');
+  assert.match(fastOut.body.embeds[0].description, /Grok Build/);
+  assert.equal(storeC.readSwitchDrafts({ now: fakeNow })[raceDraftId].engine, 'grok-worker');
+
+  // Stale apply seq (1) rejected, latest seq applies grok-worker cleanly!
+  const staleApply = await runOnProcess({ store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: `relay:switch:apply:${raceDraftId}:1` });
+  assert.equal(staleApply.body.flags, 64);
+  const latestApplyBtn = fastOut.body.components.flatMap(r => r.components).find(b => b.label?.includes('应用更改')).custom_id;
+  const okSwitch = await runOnProcess({ store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: latestApplyBtn });
+  assert.match(okSwitch.body.embeds[0].title, /已更新任务配置/);
+  assert.equal(storeC.findCloneByThread('thr-live').runtime_agent, 'grok-worker');
 });

@@ -31,6 +31,7 @@ export class RelayStateStore {
     this.outboxDir = path.join(stateDir, 'outbox');
     this.daemonFile = path.join(stateDir, 'daemon.json');
     this.dynamicBindingsFile = path.join(stateDir, 'discord-dynamic-bindings.json');
+    this.switchDraftsFile = path.join(stateDir, 'switch-drafts.json');
     this._dynamicBindingsCache = null;
     this.peerFlowFile = path.join(stateDir, 'peer-flow.jsonl');
     this.logFile = path.join(stateDir, 'relay.log');
@@ -816,6 +817,56 @@ export class RelayStateStore {
   updateClone(cloneId, patch) {
     if (!cloneId) throw new Error('missing_clone_id');
     return this.upsertClone(patch, { updateId: cloneId });
+  }
+
+  readSwitchDrafts({ now = Date.now(), ttlMs = 15 * 60 * 1000 } = {}) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.switchDraftsFile, 'utf8'));
+      if (parsed?.version !== 1 || !parsed.drafts || typeof parsed.drafts !== 'object' || Array.isArray(parsed.drafts)) {
+        return {};
+      }
+      const cutoff = now - ttlMs;
+      const out = {};
+      for (const [id, d] of Object.entries(parsed.drafts)) {
+        if (!d || typeof d !== 'object') continue;
+        const ts = Number(d.updatedAt || d.createdAt || 0);
+        if (ts >= cutoff) out[id] = { ...d };
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  updateSwitchDrafts(mutatorFn, { now = Date.now(), ttlMs = 15 * 60 * 1000, maxDrafts = 200 } = {}) {
+    this.ensureDirs();
+    return this._withStateLock(this.switchDraftsFile, () => {
+      let drafts = {};
+      try {
+        const parsed = JSON.parse(fs.readFileSync(this.switchDraftsFile, 'utf8'));
+        if (parsed?.version === 1 && parsed.drafts && typeof parsed.drafts === 'object' && !Array.isArray(parsed.drafts)) {
+          drafts = { ...parsed.drafts };
+        }
+      } catch {}
+      const cutoff = now - ttlMs;
+      for (const [id, d] of Object.entries(drafts)) {
+        if (!d || typeof d !== 'object' || Number(d.updatedAt || d.createdAt || 0) < cutoff) {
+          delete drafts[id];
+        }
+      }
+      const result = mutatorFn(drafts);
+      const entries = Object.entries(drafts).filter(([, d]) => d && typeof d === 'object');
+      if (entries.length > maxDrafts) {
+        entries.sort((a, b) => Number(a[1].updatedAt || a[1].createdAt || 0) - Number(b[1].updatedAt || b[1].createdAt || 0));
+        for (const [oldId] of entries.slice(0, entries.length - maxDrafts)) {
+          delete drafts[oldId];
+        }
+      }
+      const tmp = `${this.switchDraftsFile}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, drafts }) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, this.switchDraftsFile);
+      return result;
+    });
   }
 
   async archiveClone(cloneId) {

@@ -447,12 +447,13 @@ export function switchDraftPanel({
   }
 
   const blocked = !dirty || !compat?.ok || (engineChanged && !readiness?.ready);
+  const seq = Number(draft.seq || 1);
   const actions = [];
   if (highCostWarning) {
-    actions.push(button(`relay:switch:step2:${draft.draftId}`, '⚠️ 下一步：确认高耗额', 1, blocked));
+    actions.push(button(`relay:switch:step2:${draft.draftId}:${seq}`, '⚠️ 下一步：确认高耗额', 1, blocked));
   } else {
     actions.push(button(
-      `relay:switch:apply:${draft.draftId}`,
+      `relay:switch:apply:${draft.draftId}:${seq}`,
       busy ? '⏳ 本轮结束后生效' : '✅ 应用更改',
       3,
       blocked
@@ -511,11 +512,15 @@ export function switchHighCostConfirmPanel({
       color: 0xe67e22,
     }],
     components: [row(
-      button(`relay:switch:confirm:${draft.draftId}`, busy ? '⚠️ 确认预约高耗额' : '⚠️ 确认启用高耗额', 4),
+      button(`relay:switch:confirm:${draft.draftId}:${Number(draft.seq || 1)}`, busy ? '⚠️ 确认预约高耗额' : '⚠️ 确认启用高耗额', 4),
       button(`relay:switch:back:${draft.draftId}`, '⬅️ 返回调整', 2),
       button(`relay:switch:cancel:${draft.draftId}`, '❌ 取消', 2),
     )],
   };
+}
+
+export function switchReopenRow() {
+  return [row(button('relay:switch:reopen', '🔄 重新打开切换面板', 1))];
 }
 
 export function switchAppliedPanel({

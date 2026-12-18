@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildAlertButtons } from '../adapters/channel/discord-interactions.mjs';
 import { sendPeerMessage } from '../adapters/channel/local-peer.mjs';
 import { createChannelAdapter, hasChannelAdapter } from '../adapters/channel/registry.mjs';
 import { getRuntimeAdapter, listRuntimeAdapters } from '../adapters/runtime/registry.mjs';
@@ -409,6 +410,13 @@ export async function cmdSend(flags) {
   if (flags.ephemeral !== undefined) runtimeOverrides.ephemeral = Boolean(flags.ephemeral);
   if (flags['timeout-ms'] !== undefined) runtimeOverrides.timeout_ms = Number(flags['timeout-ms']);
   const kind = String(flags.kind || 'request');
+  if (flags.sla !== undefined && (!/^[1-9]\d*$/.test(flags.sla) ||
+      !Number.isSafeInteger(Date.now() + Number(flags.sla) * 1000))) {
+    console.error('--sla must be a positive integer in seconds');
+    return 2;
+  }
+  const slaSec = kind === 'request' && !flags['no-sla']
+    ? Number(flags.sla ?? config.watchdog?.default_request_sla_sec ?? 900) : 0;
   const envHop = /^\d+$/.test(env.AGENT_RELAY_INBOUND_HOP || '') ? Number(env.AGENT_RELAY_INBOUND_HOP) : -1;
   if (env.AGENT_RELAY_AUTO_REPLY === '1' && kind === 'reply' && env.AGENT_RELAY_INBOUND_THREAD) {
     const dest = resolveActor(toAgent, { config, store, callerActor: fromAgent, callerOwner: env.AGENT_RELAY_OWNER });
@@ -429,6 +437,7 @@ export async function cmdSend(flags) {
     threadId: flags.thread || '',
     hop: Math.max(Number(flags.hop || 0), envHop + 1),
     maxHops: flags['max-hops'] !== undefined ? Number(flags['max-hops']) : 0,
+    slaSec,
     attachments: sendAttachments,
     ...(Object.keys(runtimeOverrides).length > 0 ? { meta: { runtime_overrides: runtimeOverrides } } : {}),
   });
@@ -485,6 +494,21 @@ export async function cmdReply(flags) {
     }
   }
 
+  let components = [];
+  if (flags.buttons !== undefined || flags['buttons-json'] !== undefined) {
+    if (flags.voice || channel !== 'discord') throw new Error('Buttons require Discord text or embed messages');
+    if (flags.buttons !== undefined) {
+      if (flags.buttons !== 'alert' || flags['buttons-json'] !== undefined) {
+        throw new Error('Use --buttons alert or --buttons-json <json>');
+      }
+      components = buildAlertButtons(agent);
+    } else {
+      components = JSON.parse(flags['buttons-json']);
+      if (!Array.isArray(components) || components.some(row => row?.type !== 1 || !Array.isArray(row.components))) {
+        throw new Error('--buttons-json requires a Discord action row array');
+      }
+    }
+  }
   if (flags.async) {
     const daemonSt = store.getDaemonStatus();
     if (daemonSt.alive) {
@@ -496,6 +520,7 @@ export async function cmdReply(flags) {
         replyTo: flags['reply-to'] || '',
         react: flags.react || '',
         mentions,
+        components,
         embed: Boolean(flags.embed),
         title: flags.title || '',
         attachments,
@@ -506,7 +531,8 @@ export async function cmdReply(flags) {
         voiceStyle: flags['voice-style'],
         withText: Boolean(flags['with-text']),
       });
-      console.log(`queued_async job=${jobId} via=daemon-outbox(pid=${daemonSt.pid}) channel=${channel} agent=${agent} voice=${Boolean(flags.voice)}`);
+      if (flags.json) console.log(JSON.stringify({ queued_async: true, job: jobId, channel, agent }));
+      else console.log(`queued_async job=${jobId} via=daemon-outbox(pid=${daemonSt.pid}) channel=${channel} agent=${agent} voice=${Boolean(flags.voice)}`);
       return 0;
     }
   }
@@ -543,12 +569,15 @@ export async function cmdReply(flags) {
     body,
     replyTo: flags['reply-to'] || '',
     react: flags.react || '',
+    components,
+    ...(flags['api-base'] ? { apiBase: flags['api-base'] } : {}),
     plain: !flags.embed,
     title: flags.title || '',
     attachments,
     mentions,
   });
-  console.log(
+  if (flags.json) console.log(JSON.stringify(res));
+  else console.log(
     `replied channel=${channel} agent=${agent} msg_id=${res.msg_ids[0] || ''} chunks=${res.msg_ids.length}${res.reacted ? ` reacted=${res.reacted}` : ''}`
   );
   return 0;

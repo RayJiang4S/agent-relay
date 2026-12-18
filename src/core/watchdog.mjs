@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getRuntimeAdapter } from '../adapters/runtime/registry.mjs';
+import { createEnvelope } from './envelope.mjs';
 import { loadConfig } from './config.mjs';
 
 export function buildDropAlertBody(droppedAgents, liveCfg) {
@@ -107,10 +108,11 @@ export function runNotifyCommand(notifyCmd, payload, { timeoutMs = 15_000 } = {}
  * ONE consolidated notification without spamming.
  */
 export class ListenerDropWatchdog {
-  constructor({ config, store, onAlert, onPushFailure = null }) {
+  constructor({ config, store, onAlert, onPushFailure = null, onSla = null }) {
     this.config = config;
     this.configPath = config.configPath || null;
     this.store = store;
+    this.onSla = onSla;
     this.onAlert = onAlert;
     this.onPushFailure = onPushFailure;
     this.stateFile = path.join(store.stateDir, 'watchdog-seen.json');
@@ -153,8 +155,56 @@ export class ListenerDropWatchdog {
     } catch {}
   }
 
+  async _checkSla(now, cfg) {
+    const due = e => !e.alerted_at && now >= e.expires_at;
+    if (!this.store.readSlaRequests().some(due)) return;
+    const claimed = [];
+    this.store.updateSlaRequests(entries => {
+      for (const e of entries.filter(due)) {
+        e.alerted_at = now;
+        claimed.push(e);
+      }
+    });
+    const maxHops = Number(cfg.defaults?.max_hops || 3);
+    const adapter = id => {
+      const agent = cfg.agents?.[id];
+      try { return agent && getRuntimeAdapter(agent.runtime); } catch { return null; }
+    };
+    await Promise.all(claimed.map(async e => {
+      try {
+        const runtime = adapter(e.to_agent);
+        const st = runtime?.getStatus(e.to_agent, cfg.agents[e.to_agent], this.store);
+        const elapsed = Math.floor((now - e.created_at) / 1000);
+        const runningPush = runtime?.mode === 'push' && st.mode === 'running';
+        const status = runningPush
+          ? `push_running(elapsed=${elapsed}s)` : st?.mode || 'unknown';
+        const body = `${e.from_actor} -> ${e.to_actor} thread=${e.thread_id} sla=${e.sla_sec}s status=${status}`;
+        const notify = (target, tag) => this.store.enqueue(target, createEnvelope({
+          target, channel: 'system:sla-watchdog', kind: 'notify', source_type: 'system',
+          sender: { id: 'relay-watchdog', name: 'SLA Watchdog', role: 'system' },
+          thread_id: e.thread_id, hop: maxHops, max_hops: maxHops,
+          content: `[${tag}] ${body} (no_reply_needed)`,
+        }));
+        this.store.recordMetric?.('sla_alert', 1, { agent: e.to_agent });
+        this.store.log('SLA_TIMEOUT_ALERT ' + body);
+        if (runtime?.mode === 'pull') notify(e.to_agent, 'SLA_NUDGE');
+        if (adapter(e.from_agent)?.mode === 'pull') notify(e.from_agent, 'SLA_ALERT');
+        const channel = cfg.watchdog?.notify_channel || (cfg.watchdog?.notify_cmd ? 'cmd' : 'log');
+        if (!runningPush && !['log', 'none'].includes(channel)) {
+          await this.onSla?.({ event: 'sla_timeout', title: 'Request SLA timeout', body,
+            from_agent: e.from_agent, to_agent: e.to_agent, thread_id: e.thread_id },
+          'SLA_TIMEOUT_ALERT ' + body, cfg);
+        }
+      } catch (err) {
+        this.store.log(`SLA_ALERT_ERR id=${e.id} ${err.message}`);
+      }
+    }));
+  }
+
   async tick(now = Date.now()) {
     const liveCfg = this._liveConfig();
+    try { await this._checkSla(now, liveCfg); }
+    catch (err) { this.store.log('SLA_SCAN_ERR ' + err.message); }
     const graceMs = Number(liveCfg.watchdog?.offline_grace_ms ?? this.offlineGraceMs);
     const pushThreshold = Math.max(1, Number(liveCfg.watchdog?.push_failure_threshold ?? 1));
     const configuredIds = new Set(Object.keys(liveCfg.agents || {}));

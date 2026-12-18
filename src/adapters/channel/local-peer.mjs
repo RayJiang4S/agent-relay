@@ -17,6 +17,7 @@ export async function sendPeerMessage({
   meta = {},
   forceLocal = false,
   queuePush = false,
+  slaSec = Number(config.watchdog?.default_request_sla_sec ?? 900),
 }) {
   const env = process.env;
   const context = { config, store, callerActor: env.AGENT_RELAY_ACTOR, callerOwner: env.AGENT_RELAY_OWNER };
@@ -81,24 +82,32 @@ export async function sendPeerMessage({
   }
   const runtimeName = auth.toCfg.runtime || 'wait-queue';
   const runtime = getRuntimeAdapter(runtimeName);
-  if (runtime.mode === 'push' && !forceLocal && (queuePush || store.getDaemonStatus().alive)) {
-    await store.queueClone?.(envelope.thread_id, toAgent);
-    store.enqueue(toAgent, envelope);
-    store.recordMetric?.('peer_sent', 1, { agent: fromAgent });
-    store.log(
-      `PEER ${fromAgent}->${to.actor} kind=${kind} hop=${hop}/${auth.effectiveMax} thread=${envelope.thread_id} delivered=queued_daemon`
-    );
-    return {
-      ok: true,
-      id: envelope.id,
-      thread_id: envelope.thread_id,
-      hop: envelope.hop,
-      max_hops: envelope.max_hops,
-      delivered: 'queued_daemon',
-      listener_mode: runtime.getStatus(toAgent, auth.toCfg, store).mode,
-    };
+  if (kind === 'reply') store.resolveSlaByThread(envelope.thread_id);
+  const queued = runtime.mode === 'push' && !forceLocal && (queuePush || store.getDaemonStatus().alive);
+  if (queued) await store.queueClone?.(envelope.thread_id, toAgent);
+  const track = kind === 'request' && slaSec > 0 && Number.isSafeInteger(slaSec);
+  // Publish before enqueue so a fast reply cannot race registration.
+  if (track) {
+    const now = Date.now();
+    store.recordSlaRequest({
+      id: envelope.id, thread_id: envelope.thread_id,
+      from_actor: from.actor, from_agent: from.agentId, to_actor: to.actor, to_agent: to.agentId,
+      to_runtime_mode: runtime.mode, created_at: now, expires_at: now + slaSec * 1000,
+      sla_sec: slaSec, alerted_at: 0,
+    });
   }
-  const result = await runtime.deliver(toAgent, auth.toCfg, envelope, store, { awaitCompletion: true });
+  let result;
+  try {
+    if (queued) {
+      store.enqueue(toAgent, envelope);
+      result = { delivered: 'queued_daemon', status: runtime.getStatus(toAgent, auth.toCfg, store) };
+    } else {
+      result = await runtime.deliver(toAgent, auth.toCfg, envelope, store, { awaitCompletion: true });
+    }
+  } catch (err) {
+    if (track) store.updateSlaRequests(entries => entries.filter(e => e.id !== envelope.id));
+    throw err;
+  }
   store.recordMetric?.('peer_sent', 1, { agent: fromAgent });
   store.log(
     `PEER ${fromAgent}->${to.actor} kind=${kind} hop=${hop}/${auth.effectiveMax} thread=${envelope.thread_id} delivered=${result.delivered}`

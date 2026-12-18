@@ -813,6 +813,10 @@ test('Discord 0-token slash commands sync cleanly, enforce authorization & defer
           res.end(JSON.stringify({ id: '4444' }));
           return;
         }
+        if (req.url === '/applications/4444/commands') {
+          res.end(JSON.stringify(req.method === 'GET' ? [{ name: 'legacy' }] : body));
+          return;
+        }
         if (req.method === 'PUT' && req.url === '/applications/4444/guilds/2222/commands') {
           res.end(JSON.stringify(body));
           return;
@@ -878,8 +882,18 @@ test('Discord 0-token slash commands sync cleanly, enforce authorization & defer
     });
     assert.match(syncOut, /synced_commands app=4444 guild=2222 cleared=false commands=\/quota,\/status/);
     const putCall = calls.find((c) => c.method === 'PUT' && c.url === '/applications/4444/guilds/2222/commands');
-    assert.equal(putCall.body.length, 2);
+    assert.deepEqual(putCall.body.map(c => c.name), ['quota', 'status', 'task', 'switch']);
 
+    const cleanup = await new Promise((resolve, reject) => {
+      execFile(process.execPath, [cli, 'discord', 'sync-commands', '--config', cfgPath,
+        '--token-ref', 'env:RELAY_TEST_SLASH_TOKEN', '--clear-global', '--api-base', apiBase, '--json'],
+      { timeout: 5000 }, (err, stdout) => err ? reject(err) : resolve(stdout));
+    });
+    const report = JSON.parse(cleanup);
+    assert.deepEqual(report.global_before, { count: 1, names: ['legacy'] });
+    assert.equal(report.global_after, 0);
+    assert.deepEqual(report.commands, []);
+    assert.equal(calls.filter(c => c.url.includes('/guilds/')).length, 1);
     assert.equal(authorizeSlashInteraction(config, '777').ok, true);
     assert.equal(authorizeSlashInteraction(config, '888').ok, false);
 
@@ -1209,4 +1223,131 @@ test('Discord socket and REST failures persist separately alongside the legacy s
   assert.equal(totals.discord_rest_err, 2);
   assert.equal(totals.discord_error, 3);
   assert.match(stats(), /Discord: .* err=3 ws_err=1 rest_err=2/);
+});
+
+test('global cleanup snapshots names, clears only globals without a guild, and limits runtime choices', async () => {
+  const { syncGuildCommands, buildGuildSlashCommands } = await import('../src/adapters/channel/discord-interactions.mjs');
+  const calls = [];
+  const result = await syncGuildCommands({ clearGlobal: true, restJson: async (method, route, token, body) => {
+    calls.push([method, route, body]);
+    if (route === '/applications/@me') return { id: 'app' };
+    return method === 'GET' ? [{ name: 'old' }] : [];
+  } });
+  assert.deepEqual(calls, [['GET', '/applications/@me', undefined], ['GET', '/applications/app/commands', undefined],
+    ['PUT', '/applications/app/commands', []]]);
+  assert.deepEqual(result.global_before, { count: 1, names: ['old'] });
+  assert.equal(result.global_after, 0);
+  assert.equal(result.global_cleared, true);
+  const agents = { a: {}, ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => ['worker' + i, { runtime: 'codex-exec' }])) };
+  const [def] = buildGuildSlashCommands(['switch'], { config: { agents } });
+  assert.equal(def.options[0].choices.length, 25);
+  assert.equal(def.options[0].choices[0].value, 'worker0');
+});
+
+function interactionFixture(t) {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-discord-actions-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const store = new RelayStateStore({ stateDir, quietStdout: true });
+  const initConfig = {
+    users: { admin: { role: 'Owner' }, reader: { allowed_agents: ['*'] }, delegate: {} },
+    channels: { discord: { slash_commands: { owner_users: ['delegate', 'unknown'] } } },
+    agents: { worker: { runtime: 'codex-exec' }, next: { runtime: 'agy-cli' } },
+    watchdog: { notify_agent: 'hub' },
+  };
+  const delivered = [];
+  const invoke = async (name, options = {}, user = 'admin', agent = 'local', channel_id = 'room') => {
+    const { handleDiscordInteraction } = await import('../src/adapters/channel/discord-interactions.mjs');
+    const calls = [];
+    const component = name.startsWith('relay:');
+    await handleDiscordInteraction({
+      initConfig, store, botBindings: [{ agent }],
+      interaction: { id: 'interaction', token: 'mock', user: { id: user }, channel_id,
+        message: { id: 'card', embeds: [{ title: 'Alert', description: 'details' }] },
+        type: component ? 3 : 2,
+        data: component ? { custom_id: name } : { name, options: Object.entries(options).map(([name, value]) => ({ name, value })) },
+      },
+      rest: async (method, route, token, body) => { calls.push({ method, route, body }); return { ok: true }; },
+      deliver: async envelope => delivered.push(envelope),
+    });
+    return { ...calls[0].body, calls };
+  };
+  return { store, delivered, invoke };
+}
+
+test('task scope, coordinator, owner archive, thread switch and busy rejection', async t => {
+  const { store, invoke } = interactionFixture(t);
+  await store.upsertClone({ clone_id: 'local/one', runtime_agent: 'worker', channel_id: 'room', status: 'running' });
+  await store.upsertClone({ clone_id: 'remote/two', runtime_agent: 'worker', channel_id: 'other' });
+  const list = async (agent, options) => (await invoke('task', options, 'reader', agent)).data.embeds[0].description;
+  assert.match(await list('local'), /🔄 running.*local\/one.*worker.*<#room>/);
+  assert.doesNotMatch(await list('local'), /remote/);
+  assert.match(await list('hub'), /remote/);
+  assert.match(await list('local', { owner: '*' }), /remote/);
+  const opts = { runtime: 'next' };
+  assert.match((await invoke('switch', opts, 'reader')).data.content, /Owner role/);
+  assert.match((await invoke('switch', opts, 'admin', 'local', 'missing')).data.content, /未绑定/);
+  assert.match((await invoke('switch', opts)).data.content, /正在执行/);
+  await store.updateClone('local/one', { status: 'waiting' });
+  const switched = await invoke('switch', opts);
+  assert.match(switched.data.content, /worker → next.*summary/);
+  assert.equal(switched.data.flags, undefined);
+  assert.equal(store.findCloneByThread('room').runtime_agent, 'next');
+  assert.equal((await invoke('task', { action: 'archive', public: true }, 'reader')).data.flags, 64);
+  assert.ok(store.findCloneByThread('room'));
+  await invoke('task', { action: 'archive' }, 'delegate');
+  assert.equal(store.findCloneByThread('room'), null);
+  assert.match(await list('local', { all: true }), /📦 archived/);
+});
+
+test('alert cards update inline, reject non-owners and dispatch only inspect', async t => {
+  const { invoke, delivered } = interactionFixture(t);
+  for (const user of ['reader', 'unknown']) {
+    const denied = await invoke('relay:alert:inspect:worker', {}, user);
+    assert.equal(denied.data.flags, 64);
+    assert.equal(denied.calls.length, 1);
+  }
+  assert.equal((await invoke('relay:alert:inspect:missing')).data.flags, 64);
+  for (const [action, emoji] of [['defer', '⏸️'], ['resolve', '✅'], ['inspect', '🔍']]) {
+    const res = await invoke('relay:alert:' + action + ':worker');
+    assert.equal(res.type, 7);
+    const buttons = res.data.components[0].components;
+    assert.deepEqual(buttons.map(b => b.disabled), action === 'defer' ? [false, false, true] : [true, true, true]);
+    assert.equal(res.calls[1].method, 'PUT');
+    assert.equal(decodeURIComponent(res.calls[1].route), '/channels/room/messages/card/reactions/' + emoji + '/@me');
+    assert.equal(delivered.length, action === 'inspect' ? 1 : 0);
+  }
+  const [e] = delivered;
+  assert.deepEqual([e.target, e.id, e.channel, e.sender.role, e.meta.interaction_action],
+    ['worker', 'card', 'discord:room', 'owner', 'alert_inspect']);
+  assert.match(e.content, /details/);
+});
+
+test('discord send posts buttons on the final text chunk and the only embed', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-card-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const posts = [];
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    posts.push(JSON.parse(body));
+    res.end(JSON.stringify({ id: 'message' }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const cfg = path.join(tmp, 'config.json');
+  const bindings = [{ agent: 'worker', channel_id: 'room', bot_token_ref: 'env:TEST_CARD_TOKEN' }];
+  fs.writeFileSync(cfg, JSON.stringify({ state_dir: tmp, agents: { worker: {} }, channels: { discord: { bindings } } }));
+  const send = (...args) => new Promise((resolve, reject) => {
+    execFile(process.execPath, [path.resolve('bin/agent-relay.mjs'), ...args, '--config', cfg,
+      '--api-base', 'http://127.0.0.1:' + server.address().port, '--agent', 'worker', '--buttons', 'alert', '--json'],
+    { timeout: 5000, env: { ...process.env, TEST_CARD_TOKEN: 'mock' } },
+    (err, stdout) => err ? reject(err) : resolve(stdout));
+  });
+  assert.equal(JSON.parse(await send('discord', 'send', '--body', 'x'.repeat(2000))).msg_ids.length, 2);
+  await send('reply', '--channel', 'discord', '--embed', '--title', 'Issue', '--body', 'details');
+  assert.equal(posts.length, 3);
+  assert.equal(posts[0].components, undefined);
+  assert.equal(posts[1].components[0].components.length, 3);
+  assert.deepEqual(posts[1].components, posts[2].components);
+  assert.equal(posts[2].embeds[0].title, 'Issue');
 });

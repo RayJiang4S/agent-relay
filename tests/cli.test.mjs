@@ -1201,3 +1201,32 @@ test('daemon reload detects supervisor respawn and replacement processes pending
   assert.equal(fs.readFileSync(starts, 'utf8'), 'xx');
   assert.equal(store.peekCount('worker'), 0);
 });
+
+test('CLI request SLA validation, defaults, opt-out and Discord button outbox aliases', t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-options-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const config = path.join(stateDir, 'config.json');
+  fs.writeFileSync(config, JSON.stringify({ state_dir: stateDir, agents: { a: {}, b: {} },
+    watchdog: { default_request_sla_sec: 42 } }));
+  const store = new RelayStateStore({ stateDir });
+  store.writeDaemonState({ pid: process.pid });
+  const run = (...args) => execFileSync(process.execPath,
+    [fileURLToPath(new URL('../bin/agent-relay.mjs', import.meta.url)), ...args, '--body', 'test', '--config', config],
+    { encoding: 'utf8', stdio: 'pipe', timeout: 5000 });
+  const send = (...args) => run('send', '--from', 'a', '--to', 'b', ...args);
+  assert.throws(() => send('--sla', '0'), /positive integer/);
+  send('--no-sla');
+  send('--kind', 'notify', '--sla', '10');
+  assert.deepEqual(store.readSlaRequests(), []);
+  send();
+  send('--sla', '9');
+  assert.deepEqual(store.readSlaRequests().map(e => e.sla_sec), [42, 9]);
+  const queue = (...args) => {
+    const { job } = JSON.parse(run(...args, '--agent', 'a', '--channel-id', 'room', '--async', '--json'));
+    return JSON.parse(fs.readFileSync(path.join(store.outboxDir, job + '.json')));
+  };
+  const card = queue('reply', '--channel', 'discord', '--buttons', 'alert');
+  assert.equal(card.components[0].components[0].custom_id, 'relay:alert:inspect:a');
+  assert.deepEqual(queue('discord', 'send', '--buttons', 'alert').components, card.components);
+  assert.deepEqual(queue('discord', 'send', '--buttons-json', JSON.stringify(card.components)).components, card.components);
+});

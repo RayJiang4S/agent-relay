@@ -215,7 +215,56 @@ export class RelayStateStore {
 
   updateListenerState(agentId, updaterFn) {
     this.ensureDirs();
-    const lock = this.listenerPath(agentId) + '.lock';
+    return this._withStateLock(this.listenerPath(agentId), () => {
+      const next = updaterFn(this.readListenerState(agentId) || {});
+      this.writeListenerState(agentId, next);
+      return next;
+    });
+  }
+
+  readSlaRequests() {
+    // Atomic rename makes snapshots safe for concurrent readers.
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(this.stateDir, 'sla-requests.json'), 'utf8'));
+      if (data.version !== 1 || !Array.isArray(data.requests)) throw new Error('invalid SLA state');
+      return data.requests;
+    } catch (err) {
+      if (err.code === 'ENOENT') return [];
+      throw err;
+    }
+  }
+
+  updateSlaRequests(mutatorFn) {
+    const file = path.join(this.stateDir, 'sla-requests.json');
+    return this._withStateLock(file, () => {
+      const entries = this.readSlaRequests();
+      const requests = mutatorFn(entries) ?? entries;
+      if (!Array.isArray(requests)) throw new Error('expected SLA request array');
+      const tmp = file + '.tmp.' + process.pid;
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, requests }) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, file);
+      return requests;
+    });
+  }
+
+  recordSlaRequest(entry) {
+    const cutoff = Date.now() - 7 * 86400000;
+    return this.updateSlaRequests(entries => {
+      const previous = entries.find(e => e.id === entry.id);
+      const next = previous?.alerted_at ? { ...entry, alerted_at: previous.alerted_at } : entry;
+      return entries.filter(e =>
+        (e.alerted_at || e.expires_at) >= cutoff && e.id !== entry.id &&
+        !(e.thread_id === entry.thread_id && e.from_actor === entry.from_actor && e.to_actor === entry.to_actor)
+      ).concat(next);
+    });
+  }
+
+  resolveSlaByThread(threadId) {
+    return this.updateSlaRequests(entries => entries.filter(e => e.thread_id !== threadId));
+  }
+
+  _withStateLock(file, fn) {
+    const lock = file + '.lock';
     const deadline = Date.now() + 5000;
     const wait = new Int32Array(new SharedArrayBuffer(4));
     let fd;
@@ -235,15 +284,13 @@ export class RelayStateStore {
           if (e.code === 'ENOENT') continue;
           throw e;
         }
-        if (Date.now() >= deadline) throw new Error('timed out waiting for listener lock: ' + lock);
+        if (Date.now() >= deadline) throw new Error('timed out waiting for state lock: ' + lock);
         Atomics.wait(wait, 0, 0, 5);
       }
     }
     try {
       fs.writeFileSync(fd, String(process.pid));
-      const next = updaterFn(this.readListenerState(agentId) || {});
-      this.writeListenerState(agentId, next);
-      return next;
+      return fn();
     } finally {
       fs.closeSync(fd);
       fs.unlinkSync(lock);

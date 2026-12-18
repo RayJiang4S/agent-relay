@@ -20,6 +20,14 @@ Most existing bridges either:
    - **Dual-tier Native Voice Messages**: Auto-detects `input_mode=voice` on Discord, replies with native Opus voice bubbles (`flags: 8192` + waveform), supporting zero-cost `edge-tts` out of the box and optional `gemini-3.8-flash-tts` with daily budget auto-fallback.
 5. **Context-Friendly Skill Packaging**: Ships one ultra-thin runtime [skills/agent-relay/SKILL.md](skills/agent-relay/SKILL.md) (~80 lines) while keeping setup parameters in [setup.md](skills/agent-relay/references/setup.md) and optional L1–L4 composition recipes in [recipes.md](skills/agent-relay/references/recipes.md).
 
+## Request deadlines and Discord actions
+
+With the daemon watchdog enabled, `agent-relay send --from <caller> --to <worker> --kind request --sla 120 --body "Check the build"` alerts once after 120 seconds without a reply. The default is 900 seconds. Use `--no-sla` to opt out. Only pull queues receive timeout notices.
+
+Run `agent-relay discord sync-commands --agent <agent> --guild <guild>` to install `/quota`, `/status`, `/task` and `/switch`. **`--clear-global` deletes all global commands for the application.** See [setup](skills/agent-relay/references/setup.md) for scope and permissions.
+
+Use `agent-relay discord send --agent <agent> --body "Build failed" --buttons alert` for an owner-operated card. Only Inspect dispatches work. Resolve and Defer update the card locally through Discord.
+
 ## Architecture
 
 ```text
@@ -84,7 +92,7 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 | Level | What it unlocks | Daemon needed? | Entry point |
 |---|---|---|---|
 | **L1 — Cross-Project Live Bus** | Standing desktop conversations discover and talk across projects (`register`, `directory`, `send` ↔ `wait`, anti-loop `max_hops`, app-restart recovery). | **No** | Quick Start above (`init --empty` + `install-skill`) |
-| **L2 — Mobile IM & Native Voice (Discord)** | 1:1 private consoles (no `@mention`, red badges), shared rooms (`allowed_roles` + `@mention` gating), voice-in → dual-tier Opus voice-out (`edge-tts` / `gemini-3.8-flash-tts`), attachments (7d auto-prune), optional 1-line desktop source tag, hot-reloaded Thread bindings (`discord create-thread` / `archive-thread`), 0-token slash commands (`/quota`, `/status`, `sync-commands`), `discord create-channel` / `grant-channel`, and `doctor` checks. | **Yes** | [setup.md](skills/agent-relay/references/setup.md) §3–4 + [recipes.md](skills/agent-relay/references/recipes.md) (L2) |
+| **L2 — Mobile IM & Native Voice (Discord)** | 1:1 private consoles (no `@mention`, red badges), shared rooms (`allowed_roles` + `@mention` gating), voice-in → dual-tier Opus voice-out (`edge-tts` / `gemini-3.8-flash-tts`), attachments (7d auto-prune), optional 1-line desktop source tag, hot-reloaded Thread bindings (`discord create-thread` / `archive-thread`), 0-token slash commands (`/quota`, `/status`, `/task`, `/switch`), `discord create-channel` / `grant-channel`, and `doctor` checks. | **Yes** | [setup.md](skills/agent-relay/references/setup.md) §3–4 + [recipes.md](skills/agent-relay/references/recipes.md) (L2) |
 | **L3 — Multi-Engine Workers & `quota`** | Headless `codex-exec`, `grok-cli`, `agy-cli`, and `codex-queue` push runtimes with daemon peer auto-reply, non-privilege-escalating per-request `send` overrides (`--model`, `--reasoning-effort`, `--service-tier`, `--cwd`, `--add-dir`, `--sandbox`, `--worktree`, `--ephemeral`), and `agent-relay quota [--json]`. | **Yes** (for async daemon peer dispatch) | [setup.md](skills/agent-relay/references/setup.md) §6–7 + [recipes.md](skills/agent-relay/references/recipes.md) (L3) |
 | **L4 — Physically Isolated Clones** | Sandboxed workers pinned to read-only projection directories (`cwd`, `allowed_cwds`, downgrade-only `sandbox`, `system_prompt_file`, `auto_reply: true`, `ephemeral`) for restricted guests without touching primary workspaces. | **Yes** | [recipes.md](skills/agent-relay/references/recipes.md) (L4) |
 

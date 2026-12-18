@@ -23,6 +23,8 @@ export const BOOLEAN_FLAGS = new Set([
   'keep-binding',
   'prune-queue',
   'clear',
+  'clear-global',
+  'no-sla',
   'help',
 ]);
 
@@ -149,10 +151,11 @@ Usage:
   agent-relay clones switch --id <clone_id> --to-runtime <agent> [--mode summary|fresh] [--handoff <path>] [--json] [--config <path>]
   agent-relay clones archive --id <clone_id> [--json] [--config <path>]
   agent-relay discord create-thread --name <title> (--agent <parent> | --channel-id <cid>) [--bind <agent>] [--slug <slug>] [--owner <id>] [--cwd <dir>] [--trust-domain <domain>] [--token-ref <ref>] [--private | --from-message <id>] [--auto-archive-minutes 60|1440|4320|10080] [--starter <text>] [--api-base <url>] [--json] [--config <path>]
-  agent-relay send [--from <actor>] --to <actor> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--max-hops <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>] [--config <path>]
-  agent-relay reply --channel discord --agent <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async]
+  agent-relay send [--from <actor>] --to <actor> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--sla <sec>|--no-sla] [--thread <id>] [--hop <n>] [--max-hops <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>] [--config <path>]
+  agent-relay reply --channel discord --agent <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--buttons alert|--buttons-json <json>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async] [--config <path>] [--json]
   agent-relay test-push <agent_id> [--body "<text>"] [--voice-file <path>] [--json] [--config <path>]
-  agent-relay discord <guilds|channels|create-channel|grant-channel|create-thread|archive-thread|sync-commands> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--channel-id <id>] [--thread-id <id>] [--bind <agent>] [--starter "<msg>"] [--from-message <id>] [--auto-archive-minutes 60|1440|4320|10080] [--summary "<msg>"] [--lock] [--unbind|--keep-binding] [--commands quota,status] [--clear] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--topic "<text>"] [--json]
+  agent-relay discord send --agent <agent> --body <text|-> [same options as reply --channel discord]
+  agent-relay discord <guilds|channels|create-channel|grant-channel|create-thread|archive-thread|sync-commands> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--channel-id <id>] [--thread-id <id>] [--bind <agent>] [--starter "<msg>"] [--from-message <id>] [--auto-archive-minutes 60|1440|4320|10080] [--summary "<msg>"] [--lock] [--unbind|--keep-binding] [--commands quota,status,task,switch] [--clear] [--clear-global] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--topic "<text>"] [--json]
   agent-relay format-stdin
 `);
 }

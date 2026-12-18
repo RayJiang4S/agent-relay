@@ -394,7 +394,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
             }
           } else if (payload.op === 0 && payload.t === 'INTERACTION_CREATE') {
             handleDiscordInteraction({
-              interaction: payload.d,
+              interaction: payload.d, deliver, botBindings: bindings,
               initConfig,
               token,
               store,
@@ -431,7 +431,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     connect();
   }
 
-  async send({ config, store = null, agent, channelId = '', body = '', replyTo, react, plain = true, title = '', attachments = [], mentions = [], apiBase = DISCORD_API }) {
+  async send({ config, store = null, agent, channelId = '', body = '', replyTo, react, plain = true, title = '', attachments = [], mentions = [], components = [], apiBase = DISCORD_API }) {
     const binding = resolveDiscordBinding(config, agent, channelId, store);
     if (!binding) {
       throw new Error(`no Discord binding configured for agent=${agent}${channelId ? ` channel_id=${channelId}` : ''}`);
@@ -470,6 +470,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
             payload.allowed_mentions = { parse: ['users'] };
           }
         }
+        if (components.length && i === chunks.length - 1) payload.components = components;
         const res = await postMsg(payload, i === 0 ? attachList : []);
         if (!res.ok) throw new Error(`Discord API HTTP ${res.status}: ${res.raw.slice(0, 180)}`);
         sentIds.push(String(res.data.id || ''));
@@ -492,6 +493,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       } else if (effectiveMentions.length > 0) {
         payload.allowed_mentions = { parse: ['users'] };
       }
+      if (components.length) payload.components = components;
       const res = await postMsg(payload, attachList);
       if (!res.ok) throw new Error(`Discord API HTTP ${res.status}: ${res.raw.slice(0, 180)}`);
       sentIds.push(String(res.data.id || ''));
@@ -1037,11 +1039,21 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     guildId = '',
     commands,
     clear = false,
+    clearGlobal = false,
     apiBase = DISCORD_API,
   } = {}) {
     const token = resolveBotToken(config, { tokenRef, agent });
-    const gid = await this.resolveGuildId({ config, tokenRef, agent, guildId, apiBase });
+    let gid = String(guildId).trim();
+    if (!gid && !clearGlobal) gid = await this.resolveGuildId({ config, tokenRef, agent, apiBase });
+    if (!gid && clearGlobal && agent && !tokenRef) {
+      const binding = config.channels?.discord?.bindings?.find(b => b.enabled !== false && b.agent === agent);
+      if (binding?.channel_id) {
+        const channel = await discordRestJson('GET', `/channels/${binding.channel_id}`, token, undefined, apiBase);
+        gid = channel?.guild_id || '';
+      }
+    }
     return syncGuildCommands({
+      config, clearGlobal,
       token,
       guildId: gid,
       commands,

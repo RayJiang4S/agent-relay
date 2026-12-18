@@ -1,3 +1,4 @@
+import { cmdReply } from './commands.mjs';
 import fs from 'node:fs';
 import { createChannelAdapter } from '../adapters/channel/registry.mjs';
 import { loadConfig, resolveConfigPath } from '../core/config.mjs';
@@ -15,9 +16,10 @@ export function resolveDiscordChannelType(rawType) {
 
 export async function cmdDiscord(positionals, flags) {
   const [action, ...rest] = positionals;
+  if (action === 'send') return cmdReply({ ...flags, channel: 'discord' });
   if (!action) {
     console.error(
-      'discord requires an action: guilds, channels, create-channel, grant-channel, create-thread, archive-thread, or sync-commands'
+      'discord requires an action: send, guilds, channels, create-channel, grant-channel, create-thread, archive-thread, or sync-commands'
     );
     return 2;
   }
@@ -193,6 +195,7 @@ export async function cmdDiscord(positionals, flags) {
       guildId: flags.guild || '',
       commands: commands.length > 0 ? commands : undefined,
       clear: Boolean(flags.clear),
+      clearGlobal: Boolean(flags['clear-global']),
     });
     if (flags.json) {
       console.log(JSON.stringify(res, null, 2));
@@ -200,13 +203,13 @@ export async function cmdDiscord(positionals, flags) {
     }
     const names = res.commands.map((c) => `/${c.name}`).join(',');
     console.log(
-      `synced_commands app=${res.application_id} guild=${res.guild_id} cleared=${res.cleared} commands=${names || 'none'}`
+      `synced_commands app=${res.application_id} guild=${res.guild_id} cleared=${res.cleared} commands=${names || 'none'} global_cleared=${res.global_cleared} global_before=${JSON.stringify(res.global_before)} global_after=${res.global_after}`
     );
     return 0;
   }
 
   console.error(
-    `unknown discord action: ${action} (expected guilds, channels, create-channel, grant-channel, create-thread, archive-thread, or sync-commands)`
+    `unknown discord action: ${action} (expected send, guilds, channels, create-channel, grant-channel, create-thread, archive-thread, or sync-commands)`
   );
   return 2;
 }

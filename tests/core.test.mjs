@@ -765,3 +765,38 @@ test('recordDailyMetric accumulates 30-day rolling metrics, prunes expired days,
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('SLA resolves on reply and atomically alerts only pull queues once', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-sla-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const store = new RelayStateStore({ stateDir, quietStdout: true });
+  const config = { agents: { caller: {}, slow: {}, worker: { runtime: 'codex-exec' } },
+    watchdog: { notify_channel: 'log' }, defaults: { max_hops: 5 } };
+  const send = (fromAgent, toAgent, kind, threadId) => sendPeerMessage({
+    config, store, fromAgent, toAgent, kind, threadId, slaSec: 1, queuePush: true, body: 'test',
+  });
+  await send('caller', 'slow', 'request', 'first');
+  assert.equal(store.readSlaRequests().length, 1);
+  await send('slow', 'caller', 'reply', 'first');
+  assert.deepEqual(store.readSlaRequests(), []);
+  await send('caller', 'slow', 'request', 'second');
+  await send('caller', 'worker', 'request', 'third');
+  for (const id of Object.keys(config.agents)) store.drain(id);
+  store.writeListenerState('worker', { running_pid: process.pid });
+  const now = Date.now() + 2000;
+  const watchdog = new ListenerDropWatchdog({ config, store });
+  await Promise.all([watchdog.tick(now), watchdog.tick(now + 1)]);
+  const alerts = store.drain('caller');
+  assert.equal(alerts.length, 2);
+  assert.match(alerts[0].content, /SLA_ALERT.*offline/);
+  assert.match(alerts[1].content, /SLA_ALERT.*push_running/);
+  assert.equal(store.peekCount('worker'), 0);
+  const nudges = store.drain('slow');
+  assert.equal(nudges.length, 1);
+  assert.match(nudges[0].content, /SLA_NUDGE/);
+  for (const e of alerts.concat(nudges)) {
+    assert.deepEqual([e.kind, e.source_type, e.hop, e.max_hops], ['notify', 'system', 5, 5]);
+  }
+  const metrics = JSON.parse(fs.readFileSync(path.join(stateDir, 'metrics-daily.json')));
+  assert.equal(Object.values(metrics.days)[0].totals.sla_alert, 2);
+});

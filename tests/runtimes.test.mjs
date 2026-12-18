@@ -1345,6 +1345,7 @@ process.exit(2);
     assert.equal(errReplies[0].kind, 'reply');
     assert.equal(errReplies[0].sender.id, 'worker');
     assert.equal(errReplies[0].thread_id, 'err-th-1');
+    assert.deepEqual(store.readSlaRequests(), []);
     assert.equal(errReplies[0].hop, 1);
     assert.match(errReplies[0].content, /^\[PUSH_ERROR agent=worker\] simulated codex crash/);
 

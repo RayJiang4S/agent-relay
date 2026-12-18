@@ -246,6 +246,9 @@ export async function cmdDaemon(positionals = [], flags = {}) {
         ) {
           continue;
         }
+        if (event === 'PUSH_PEER_AUTOERROR' || replyThread !== it.thread_id || it.meta?.from_actor) {
+          store.resolveSlaByThread(it.thread_id);
+        }
         const hop = Number(it.hop || 0);
         const maxHops = Number(it.max_hops || 3);
         if (hop >= maxHops) continue;
@@ -342,6 +345,7 @@ export async function cmdDaemon(positionals = [], flags = {}) {
             body: job.body,
             replyTo: job.replyTo || '',
             react: job.react || '',
+            components: job.components || [],
             plain: !job.embed,
             title: job.title || '',
             attachments: Array.isArray(job.attachments) ? job.attachments : [],
@@ -404,7 +408,7 @@ export async function cmdDaemon(positionals = [], flags = {}) {
   if (config.watchdog?.enabled) {
     const checkMs = Number(config.watchdog.check_interval_ms ?? 60_000);
     const dispatchWatchdogNotification = async (payload, logLine, liveCfg = config) => {
-      const notifyAgent = liveCfg.watchdog?.notify_agent || payload.dropped_agents?.[0] || payload.failed_agents?.[0]?.id;
+      const notifyAgent = liveCfg.watchdog?.notify_agent || payload.from_agent || payload.dropped_agents?.[0] || payload.failed_agents?.[0]?.id;
       const explicitChannel = liveCfg.watchdog?.notify_channel;
       const notifyChannel = String(
         explicitChannel || (liveCfg.watchdog?.notify_cmd ? 'cmd' : (liveCfg.channels?.discord?.enabled ? 'discord' : 'log'))
@@ -435,6 +439,7 @@ export async function cmdDaemon(positionals = [], flags = {}) {
     const watchdog = new ListenerDropWatchdog({
       config,
       store,
+      onSla: dispatchWatchdogNotification,
       onAlert: async (droppedAgents, liveCfg = config) => {
         store.recordMetric?.('watchdog_drop_alert', 1);
         const body = buildDropAlertBody(droppedAgents, liveCfg);

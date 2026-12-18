@@ -6,6 +6,7 @@ import { isPidAlive } from './proc.mjs';
 export const METRICS_FILE_NAME = 'metrics-daily.json';
 export const DEFAULT_METRICS_RETENTION_DAYS = 30;
 export const METRIC_KEYS = [
+  'sla_alert',
   'peer_sent',
   'peer_rejected',
   'push_ok',

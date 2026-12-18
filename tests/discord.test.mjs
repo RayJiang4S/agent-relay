@@ -1609,7 +1609,7 @@ test('flow privately pages and refreshes current records without delivery', asyn
   const { data } = await run('relay:flow:filter:1', { values: ['a:alpha'] });
   assert.equal(data.flags, undefined);
   assert.deepEqual(data.allowed_mentions, { parse: [] });
-  assert.equal(data.embeds[0].title, '📡 协作流水 · 筛选「alpha」（第 1/2 页 · 共 6 条）');
+  assert.equal(data.embeds[0].title, '📡 协作流水 · 筛选「alpha」 · 1/2 页 · 6 条');
   assert.deepEqual(data.embeds[0].description.match(/↳ \d/g), ['↳ 6', '↳ 5', '↳ 4', '↳ 3', '↳ 2']);
   const buttons = data.components[1].components;
   assert.deepEqual(buttons.map(b => b.disabled), [true, false, false]);
@@ -1624,7 +1624,7 @@ test('flow privately pages and refreshes current records without delivery', asyn
   add(7);
   const refreshed = await run(controls[2].custom_id);
   assert.equal(refreshed.type, 7);
-  assert.match(refreshed.data.embeds[0].title, /第 2\/2 页 · 共 7 条/);
+  assert.match(refreshed.data.embeds[0].title, / · 2\/2 页 · 7 条$/);
   assert.match(refreshed.data.embeds[0].description, /↳ 2/);
   assert.deepEqual(refreshed.data.allowed_mentions, { parse: [] });
   assert.deepEqual(metrics, Array(5).fill('slash_ok'));
@@ -1644,7 +1644,7 @@ test('flow resolves names, sanitizes mobile entries and preserves whole Unicode 
   store.recordPeerFlow({ from: 'worker', to: 'task1', kind: 'notify', summary: '`未*闭_合~|',
     delivered: 'rejected:blocked', thread_id: 'discord:thread:101' });
   const embed = await run('');
-  assert.equal(embed.title, '📡 协作流水（第 1/1 页 · 共 3 条）');
+  assert.equal(embed.title, '📡 协作流水 · 1/1 页 · 3 条');
   assert.equal(embed.description.replace(/\d\d:\d\d/g, 'HH:MM'), [
     '**🚫 HH:MM · 协 调 → 助手（通知）**\n↳ 未闭 合 <#101>',
     '**🚫 HH:MM · 助手 → 协 调（回复）**\n↳ ' + '🔍'.repeat(69) + '…',
@@ -1674,11 +1674,11 @@ test('flow exact endpoints, historical owners, long tokens and menu navigation r
   assert.equal(menu.options.find(o => o.value === 'c:old')?.label, '具体分身 · old');
   const pick = value => run(menu.custom_id, value);
   for (const [key, count] of [['o:unit', 9], ['c:old', 1], ['a:node', 1]]) {
-    assert.match((await pick(key)).data.embeds[0].title, new RegExp('共 ' + count + ' 条'));
+    assert.match((await pick(key)).data.embeds[0].title, new RegExp(' · ' + count + ' 条$'));
   }
   const hashed = menu.options.find(o => o.value.startsWith('h:')).value;
   assert.match(hashed, /^h:[a-f0-9]{12}$/);
-  assert.match((await pick(hashed)).data.embeds[0].title, /共 1 条/);
+  assert.match((await pick(hashed)).data.embeds[0].title, / · 1 条$/);
   const last = await run(findId(await pick('o:unit'), '下一页'));
   const moved = await run(menu.custom_id, '__optnext:2', last.data.components);
   assert.deepEqual(moved.data.embeds, last.data.embeds);
@@ -1723,6 +1723,56 @@ test('team and engine menus page safely, preserve long targets and reject expire
       assert.equal((await invoke(findId(back, '应用更改'))).data.flags, 64);
     }
   }
+});
+
+test('flow deduplicates verified thread endpoints cleanly and preserves uncertain cases', async t => {
+  const { store, invoke, initConfig } = interactionFixture(t);
+  initConfig.agents.chief = { name: '总管' };
+  initConfig.agents['chief/overridden'] = { name: '静态覆盖名' };
+  const longName = '超长分身专题名称'.repeat(15); // 120 chars >100, truncated by short()
+  store.readClones = () => [
+    { clone_id: 'chief/topic', owner: 'chief', slug: 'topic', name: '专项排查', channel_id: '9001', thread_id: 'discord:thread:9001', thread_name: '专项排查', status: 'active' },
+    { clone_id: 'chief/renamed', owner: 'chief', slug: 'renamed', name: '原名分身', channel_id: '9002', thread_id: 'discord:thread:9002', thread_name: '改名后Thread', status: 'active' },
+    { clone_id: 'chief/overridden', owner: 'chief', slug: 'overridden', name: '原始分身名', channel_id: '9003', thread_id: 'discord:thread:9003', thread_name: '原始分身名', status: 'active' },
+    { clone_id: 'chief/long', owner: 'chief', slug: 'long', name: longName, channel_id: '9004', thread_id: 'discord:thread:9004', thread_name: longName, status: 'active' },
+  ];
+  const rows = [
+    // Page 2 (oldest): non-discord thread, verified outbound & inbound
+    { ts: '2026-04-01T00:00:00.000Z', from: 'chief', to: 'chief/topic', kind: 'notify', summary: '内部线索', delivered: 'ok', thread_id: 'rel_internal_1' },
+    { ts: '2026-04-01T00:01:00.000Z', from: 'chief', to: 'chief/topic', kind: 'request', summary: '发往VerifiedThread', delivered: 'ok', thread_id: 'discord:thread:9001' },
+    { ts: '2026-04-01T00:02:00.000Z', from: 'chief/topic', to: 'chief', kind: 'reply', summary: '来自VerifiedThread', delivered: 'ok', thread_id: 'discord:thread:9001' },
+    // Page 1 (newest 5): edge cases that MUST keep original endpoint + trailing <#tid>
+    { ts: '2026-04-01T00:03:00.000Z', from: 'chief/topic', to: 'chief', kind: 'notify', summary: '跨Thread不合并', delivered: 'ok', thread_id: 'discord:thread:9999' },
+    { ts: '2026-04-01T00:04:00.000Z', from: 'chief/renamed', to: 'chief', kind: 'reply', summary: '改名Thread保留尾标', delivered: 'ok', thread_id: 'discord:thread:9002' },
+    { ts: '2026-04-01T00:05:00.000Z', from: 'chief/overridden', to: 'chief', kind: 'reply', summary: '静态名覆盖保留尾标', delivered: 'ok', thread_id: 'discord:thread:9003' },
+    { ts: '2026-04-01T00:06:00.000Z', from: 'chief/long', to: 'chief', kind: 'reply', summary: '超长截断保留尾标', delivered: 'ok', thread_id: 'discord:thread:9004' },
+    { ts: '2026-04-01T00:07:00.000Z', from: 'external', to: 'chief', kind: 'notify', summary: '非分身保留尾标', delivered: 'error:timeout', thread_id: 'discord:thread:9005' },
+  ];
+  for (const r of rows) store.recordPeerFlow(r);
+
+  const page1 = await invoke('flow', {}, 'admin', 'hub');
+  assert.equal(page1.data.embeds[0].title, '📡 协作流水 · 1/2 页 · 8 条');
+  const d1 = page1.data.embeds[0].description.replace(/\d\d:\d\d/g, 'HH:MM');
+  assert.equal(d1, [
+    '**🚫 HH:MM · external → 总管（通知）**\n↳ 非分身保留尾标 <#9005>',
+    `**HH:MM · ${longName.slice(0, 100)} → 总管（回复）**\n↳ 超长截断保留尾标 <#9004>`,
+    '**HH:MM · 静态覆盖名 → 总管（回复）**\n↳ 静态名覆盖保留尾标 <#9003>',
+    '**HH:MM · 原名分身 → 总管（回复）**\n↳ 改名Thread保留尾标 <#9002>',
+    '**HH:MM · 专项排查 → 总管（通知）**\n↳ 跨Thread不合并 <#9999>',
+  ].join('\n\n'));
+  assert.equal(controls(page1)[0].options.some(o => o.value === 'c:chief/topic'), true);
+  assert.equal(controls(page1).find(c => c.custom_id?.startsWith('relay:flow:prev:')).disabled, true);
+  assert.equal(controls(page1).find(c => c.custom_id?.startsWith('relay:flow:next:')).disabled, false);
+
+  const nextId = controls(page1).find(c => c.custom_id?.startsWith('relay:flow:next:')).custom_id;
+  const page2 = await invoke(nextId, {}, 'admin', 'hub');
+  assert.equal(page2.data.embeds[0].title, '📡 协作流水 · 2/2 页 · 8 条');
+  const d2 = page2.data.embeds[0].description.replace(/\d\d:\d\d/g, 'HH:MM');
+  assert.equal(d2, [
+    '**HH:MM · <#9001> → 总管（回复）**\n↳ 来自VerifiedThread',
+    '**HH:MM · 总管 → <#9001>（请求）**\n↳ 发往VerifiedThread',
+    '**HH:MM · 总管 → 专项排查（通知）**\n↳ 内部线索',
+  ].join('\n\n'));
 });
 
 test('Discord push registers 🟥 and removes only its own reaction after completion', async t => {

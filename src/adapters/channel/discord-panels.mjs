@@ -580,16 +580,38 @@ export function flowModel(cfg, clones, records) {
     .map(c => [c.clone_id, c.name]));
   const name = id => short(cleanFlowText(cfg.agents?.[id]?.name || names.get(id) || id)) || id;
   const owners = new Map(clones.map(c => [c.clone_id, c.owner]));
+  const cloneThreads = new Map();
+  const threadCloneIds = new Map();
+  const addThreadClone = (tid, cloneId) => {
+    if (!tid || !cloneId) return;
+    let set = threadCloneIds.get(tid);
+    if (!set) threadCloneIds.set(tid, set = new Set());
+    set.add(cloneId);
+  };
+  for (const c of clones) {
+    const channelId = /^\d+$/.test(String(c.channel_id || '')) ? String(c.channel_id) : '';
+    const threadId = c.thread_id || '';
+    const parsedTid = /^discord:thread:(\d+)$/.exec(threadId)?.[1] || '';
+    cloneThreads.set(c.clone_id, {
+      channelId,
+      threadId,
+      name: c.name || '',
+      slug: c.slug || '',
+      threadName: c.thread_name || '',
+    });
+    if (channelId) addThreadClone(channelId, c.clone_id);
+    if (parsedTid) addThreadClone(parsedTid, c.clone_id);
+  }
   const agents = new Set([...Object.keys(cfg.agents || {}), ...owners.values()].filter(Boolean));
   const actors = new Set(records.flatMap(r => [r.from, r.to]).filter(Boolean));
   const filters = new Map([['all', '🌐 全部成员']]);
   for (const id of agents) filters.set('o:' + id, name(id));
   for (const id of owners.keys()) filters.set('c:' + id, '具体分身 · ' + name(id));
   for (const id of actors) if (!owners.has(id) && !agents.has(id)) filters.set('a:' + id, '其他成员 · ' + name(id));
-  return { name, owners, records, filters };
+  return { name, owners, records, filters, cloneThreads, threadCloneIds };
 }
 
-export function flowPanel({ name, owners, records, filters }, filter, page, group) {
+export function flowPanel({ name, owners, records, filters, cloneThreads = new Map(), threadCloneIds = new Map() }, filter, page, group) {
   const id = filter.slice(2);
   const matches = x => filter === 'all' || x === id ||
     (filter.startsWith('o:') && (x?.startsWith(id + '/') || owners.get(x) === id));
@@ -600,7 +622,7 @@ export function flowPanel({ name, owners, records, filters }, filter, page, grou
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   if (page < 1 || page > totalPages) throw new Error('invalid page');
   const scope = filterText ? ` · 筛选「${filterText}」` : '';
-  const title = `📡 协作流水${scope}（第 ${page}/${totalPages} 页 · 共 ${total} 条）`;
+  const title = `📡 协作流水${scope} · ${page}/${totalPages} 页 · ${total} 条`;
   const kinds = { request: '请求', reply: '回复', notify: '通知' };
   let description = '';
   for (const row of rows.slice((page - 1) * pageSize, page * pageSize)) {
@@ -609,11 +631,29 @@ export function flowPanel({ name, owners, records, filters }, filter, page, grou
     const kind = Object.hasOwn(kinds, row.kind) ? kinds[row.kind] : '消息';
     const from = cleanFlowText(name(row.from));
     const to = cleanFlowText(name(row.to));
-    const heading = `**${failed ? '🚫 ' : ''}${time} · ${from} → ${to}（${kind}）**`;
+    const thread = /^discord:thread:(\d+)$/.exec(row.thread_id);
+    const tid = thread?.[1] || '';
+    const matchesThreadEndpoint = (actorId, displayText) => {
+      if (!tid || !actorId || !displayText) return false;
+      const meta = cloneThreads.get(actorId);
+      if (!meta) return false;
+      if (threadCloneIds.get(tid)?.size !== 1) return false;
+      if (meta.channelId !== tid && meta.threadId !== row.thread_id) return false;
+      if (!meta.name || meta.name === meta.slug || meta.name === actorId) return false;
+      const cleanedName = cleanFlowText(meta.name);
+      if (!cleanedName || cleanedName !== displayText) return false;
+      if (meta.threadName && cleanFlowText(meta.threadName) !== cleanedName) return false;
+      return true;
+    };
+    const fromIsThread = matchesThreadEndpoint(row.from, from);
+    const toIsThread = matchesThreadEndpoint(row.to, to);
+    const fromLabel = fromIsThread ? `<#${tid}>` : from;
+    const toLabel = toIsThread ? `<#${tid}>` : to;
+    const heading = `**${failed ? '🚫 ' : ''}${time} · ${fromLabel} → ${toLabel}（${kind}）**`;
     const chars = Array.from(cleanFlowText(row.summary) || '（无内容）');
     const summary = chars.length > 70 ? chars.slice(0, 69).join('') + '…' : chars.join('');
-    const thread = /^discord:thread:(\d+)$/.exec(row.thread_id);
-    const entry = `${heading}\n↳ ${summary}${thread ? ` <#${thread[1]}>` : ''}`;
+    const showTrailingThread = thread && !fromIsThread && !toIsThread;
+    const entry = `${heading}\n↳ ${summary}${showTrailingThread ? ` <#${tid}>` : ''}`;
     const next = description ? description + '\n\n' + entry : entry;
     if (next.length > 3800) break;
     description = next;

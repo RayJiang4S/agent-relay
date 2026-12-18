@@ -45,7 +45,67 @@ function killProcessGroup(child) {
   return () => clearTimeout(hardTimer);
 }
 
-export function resolveQuotaBins(config = {}) {
+function isExecutableFile(filePath) {
+  try {
+    if (!fs.statSync(filePath).isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function expandHomeRef(raw, homeDir) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s === '~') return homeDir;
+  if (s.startsWith('~/') || s.startsWith('~\\')) return path.join(homeDir, s.slice(2));
+  return s;
+}
+
+function findInDirs(cmdName, dirs) {
+  for (const dir of dirs) {
+    if (!dir) continue;
+    const candidate = path.join(dir, cmdName);
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return '';
+}
+
+function resolveExecutable(explicit, agentBin, defaultName, fallbackPaths, { env = process.env, homeDir } = {}) {
+  const resolvedHome = homeDir || env?.HOME || os.homedir();
+  const pathDirs = String(env?.PATH || '')
+    .split(path.delimiter)
+    .map((d) => d.trim())
+    .filter(Boolean);
+
+  for (const candidateRaw of [explicit, agentBin]) {
+    const trimmed = typeof candidateRaw === 'string' ? candidateRaw.trim() : '';
+    if (!trimmed) continue;
+    if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.startsWith('~')) {
+      return expandHomeRef(trimmed, resolvedHome);
+    }
+    const onPath = findInDirs(trimmed, pathDirs);
+    if (onPath) return onPath;
+    if (trimmed === defaultName) {
+      for (const fallback of fallbackPaths) {
+        const expanded = expandHomeRef(fallback, resolvedHome);
+        if (isExecutableFile(expanded)) return expanded;
+      }
+    }
+    return trimmed;
+  }
+
+  const onDefaultPath = findInDirs(defaultName, pathDirs);
+  if (onDefaultPath) return onDefaultPath;
+  for (const fallback of fallbackPaths) {
+    const expanded = expandHomeRef(fallback, resolvedHome);
+    if (isExecutableFile(expanded)) return expanded;
+  }
+  return defaultName;
+}
+
+export function resolveQuotaBins(config = {}, { env = process.env, homeDir } = {}) {
   const bins = config?.quota?.bins || {};
   const agents = Object.values(config?.agents || {});
   const findRuntimeBin = (runtimeName) => {
@@ -56,14 +116,26 @@ export function resolveQuotaBins(config = {}) {
     }
     return '';
   };
-  const norm = (val, fallback) => {
-    const raw = typeof val === 'string' && val.trim() ? val.trim() : fallback;
-    return raw.startsWith('~') ? expandPath(raw) : raw;
-  };
+  const opts = { env, homeDir };
   return {
-    agyBin: norm(bins.agy || findRuntimeBin('agy-cli'), 'agy'),
-    codexBin: norm(bins.codex || findRuntimeBin('codex-exec'), 'codex'),
-    grokBin: norm(bins.grok || findRuntimeBin('grok-cli'), 'grok'),
+    agyBin: resolveExecutable(bins.agy, findRuntimeBin('agy-cli'), 'agy', [
+      '~/.local/bin/agy',
+      '/opt/homebrew/bin/agy',
+      '/usr/local/bin/agy',
+      '/Applications/Antigravity.app/Contents/Resources/app/bin/agy',
+    ], opts),
+    codexBin: resolveExecutable(bins.codex, findRuntimeBin('codex-exec'), 'codex', [
+      '~/.local/bin/codex',
+      '~/.codex/bin/codex',
+      '/opt/homebrew/bin/codex',
+      '/usr/local/bin/codex',
+    ], opts),
+    grokBin: resolveExecutable(bins.grok, findRuntimeBin('grok-cli'), 'grok', [
+      '~/.grok/bin/grok',
+      '~/.local/bin/grok',
+      '/opt/homebrew/bin/grok',
+      '/usr/local/bin/grok',
+    ], opts),
   };
 }
 

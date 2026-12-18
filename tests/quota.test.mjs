@@ -759,4 +759,36 @@ setTimeout(() => process.exit(0), 4000);
     quota: { bins: { agy: '/opt/bin/agy' } },
   });
   assert.deepEqual(bins, { agyBin: '/opt/bin/agy', codexBin: '/opt/bin/codex', grokBin: '/opt/bin/grok' });
+
+  // Under a stripped launchd PATH (lacking ~/.local/bin and ~/.grok/bin), bare or omitted bins fall back to standard home paths.
+  const launchdHome = path.join(tmp, 'launchd-home');
+  const fakeAgy = path.join(launchdHome, '.local', 'bin', 'agy');
+  const fakeCodex = path.join(launchdHome, '.local', 'bin', 'codex');
+  const fakeGrok = path.join(launchdHome, '.grok', 'bin', 'grok');
+  for (const binPath of [fakeAgy, fakeCodex, fakeGrok]) {
+    fs.mkdirSync(path.dirname(binPath), { recursive: true });
+    fs.writeFileSync(binPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  }
+  const strippedEnv = { HOME: launchdHome, PATH: '/usr/bin:/bin' };
+  assert.deepEqual(
+    resolveQuotaBins({ agents: { g: { runtime: 'grok-cli', runtime_options: { bin: 'grok' } } } }, { env: strippedEnv, homeDir: launchdHome }),
+    { agyBin: fakeAgy, codexBin: fakeCodex, grokBin: fakeGrok }
+  );
+  // Explicit quota.bins paths still override everything.
+  assert.deepEqual(
+    resolveQuotaBins({
+      agents: { g: { runtime: 'grok-cli', runtime_options: { bin: 'grok' } } },
+      quota: { bins: { agy: '/custom/agy', codex: '~/bin/codex', grok: '/custom/grok' } },
+    }, { env: strippedEnv, homeDir: launchdHome }),
+    { agyBin: '/custom/agy', codexBin: path.join(launchdHome, 'bin/codex'), grokBin: '/custom/grok' }
+  );
+  // If PATH already provides a binary, prefer PATH over standard home fallback.
+  const pathBinDir = path.join(tmp, 'path-bin');
+  fs.mkdirSync(pathBinDir, { recursive: true });
+  const pathGrok = path.join(pathBinDir, 'grok');
+  fs.writeFileSync(pathGrok, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  assert.equal(
+    resolveQuotaBins({}, { env: { HOME: launchdHome, PATH: `${pathBinDir}:/usr/bin:/bin` }, homeDir: launchdHome }).grokBin,
+    pathGrok
+  );
 });

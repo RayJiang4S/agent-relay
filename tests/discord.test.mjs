@@ -2026,11 +2026,47 @@ test('quota mobile card renders structured bars, Beijing reset times, and grey s
   const all = buildQuotaEmbed(report, 'all');
   assert.equal(all.title, '📊 AI 额度总览 · 23:48');
   assert.equal(all.timestamp, undefined);
-  assert.match(all.description, /\*\*💎 Gemini（AGY）\*\*\n🟥⬜{9} \*\*5\.7%\*\* · 周日 08:48 重置\n　5小时：93\.7%（明天 03:00 重置）/u);
-  assert.match(all.description, /\*\*🟠 Claude & GPT（AGY）\*\*\n🟨🟨⬜{8} \*\*22\.6%\*\* · 周二 22:37 重置\n　5小时：100%（明天 04:00 重置）/u);
-  assert.match(all.description, /\*\*⚡ Codex Pro\*\*\n🟩{8}⬜⬜ \*\*84%\*\* · 周二 10:35 重置/u);
+  assert.match(all.description, /\*\*💎 Gemini（AGY）\*\*\n🟥⬜{9} \*\*5\.7%\*\*\n周日 08:48 重置 · 还剩1天8小时\n5小时：93\.7% · 明天 03:00 重置/u);
+  assert.match(all.description, /\*\*🟠 Claude & GPT（AGY）\*\*\n🟨🟨⬜{8} \*\*22\.6%\*\*\n周二 22:37 重置 · 还剩3天22小时\n5小时：100% · 明天 04:00 重置/u);
+  assert.match(all.description, /\*\*⚡ Codex Pro\*\*\n🟩{8}⬜⬜ \*\*84%\*\*\n周二 10:35 重置 · 还剩3天10小时/u);
   assert.match(all.description, /\*\*🚀 Grok\*\*\n⚪ 快照已过期（上次记录 12\/16 00:47，重置时间已过，待重新采样）/);
   assert.doesNotMatch(all.description, /91\.5|Ultra|UTC|CLI|plan=|observed=|resets_in=|pace=|STALE:|local:/i);
+
+  // Near-term countdowns (<24h, <1h, <1m) and missing reset_time
+  const near = buildQuotaEmbed({
+    checked_at: '2026-12-18T16:00:00.000Z', // 2026-12-19 00:00 BJT
+    engines: {
+      agy: {
+        status: 'ok',
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'w', window: 'weekly', remaining_percent: 45, reset_time: '2026-12-19T00:00:30.000Z', reset_passed: false },
+              { id: '5', window: '5h', remaining_percent: 90, reset_time: null, reset_passed: false },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [{ id: 'w', window: 'weekly', remaining_percent: 60, reset_time: '2026-12-18T16:45:00.000Z', reset_passed: false }],
+          },
+        ],
+      },
+      codex: {
+        status: 'ok',
+        windows: [{ id: 'primary', window_minutes: 10080, remaining_percent: 70, reset_time: null, reset_passed: false }],
+      },
+    },
+  }, 'all');
+  assert.match(near.description, /今天 08:00 重置 · 还剩8小时\n5小时：90%/);
+  assert.doesNotMatch(near.description, /今天 08:00 重置 · 还剩8小时\n5小时：90% ·/);
+  assert.match(near.description, /今天 00:45 重置 · 还剩45分钟/);
+  assert.match(near.description, /\*\*⚡ Codex\*\*\n🟩{7}⬜{3} \*\*70%\*\*\n\n\*\*🚀 Grok\*\*/u);
+  const subMin = buildQuotaEmbed({
+    checked_at: '2026-12-18T16:00:00.000Z',
+    engines: { codex: { status: 'ok', windows: [{ id: 'primary', window_minutes: 10080, remaining_percent: 70, reset_time: '2026-12-18T16:00:45.000Z', reset_passed: false }] } },
+  }, 'codex');
+  assert.match(subMin.description, /今天 00:00 重置 · 还剩不足1分钟/);
 
   const codexOnly = buildQuotaEmbed(report, 'codex');
   assert.equal(codexOnly.title, '📊 Codex 额度详情 · 23:48');
@@ -2065,20 +2101,20 @@ test('quota mobile card renders structured bars, Beijing reset times, and grey s
 
   // Live SuperGrok Heavy and semantics=unknown rendering
   const superGrok = buildQuotaEmbed({
-    checked_at: '2026-12-18T16:00:00.000Z',
+    checked_at: '2026-12-18T16:05:00.000Z', // 2026-12-19 00:05 BJT
     engines: {
       grok: {
         status: 'ok',
         plan_source: 'pty_tui',
         plan_remaining_available: true,
         plan_type: 'SuperGrok Heavy',
-        plan_observed_at: '2026-12-18T16:00:00.000Z',
+        plan_observed_at: '2026-12-18T16:05:00.000Z',
         stale: false,
         windows: [{ id: 'weekly', window: 'weekly', remaining_percent: 99, used_percent: 1, semantics: 'used', reset_time: '2026-12-23T12:41:00.000Z', reset_passed: false }],
       },
     },
   }, 'all');
-  assert.match(superGrok.description, /\*\*🚀 SuperGrok Heavy\*\*\n🟩{10} \*\*99%\*\* · 周三 20:41 重置/u);
+  assert.match(superGrok.description, /\*\*🚀 SuperGrok Heavy\*\*\n🟩{10} \*\*99%\*\*\n周三 20:41 重置 · 还剩4天20小时/u);
 
   const unknownGrok = buildQuotaEmbed({
     checked_at: '2026-12-18T16:00:00.000Z',
@@ -2095,6 +2131,87 @@ test('quota mobile card renders structured bars, Beijing reset times, and grey s
   }, 'grok');
   assert.match(unknownGrok.description, /\*\*🚀 SuperGrok Heavy\*\*\n⚪ 已读取进度 1%（语义未确认，暂不换算余量）/);
   assert.doesNotMatch(unknownGrok.description, /\*\*0%\*\*|🟩|🟨|🟥/);
+});
+
+test('handleDiscordInteraction /quota resolves three live engines even under launchd-stripped PATH', async t => {
+  const { handleDiscordInteraction } = await import('../src/adapters/channel/discord-interactions.mjs');
+  const { collectQuota, resolveQuotaBins } = await import('../src/core/quota.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-launchd-quota-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const fakeHome = path.join(tmp, 'home');
+  const grokHome = path.join(fakeHome, '.grok');
+  const codexHome = path.join(fakeHome, '.codex');
+  const staleUltra = path.join(tmp, 'grok-stale.json');
+  fs.mkdirSync(path.join(fakeHome, '.local', 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(grokHome, 'bin'), { recursive: true });
+  fs.writeFileSync(staleUltra, JSON.stringify({
+    observed_at: '2026-12-15T16:47:14.000Z',
+    plan_type: 'ultra',
+    windows: [{ id: 'weekly', remaining_percent: 91.53, reset_time: '2026-12-16T12:41:51.829Z' }],
+  }));
+
+  fs.writeFileSync(path.join(fakeHome, '.local', 'bin', 'agy'), `#!/usr/bin/env node
+console.log(JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [
+  { name: 'Gemini Models', buckets: [{ id: 'gw', window: 'weekly', remaining_fraction: 0.057, reset_time: '2026-12-20T00:48:01Z' }] },
+  { name: 'Claude and GPT models', buckets: [{ id: 'cw', window: 'weekly', remaining_fraction: 0.226, reset_time: '2026-12-22T14:37:09Z' }] }
+] } } }));
+`, { mode: 0o755 });
+
+  fs.writeFileSync(path.join(fakeHome, '.local', 'bin', 'codex'), `#!/usr/bin/env node
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') console.log(JSON.stringify({ id: msg.id, result: {} }));
+  else if (msg.method === 'account/rateLimits/read') {
+    console.log(JSON.stringify({ id: msg.id, result: { rateLimits: { planType: 'pro', primary: { usedPercent: 16, windowDurationMins: 10080, resetsAt: 1797906952 } } } }));
+  }
+});
+`, { mode: 0o755 });
+
+  fs.writeFileSync(path.join(grokHome, 'bin', 'grok'), `#!/usr/bin/env node
+if (process.argv[2] === 'usage') { console.error("Run /usage inside grok instead."); process.exit(1); }
+process.stdout.write('❯ ');
+process.stdin.on('data', (c) => {
+  if (String(c).includes('/usage')) {
+    process.stdout.write('Weekly limit (SuperGrok Heavy)' + '░'.repeat(30) + '1%Resets: December 23, 20:41\\n');
+  }
+});
+setTimeout(() => process.exit(0), 3000);
+`, { mode: 0o755 });
+
+  const strippedEnv = { HOME: fakeHome, PATH: '/usr/bin:/bin' };
+  const liveCfg = {
+    users: { reader: { allowed_agents: ['*'] } },
+    agents: { g: { runtime: 'grok-cli', runtime_options: { bin: 'grok' } } },
+    quota: { cache_files: { grok: staleUltra } },
+  };
+  const restCalls = [];
+  const now = Date.parse('2026-12-18T16:08:00.000Z'); // 2026-12-19 00:08 BJT
+
+  await handleDiscordInteraction({
+    initConfig: liveCfg,
+    token: 'mock-tok',
+    interaction: { id: 'i-q', token: 't-q', application_id: 'app1', type: 2, user: { id: 'reader' }, channel_id: 'ch1', data: { name: 'quota' } },
+    rest: async (method, route, _tok, body) => { restCalls.push({ method, route, body }); return { ok: true }; },
+    collectQuotaFn: (opts) => collectQuota({
+      ...opts,
+      ...resolveQuotaBins(liveCfg, { env: strippedEnv, homeDir: fakeHome }),
+      codexHome,
+      grokHome,
+      now,
+    }),
+  });
+
+  assert.equal(restCalls.length, 2);
+  const embed = restCalls[1].body.embeds[0];
+  assert.equal(embed.title, '📊 AI 额度总览 · 00:08');
+  assert.match(embed.description, /\*\*💎 Gemini（AGY）\*\*\n🟥⬜{9} \*\*5\.7%\*\*\n明天 08:48 重置 · 还剩1天8小时/u);
+  assert.match(embed.description, /\*\*🟠 Claude & GPT（AGY）\*\*\n🟨🟨⬜{8} \*\*22\.6%\*\*\n周二 22:37 重置 · 还剩3天22小时/u);
+  assert.match(embed.description, /\*\*⚡ Codex Pro\*\*\n🟩{8}⬜⬜ \*\*84%\*\*\n周二 10:35 重置 · 还剩3天10小时/u);
+  assert.match(embed.description, /\*\*🚀 SuperGrok Heavy\*\*\n🟩{10} \*\*99%\*\*\n周三 20:41 重置 · 还剩4天20小时/u);
+  assert.doesNotMatch(embed.description, /Ultra|快照已过期/);
 });
 
 test('status card highlights abnormal/queued/offline members, toggles member expansion and hides technical IDs', async t => {

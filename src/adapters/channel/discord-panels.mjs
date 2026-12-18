@@ -504,21 +504,38 @@ function formatStaleNotice(observedAt, staleReason, resetPassed) {
 
 const finitePct = v => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v))) ? Number(v) : null;
 
+function formatCountdownZh(diffMs) {
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return '';
+  const totalMins = Math.floor(diffMs / 60_000);
+  if (totalMins < 1) return '还剩不足1分钟';
+  if (totalMins < 60) return `还剩${totalMins}分钟`;
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const mins = totalMins % 60;
+  if (days === 0) return `还剩${hours}小时${mins > 0 ? `${mins}分钟` : ''}`;
+  return `还剩${days}天${hours > 0 ? `${hours}小时` : ''}`;
+}
+
 function formatLiveBarLine(win, checkedMs, freshPcts) {
   const pct = finitePct(win.remaining_percent);
   freshPcts.push(pct);
-  const resetText = win.reset_time ? ` · ${formatResetZh(win.reset_time, checkedMs)} 重置` : '';
-  return `${renderQuotaBar(pct)} **${formatPct(pct)}**${resetText}`;
+  const lines = [`${renderQuotaBar(pct)} **${formatPct(pct)}**`];
+  if (win.reset_time) {
+    const resetMs = parseTimeMs(win.reset_time);
+    const countdown = Number.isFinite(resetMs) ? formatCountdownZh(resetMs - checkedMs) : '';
+    lines.push(`${formatResetZh(win.reset_time, checkedMs)} 重置${countdown ? ` · ${countdown}` : ''}`);
+  }
+  return lines.join('\n');
 }
 
 function formatFiveHourLine(win, checkedMs, { includePace = false } = {}) {
   if (!win) return '';
-  if (win.reset_passed) return '　5小时：已到重置时间，待重新采样';
+  if (win.reset_passed) return '5小时：已到重置时间，待重新采样';
   const pct = finitePct(win.remaining_percent);
   if (pct === null) return '';
-  const reset = win.reset_time ? `（${formatResetZh(win.reset_time, checkedMs, { short: true })} 重置）` : '';
+  const reset = win.reset_time ? ` · ${formatResetZh(win.reset_time, checkedMs, { short: true })} 重置` : '';
   const pace = includePace ? formatPaceZh(win) : '';
-  return `　5小时：${formatPct(pct)}${reset}${pace ? ` · ${pace.replace(/^节奏：/, '')}` : ''}`;
+  return `5小时：${formatPct(pct)}${reset}${pace ? ` · ${pace.replace(/^节奏：/, '')}` : ''}`;
 }
 
 function agyGroupHeading(name) {

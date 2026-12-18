@@ -697,14 +697,14 @@ export async function cmdQuota(flags) {
   }
   const timeoutMs = flags['timeout-ms'] !== undefined ? Number(flags['timeout-ms']) : undefined;
   let cfgQuota = {};
-  let quotaBins = {};
+  let cfg = {};
   const explicitCfg = flags.config;
   const candidateCfg = resolveConfigPath(explicitCfg);
   if (explicitCfg || fs.existsSync(candidateCfg)) {
-    const cfg = loadConfig(explicitCfg);
+    cfg = loadConfig(explicitCfg);
     cfgQuota = cfg.quota || {};
-    quotaBins = resolveQuotaBins(cfg);
   }
+  const quotaBins = resolveQuotaBins(cfg);
   const effectiveTimeout = timeoutMs ?? (cfgQuota.command_timeout_ms !== undefined ? Number(cfgQuota.command_timeout_ms) : undefined);
   let report;
   try {

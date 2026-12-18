@@ -80,6 +80,8 @@ Verify live status anytime with `agent-relay status` (or `agent-relay status --j
 
 ## 6. Optional: Headless Push Runtimes (`agy-cli` / `grok-cli` / `codex-exec` / `codex-queue`)
 
+Push agents run one batch at a time by default (`runtime_options.max_concurrency` defaults to `1`, range `1–16`). Set it to `2` to let a Discord thread run alongside a background request. Turns in the same thread always run serially, and peer and human messages get separate replies.
+
 For isolated background worker agents (running in sandboxed directories with no GUI window), set `"runtime"` in `~/.config/agent-relay/config.json` and configure `"runtime_options"`:
 - **`codex-exec`**: `{ "cwd": "/path/to/repo", "allowed_cwds": ["/path/to/workspace"], "sandbox": "read-only", "model": "<model>", "reasoning_effort": "high", "service_tier": "default", "skip_git_repo_check": true, "auto_reply": true, "timeout_ms": 600000 }`
   - Runs non-interactive `codex exec` via stdin + `-o <outputFile>` + `--json` event capture, automatically passes image attachments (`-i <path>`), supports `worktree`, `ephemeral`, `add_dirs`, `profile`, `enable_features`/`disable_features`, `output_schema`, `remote`, and per-thread `codex exec resume <thread_id> -` (`session_mode: "thread" | "single" | "none"`).

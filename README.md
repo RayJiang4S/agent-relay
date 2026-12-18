@@ -88,6 +88,8 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 | **L3 — Multi-Engine Workers & `quota`** | Headless `codex-exec`, `grok-cli`, `agy-cli`, and `codex-queue` push runtimes with daemon peer auto-reply, non-privilege-escalating per-request `send` overrides (`--model`, `--reasoning-effort`, `--service-tier`, `--cwd`, `--add-dir`, `--sandbox`, `--worktree`, `--ephemeral`), and `agent-relay quota [--json]`. | **Yes** (for async daemon peer dispatch) | [setup.md](skills/agent-relay/references/setup.md) §6–7 + [recipes.md](skills/agent-relay/references/recipes.md) (L3) |
 | **L4 — Physically Isolated Clones** | Sandboxed workers pinned to read-only projection directories (`cwd`, `allowed_cwds`, downgrade-only `sandbox`, `system_prompt_file`, `auto_reply: true`, `ephemeral`) for restricted guests without touching primary workspaces. | **Yes** | [recipes.md](skills/agent-relay/references/recipes.md) (L4) |
 
+Push agents run one batch at a time by default (`runtime_options.max_concurrency` defaults to `1`, range `1–16`). Set it to `2` to let a Discord thread run alongside a background request. Turns in the same thread always run serially, and peer and human messages get separate replies.
+
 ## CLI Reference
 
 - `agent-relay init [--empty] [--force] [--config <path>]` — Create config (`--empty` starts with zero sample agents/bindings)

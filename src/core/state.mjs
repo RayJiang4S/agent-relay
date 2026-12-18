@@ -7,6 +7,12 @@ import { recordDailyMetric } from './metrics.mjs';
 const MAX_LOG_BYTES = 200 * 1024;
 const KEEP_LOG_BYTES = 100 * 1024;
 
+function readQueue(file) {
+  return fs.readFileSync(file, 'utf8').split('\n').filter(line => line.trim()).map(line => {
+    try { return JSON.parse(line); } catch { return { content: line }; }
+  });
+}
+
 function assertSafeAgentId(agentId) {
   const id = String(agentId || '');
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id) || id.includes('..')) {
@@ -144,32 +150,100 @@ export class RelayStateStore {
 
   peekCount(agentId) {
     const qPath = this.queuePath(agentId);
-    if (!fs.existsSync(qPath)) return 0;
-    return fs.readFileSync(qPath, 'utf8').split('\n').filter((l) => l.trim().length > 0).length;
+    try {
+      return fs.readFileSync(qPath, 'utf8').split('\n').filter(l => l.trim()).length;
+    } catch (err) {
+      if (err.code === 'ENOENT') return 0;
+      throw err;
+    }
   }
 
   drain(agentId) {
+    return this._claimQueue(this.queuePath(agentId), [], items => items);
+  }
+
+  drainBatch(agentId, { busyKeys = new Set(), getThreadKey, getBatchKey, preferHuman = true } = {}) {
     const qPath = this.queuePath(agentId);
-    if (!fs.existsSync(qPath)) return [];
+    const empty = { items: [], threadKey: '', batchKey: '' };
+    const available = item => !busyKeys.has(getThreadKey(item));
+    // Renaming a busy-only queue would wake its own fs.watch listener indefinitely.
+    try {
+      if (!readQueue(qPath).some(available)) return empty;
+    } catch (err) {
+      if (err.code === 'ENOENT') return empty;
+      throw err;
+    }
+
+    return this._claimQueue(qPath, empty, items => {
+      const target = (preferHuman && items.find(it => it.source_type === 'human' && available(it)))
+        || items.find(available);
+      const batchKey = target ? getBatchKey(target) : '';
+      const claimed = [];
+      const remaining = [];
+      for (const item of items) {
+        (target && getBatchKey(item) === batchKey ? claimed : remaining).push(item);
+      }
+      // Writers may already have recreated qPath during the split.
+      if (remaining.length) {
+        fs.appendFileSync(qPath, remaining.map(it => JSON.stringify(it) + '\n').join(''), 'utf8');
+      }
+      return target ? { items: claimed, threadKey: getThreadKey(target), batchKey } : empty;
+    });
+  }
+
+  _claimQueue(qPath, empty, claim) {
     const drainingPath = `${qPath}.draining.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}`;
     try {
       fs.renameSync(qPath, drainingPath);
     } catch (err) {
-      if (err && err.code === 'ENOENT') return [];
+      if (err.code === 'ENOENT') return empty;
       throw err;
     }
+    let completed = false;
     try {
-      const raw = fs.readFileSync(drainingPath, 'utf8');
-      const lines = raw.split('\n').filter((l) => l.trim().length > 0);
-      return lines.map((line) => {
-        try {
-          return JSON.parse(line);
-        } catch {
-          return { content: line };
-        }
-      });
+      const result = claim(readQueue(drainingPath));
+      completed = true;
+      return result;
     } finally {
-      try { fs.unlinkSync(drainingPath); } catch {}
+      // Keep the snapshot for recovery if reading or re-appending failed.
+      if (completed) fs.unlinkSync(drainingPath);
+    }
+  }
+
+  updateListenerState(agentId, updaterFn) {
+    this.ensureDirs();
+    const lock = this.listenerPath(agentId) + '.lock';
+    const deadline = Date.now() + 5000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    let fd;
+    while (fd === undefined) {
+      try {
+        fd = fs.openSync(lock, 'wx', 0o600);
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+        try {
+          const stat = fs.statSync(lock);
+          const pid = Number.parseInt(fs.readFileSync(lock, 'utf8'), 10);
+          if (pid > 1 ? !isPidAlive(pid) : Date.now() - stat.mtimeMs > 1000) {
+            if (fs.statSync(lock).ino === stat.ino) fs.unlinkSync(lock);
+            continue;
+          }
+        } catch (e) {
+          if (e.code === 'ENOENT') continue;
+          throw e;
+        }
+        if (Date.now() >= deadline) throw new Error('timed out waiting for listener lock: ' + lock);
+        Atomics.wait(wait, 0, 0, 5);
+      }
+    }
+    try {
+      fs.writeFileSync(fd, String(process.pid));
+      const next = updaterFn(this.readListenerState(agentId) || {});
+      this.writeListenerState(agentId, next);
+      return next;
+    } finally {
+      fs.closeSync(fd);
+      fs.unlinkSync(lock);
     }
   }
 

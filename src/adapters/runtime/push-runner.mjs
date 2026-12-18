@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -556,6 +557,30 @@ function buildSystemPromptPrefix(agentCfg) {
   return parts.join('\n\n');
 }
 
+export function threadLockKey(item) {
+  return typeof item?.thread_id === 'string' && item.thread_id.trim()
+    ? `thread:${item.thread_id.trim()}`
+    : `channel:${String(item?.channel || 'default').trim() || 'default'}`;
+}
+
+// A shared thread serializes turns, but each reply must have exactly one origin.
+export function batchGroupKey(item) {
+  const origin = item?.source_type === 'agent' ? item?.sender?.id : item?.channel;
+  return `${threadLockKey(item)}\0${String(item?.source_type || 'unknown')}\0${String(origin || '')}`;
+}
+
+function concurrencyLimit(cfg) {
+  return Math.max(1, Math.min(16, Math.floor(Number(cfg?.runtime_options?.max_concurrency || 1)))) || 1;
+}
+
+function workerPids(cur, add, remove) {
+  const pids = new Set((cur.running_pids || [cur.running_pid]).filter(isPidAlive));
+  if (add) pids.add(add);
+  pids.delete(remove);
+  const running_pids = [...pids];
+  return { running_pids, running_pid: running_pids[0] || 0 };
+}
+
 function healthSummary(st) {
   if (!st || typeof st !== 'object') {
     return {
@@ -575,13 +600,15 @@ function healthSummary(st) {
 
 /**
  * Base class for headless push RuntimeAdapters (`agy-cli`, `grok-cli`, `codex-queue`, `codex-exec`).
- * Enforces per-agent serial execution via a cross-process lockfile, merges rapid bursts,
+ * Enforces per-thread serial execution via a cross-process lockfile, merges rapid bursts,
  * cleans up temp prompt files, and records structured health telemetry in `listeners/<id>.json`.
  */
 export class PushRuntimeAdapter extends RuntimeAdapter {
   constructor(name) {
     super(name, 'push');
-    this._activeWorkers = new Set();
+    this._activeThreadsByAgent = new Map();
+    this._activeWorkers = new Map();
+    this._debouncing = new Set();
     this._onReplyByAgent = new Map();
     this._onErrorByAgent = new Map();
   }
@@ -622,90 +649,104 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     if (typeof opts.onError === 'function') {
       this._onErrorByAgent.set(agentId, opts.onError);
     }
-    const effectiveOnReply = typeof opts.onReply === 'function' ? opts.onReply : this._onReplyByAgent.get(agentId);
-    const effectiveOnError = typeof opts.onError === 'function' ? opts.onError : this._onErrorByAgent.get(agentId);
-
+    const onReply = this._onReplyByAgent.get(agentId);
+    const onError = this._onErrorByAgent.get(agentId);
+    const key = threadLockKey(envelope);
+    let delivered;
     if (opts.awaitCompletion) {
-      await this._drainWithLock(agentId, agentCfg, store, {
-        debounceMs: 0,
-        throwOnError: true,
-        onReply: effectiveOnReply,
-        onError: effectiveOnError,
-      });
-      return {
-        delivered: 'executed',
-        status: this.getStatus(agentId, agentCfg, store),
-      };
+      while (store.peekCount(agentId) || this._activeThreadsByAgent.get(agentId)?.has(key)) {
+        const worker = this._startBatch(agentId, agentCfg, store, onReply, onError, true);
+        if (worker) {
+          await worker;
+        } else {
+          const running = this._activeWorkers.get(agentId);
+          if (!running?.size) break;
+          await Promise.race(running);
+        }
+      }
+      delivered = 'executed';
+    } else {
+      const started = this._scheduleWorkers(agentId, agentCfg, store, onReply, onError, key);
+      delivered = started ? 'dispatched' : 'queued';
     }
-
-    if (this._activeWorkers.has(agentId)) {
-      return {
-        delivered: 'queued',
-        status: this.getStatus(agentId, agentCfg, store),
-      };
-    }
-
-    this._launchBackgroundWorker(agentId, agentCfg, store, effectiveOnReply, effectiveOnError);
-    return {
-      delivered: 'dispatched',
-      status: this.getStatus(agentId, agentCfg, store),
-    };
+    return { delivered, status: this.getStatus(agentId, agentCfg, store) };
   }
 
-  triggerDrain(agentId, agentCfg, store, opts = {}) {
-    if (typeof opts.onReply === 'function') {
-      this._onReplyByAgent.set(agentId, opts.onReply);
-    }
-    if (typeof opts.onError === 'function') {
-      this._onErrorByAgent.set(agentId, opts.onError);
-    }
-    if (store.peekCount(agentId) === 0 || this._activeWorkers.has(agentId)) {
-      return false;
-    }
-    this._launchBackgroundWorker(
-      agentId,
-      agentCfg,
-      store,
-      typeof opts.onReply === 'function' ? opts.onReply : this._onReplyByAgent.get(agentId),
-      typeof opts.onError === 'function' ? opts.onError : this._onErrorByAgent.get(agentId)
-    );
-    return true;
+  triggerDrain(agentId, agentCfg, store, { onReply, onError } = {}) {
+    if (typeof onReply === 'function') this._onReplyByAgent.set(agentId, onReply);
+    if (typeof onError === 'function') this._onErrorByAgent.set(agentId, onError);
+    return this._scheduleWorkers(agentId, agentCfg, store,
+      this._onReplyByAgent.get(agentId), this._onErrorByAgent.get(agentId));
   }
 
-  _launchBackgroundWorker(agentId, agentCfg, store, onReply, onError) {
-    if (this._activeWorkers.has(agentId)) return;
-    this._activeWorkers.add(agentId);
+  _scheduleWorkers(agentId, agentCfg, store, onReply, onError, requestedKey = '', immediate = false) {
+    const active = this._activeThreadsByAgent.get(agentId);
+    if (this._debouncing.has(agentId) || !store.peekCount(agentId)) return false;
     const debounceMs = Number(agentCfg?.runtime_options?.debounce_ms ?? 250);
-    this._drainWithLock(agentId, agentCfg, store, {
-      debounceMs,
-      throwOnError: false,
-      onReply: typeof onReply === 'function' ? onReply : this._onReplyByAgent.get(agentId),
-      onError: typeof onError === 'function' ? onError : this._onErrorByAgent.get(agentId),
-    })
-      .catch((err) => {
+    if (!immediate && !active?.size && debounceMs > 0) {
+      this._debouncing.add(agentId);
+      setTimeout(() => {
+        this._debouncing.delete(agentId);
+        this._resumeQueue(agentId, agentCfg, store);
+      }, debounceMs);
+      return true;
+    }
+    const busy = active?.has(requestedKey);
+    let started = false;
+    while (this._startBatch(agentId, agentCfg, store, onReply, onError, false)) {
+      started = true;
+    }
+    return started && !busy && (!requestedKey || this._activeThreadsByAgent.get(agentId)?.has(requestedKey));
+  }
+
+  _resumeQueue(agentId, agentCfg, store) {
+    try {
+      this._scheduleWorkers(agentId, agentCfg, store,
+        this._onReplyByAgent.get(agentId), this._onErrorByAgent.get(agentId), '', true);
+    } catch (err) {
+      store.log(`PUSH_WORKER_ERR agent=${agentId} runtime=${this.name} ${err?.message || err}`);
+    }
+  }
+
+  _startBatch(agentId, agentCfg, store, onReply, onError, sync) {
+    const active = this._activeThreadsByAgent.get(agentId) || new Set();
+    const limit = concurrencyLimit(agentCfg);
+    if (active.size >= limit || !store.peekCount(agentId)) return null;
+    const { items, threadKey } = store.drainBatch(agentId, {
+      busyKeys: active, getThreadKey: threadLockKey, getBatchKey: batchGroupKey, preferHuman: true,
+    });
+    if (!items.length) return null;
+    active.add(threadKey);
+    this._activeThreadsByAgent.set(agentId, active);
+    const workers = this._activeWorkers.get(agentId) || new Set();
+    this._activeWorkers.set(agentId, workers);
+    const lockScope = limit > 1 ? threadKey : '';
+    const worker = this._runBatch(agentId, agentCfg, store, items, lockScope, sync, onReply, onError)
+      .catch(err => {
+        if (sync) throw err;
         store.log(`PUSH_WORKER_ERR agent=${agentId} runtime=${this.name} ${err?.message || err}`);
       })
       .finally(() => {
-        this._activeWorkers.delete(agentId);
-        if (store.peekCount(agentId) > 0) {
-          setImmediate(() =>
-            this._launchBackgroundWorker(
-              agentId,
-              agentCfg,
-              store,
-              this._onReplyByAgent.get(agentId),
-              this._onErrorByAgent.get(agentId)
-            )
-          );
+        active.delete(threadKey);
+        workers.delete(worker);
+        if (!active.size) {
+          this._activeThreadsByAgent.delete(agentId);
+          this._activeWorkers.delete(agentId);
+        }
+        if (!sync && store.peekCount(agentId)) {
+          setImmediate(() => this._resumeQueue(agentId, agentCfg, store));
         }
       });
+    workers.add(worker);
+    return worker;
   }
 
-  async _acquireRunLock(agentId, store, { timeoutMs = 120_000, staleMs = 360_000 } = {}) {
+  async _acquireRunLock(agentId, store, { lockScope = '', timeoutMs = 120_000, staleMs = 360_000 } = {}) {
     store.ensureDirs();
     // Reuse listenerPath validation so unsafe agentId is rejected cleanly
     const stateFile = store.listenerPath(agentId);
-    const lockPath = `${path.dirname(stateFile)}/${path.basename(stateFile, '.json')}.run.lock`;
+    const suffix = lockScope ? '.t-' + crypto.createHash('sha1').update(lockScope).digest('hex').slice(0, 10) : '';
+    const lockPath = `${path.dirname(stateFile)}/${path.basename(stateFile, '.json')}${suffix}.run.lock`;
     const deadline = Date.now() + timeoutMs;
 
     while (true) {
@@ -728,7 +769,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
         try {
           const stat = fs.statSync(lockPath);
           const ownerPid = Number.parseInt(fs.readFileSync(lockPath, 'utf8').trim(), 10);
-          if ((Number.isInteger(ownerPid) && ownerPid > 1 && !isPidAlive(ownerPid)) || Date.now() - stat.mtimeMs > staleMs) {
+          if (ownerPid > 1 ? !isPidAlive(ownerPid) : Date.now() - stat.mtimeMs > staleMs) {
             stale = true;
           }
         } catch (statErr) {
@@ -746,213 +787,193 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     }
   }
 
-  async _drainWithLock(agentId, agentCfg, store, { debounceMs = 0, throwOnError = false, onReply = null, onError = null } = {}) {
-    const release = await this._acquireRunLock(agentId, store);
-    let firstRound = true;
+  async _runBatch(agentId, agentCfg, store, items, lockScope, throwOnError, onReply, onError) {
+    let release;
     try {
-      while (store.peekCount(agentId) > 0) {
-        if (firstRound && debounceMs > 0) {
-          await sleep(debounceMs);
-        }
-        firstRound = false;
-        const items = store.drain(agentId);
-        if (items.length === 0) break;
+      release = await this._acquireRunLock(agentId, store, { lockScope });
+    } catch (err) {
+      for (const item of items) store.enqueue(agentId, item);
+      throw err;
+    }
+    try {
+      let workerPid;
+      const batchText = formatInboundBatch(items);
+      const sysPrefix = buildSystemPromptPrefix(agentCfg);
+      const autoReplyPrefix = agentCfg?.runtime_options?.auto_reply === true ? AUTO_REPLY_DIRECTIVE : '';
+      const prompt = [sysPrefix, autoReplyPrefix, batchText].filter(Boolean).join('\n\n');
+      const startedAt = Date.now();
+      const prev = store.readListenerState(agentId) || {};
+      const lastThreadId = latestThreadId(items);
+      const effectiveOnError = typeof onError === 'function' ? onError : this._onErrorByAgent.get(agentId);
+      let spec = null;
+      let recordedResult = false;
 
-        const batchText = formatInboundBatch(items);
-        const sysPrefix = buildSystemPromptPrefix(agentCfg);
-        const autoReplyPrefix = agentCfg?.runtime_options?.auto_reply === true ? AUTO_REPLY_DIRECTIVE : '';
-        const prompt = [sysPrefix, autoReplyPrefix, batchText].filter(Boolean).join('\n\n');
-        const startedAt = Date.now();
-        const prev = store.readListenerState(agentId) || {};
-        const lastThreadId = latestThreadId(items);
-        const effectiveOnError = typeof onError === 'function' ? onError : this._onErrorByAgent.get(agentId);
-        let spec = null;
-        let recordedResult = false;
+      try {
+        spec = await this.buildCommand({ agentId, agentCfg, prompt, items, store, prevState: prev });
+        const timeoutMs = Number(spec.timeoutMs ?? agentCfg?.runtime_options?.timeout_ms ?? 300_000);
+        const res = await this._execCommand(spec, {
+          timeoutMs,
+          onSpawn: (pid) => {
+            workerPid = pid;
+            store.updateListenerState(agentId, cur => ({
+              ...cur,
+              mode: 'push',
+              runtime: this.name,
+              ...workerPids(cur, pid),
+              started_at: startedAt,
+              updated_at: Date.now(),
+            }));
+          },
+        });
 
-        try {
-          spec = await this.buildCommand({ agentId, agentCfg, prompt, items, store, prevState: prev });
-          const timeoutMs = Number(spec.timeoutMs ?? agentCfg?.runtime_options?.timeout_ms ?? 300_000);
-          const res = await this._execCommand(spec, {
-            timeoutMs,
-            onSpawn: (pid) => {
-              store.writeListenerState(agentId, {
-                ...prev,
-                mode: 'push',
-                runtime: this.name,
-                running_pid: pid,
-                started_at: startedAt,
-                updated_at: Date.now(),
-              });
-            },
-          });
-
-          const finishedAt = Date.now();
-          const durationMs = finishedAt - startedAt;
-          const outputFormat = spec.outputFormat || agentCfg?.runtime_options?.output_format;
-          const parsed = extractPushResult(res.stdout, outputFormat, spec.outputFile);
-          const ok = res.code === 0 && !res.timedOut && !parsed.error;
-          const errMsg = ok
-            ? ''
-            : res.timedOut
-              ? `timeout(${timeoutMs}ms)`
-              : parsed.error
-                ? parsed.error.slice(0, 200)
-                : summarizeProcessError(res.stderr, res.stdout, res.code);
-          const isEphemeral = spec.ephemeral === true;
-          const nextSessionId = isEphemeral
-            ? (prev.session_id || '')
-            : ok
-              ? (parsed.sessionId || prev.session_id || '')
-              : (prev.session_id || '');
-          const nextSessionCwd = isEphemeral
-            ? (prev.session_cwd || '')
-            : ok && spec.sessionMeta?.cwd
-              ? spec.sessionMeta.cwd
-              : (prev.session_cwd || '');
-          let nextThreadSessions = prev.thread_sessions && typeof prev.thread_sessions === 'object' ? { ...prev.thread_sessions } : undefined;
-          if (ok && !isEphemeral && parsed.sessionId && lastThreadId) {
-            nextThreadSessions = { ...(nextThreadSessions || {}) };
-            nextThreadSessions[lastThreadId] = {
-              session_id: parsed.sessionId,
-              ...(spec.sessionMeta && typeof spec.sessionMeta === 'object' ? spec.sessionMeta : {}),
-              updated_at: finishedAt,
-            };
-            const entries = Object.entries(nextThreadSessions);
-            if (entries.length > 50) {
-              entries.sort((a, b) => Number(a[1]?.updated_at || 0) - Number(b[1]?.updated_at || 0));
-              for (let k = 0; k < entries.length - 50; k++) {
-                delete nextThreadSessions[entries[k][0]];
-              }
-            }
-          }
-
-          store.writeListenerState(agentId, {
-            ...prev,
+        const finishedAt = Date.now();
+        const durationMs = finishedAt - startedAt;
+        const outputFormat = spec.outputFormat || agentCfg?.runtime_options?.output_format;
+        const parsed = extractPushResult(res.stdout, outputFormat, spec.outputFile);
+        const ok = res.code === 0 && !res.timedOut && !parsed.error;
+        const errMsg = ok
+          ? ''
+          : res.timedOut
+            ? `timeout(${timeoutMs}ms)`
+            : parsed.error
+              ? parsed.error.slice(0, 200)
+              : summarizeProcessError(res.stderr, res.stdout, res.code);
+        const isEphemeral = spec.ephemeral === true;
+        const next = store.updateListenerState(agentId, cur => {
+          const state = {
+            ...cur,
             mode: 'push',
             runtime: this.name,
-            running_pid: 0,
+            ...workerPids(cur, null, workerPid),
             last_run_at: finishedAt,
             last_duration_ms: durationMs,
             last_exit_code: Number.isInteger(res.code) ? res.code : 1,
-            runs_total: Number(prev.runs_total || 0) + 1,
-            consecutive_failures: ok ? 0 : Number(prev.consecutive_failures || 0) + 1,
+            runs_total: Number(cur.runs_total || 0) + 1,
+            consecutive_failures: ok ? 0 : Number(cur.consecutive_failures || 0) + 1,
             last_error: errMsg,
-            ...(nextSessionId ? { session_id: nextSessionId } : {}),
-            ...(nextSessionCwd ? { session_cwd: nextSessionCwd } : {}),
-            ...(nextThreadSessions ? { thread_sessions: nextThreadSessions } : {}),
             updated_at: finishedAt,
-          });
-          recordedResult = true;
+          };
+          if (!ok || isEphemeral) return state;
+          if (parsed.sessionId) state.session_id = parsed.sessionId;
+          if (spec.sessionMeta?.cwd) state.session_cwd = spec.sessionMeta.cwd;
+          if (parsed.sessionId && lastThreadId) {
+            const sessions = { ...cur.thread_sessions, [lastThreadId]: {
+              session_id: parsed.sessionId, ...spec.sessionMeta, updated_at: finishedAt,
+            } };
+            state.thread_sessions = Object.fromEntries(Object.entries(sessions)
+              .sort((a, b) => (a[1]?.updated_at || 0) - (b[1]?.updated_at || 0)).slice(-50));
+          }
+          return state;
+        });
+        recordedResult = true;
 
-          if (ok) {
-            store.recordMetric?.('push_ok', 1, { agent: agentId });
-            store.log(`PUSH_OK agent=${agentId} runtime=${this.name} items=${items.length} dur=${durationMs}ms`);
-            const effectiveOnReply = typeof onReply === 'function' ? onReply : this._onReplyByAgent.get(agentId);
-            if (
-              agentCfg?.runtime_options?.auto_reply === true &&
-              parsed.replyText &&
-              parsed.replyText !== 'NO_REPLY' &&
-              typeof effectiveOnReply === 'function'
-            ) {
-              try {
-                await effectiveOnReply({
-                  agentId,
-                  agentCfg,
-                  items,
-                  replyText: parsed.replyText,
-                  sessionId: parsed.sessionId || nextSessionId,
-                  store,
-                });
-              } catch (replyErr) {
-                store.log(`PUSH_AUTOREPLY_ERR agent=${agentId} ${replyErr?.message || replyErr}`);
-              }
-            }
-          } else {
-            store.recordMetric?.('push_err', 1, { agent: agentId });
-            if (res.timedOut) store.recordMetric?.('push_timeout', 1, { agent: agentId });
-            const diagnostics = await buildPushDiagnostics({
-              durationMs,
-              timedOut: Boolean(res.timedOut),
-              code: Number.isInteger(res.code) ? res.code : 1,
-              parsed,
-              stderr: res.stderr,
-              cwd: spec.cwd || agentCfg?.runtime_options?.cwd || '',
-              primaryError: errMsg,
-            });
-            store.log(
-              `PUSH_ERROR agent=${agentId} runtime=${this.name} code=${res.code} dur=${durationMs}ms err=${errMsg}${
-                diagnostics ? ` diag=${diagnostics.replace(/\s+/g, ' ').slice(0, 240)}` : ''
-              }`
-            );
-            if (agentCfg?.runtime_options?.auto_reply === true && typeof effectiveOnError === 'function') {
-              try {
-                await effectiveOnError({
-                  agentId,
-                  agentCfg,
-                  items,
-                  error: errMsg,
-                  diagnostics,
-                  durationMs,
-                  sessionId: parsed.sessionId || '',
-                  code: Number.isInteger(res.code) ? res.code : 1,
-                  timedOut: Boolean(res.timedOut),
-                  store,
-                });
-              } catch (errCbErr) {
-                store.log(`PUSH_AUTOERROR_ERR agent=${agentId} ${errCbErr?.message || errCbErr}`);
-              }
-            }
-            if (throwOnError) {
-              throw new Error(`${this.name} failed (${errMsg})${diagnostics ? `\n${diagnostics}` : ''}`);
+        if (ok) {
+          store.recordMetric?.('push_ok', 1, { agent: agentId });
+          store.log(`PUSH_OK agent=${agentId} runtime=${this.name} items=${items.length} dur=${durationMs}ms`);
+          const effectiveOnReply = typeof onReply === 'function' ? onReply : this._onReplyByAgent.get(agentId);
+          if (
+            agentCfg?.runtime_options?.auto_reply === true &&
+            parsed.replyText &&
+            parsed.replyText !== 'NO_REPLY' &&
+            typeof effectiveOnReply === 'function'
+          ) {
+            try {
+              await effectiveOnReply({
+                agentId,
+                agentCfg,
+                items,
+                replyText: parsed.replyText,
+                sessionId: parsed.sessionId || (lastThreadId
+                  ? next.thread_sessions?.[lastThreadId]?.session_id
+                  : next.session_id) || '',
+                store,
+              });
+            } catch (replyErr) {
+              store.log(`PUSH_AUTOREPLY_ERR agent=${agentId} ${replyErr?.message || replyErr}`);
             }
           }
-        } catch (err) {
-          if (!recordedResult) {
-            const finishedAt = Date.now();
-            const durationMs = finishedAt - startedAt;
-            const curPrev = store.readListenerState(agentId) || prev;
-            const errMsg = String(err?.message || err).slice(0, 200);
-            store.writeListenerState(agentId, {
-              ...curPrev,
-              mode: 'push',
-              runtime: this.name,
-              running_pid: 0,
-              last_run_at: finishedAt,
-              last_duration_ms: durationMs,
-              last_exit_code: 1,
-              runs_total: Number(curPrev.runs_total || 0) + 1,
-              consecutive_failures: Number(curPrev.consecutive_failures || 0) + 1,
-              last_error: errMsg,
-              ...(curPrev.session_id ? { session_id: curPrev.session_id } : {}),
-              ...(curPrev.thread_sessions ? { thread_sessions: curPrev.thread_sessions } : {}),
-              updated_at: finishedAt,
-            });
-            store.recordMetric?.('push_err', 1, { agent: agentId });
-            store.log(`PUSH_ERROR agent=${agentId} runtime=${this.name} ${err?.message || err}`);
-            if (agentCfg?.runtime_options?.auto_reply === true && typeof effectiveOnError === 'function') {
-              try {
-                await effectiveOnError({
-                  agentId,
-                  agentCfg,
-                  items,
-                  error: errMsg,
-                  diagnostics: `elapsed=${Math.max(0, durationMs)}ms`,
-                  durationMs,
-                  sessionId: '',
-                  code: 1,
-                  timedOut: false,
-                  store,
-                });
-              } catch (errCbErr) {
-                store.log(`PUSH_AUTOERROR_ERR agent=${agentId} ${errCbErr?.message || errCbErr}`);
-              }
+        } else {
+          store.recordMetric?.('push_err', 1, { agent: agentId });
+          if (res.timedOut) store.recordMetric?.('push_timeout', 1, { agent: agentId });
+          const diagnostics = await buildPushDiagnostics({
+            durationMs,
+            timedOut: Boolean(res.timedOut),
+            code: Number.isInteger(res.code) ? res.code : 1,
+            parsed,
+            stderr: res.stderr,
+            cwd: spec.cwd || agentCfg?.runtime_options?.cwd || '',
+            primaryError: errMsg,
+          });
+          store.log(
+            `PUSH_ERROR agent=${agentId} runtime=${this.name} code=${res.code} dur=${durationMs}ms err=${errMsg}${
+              diagnostics ? ` diag=${diagnostics.replace(/\s+/g, ' ').slice(0, 240)}` : ''
+            }`
+          );
+          if (agentCfg?.runtime_options?.auto_reply === true && typeof effectiveOnError === 'function') {
+            try {
+              await effectiveOnError({
+                agentId,
+                agentCfg,
+                items,
+                error: errMsg,
+                diagnostics,
+                durationMs,
+                sessionId: parsed.sessionId || '',
+                code: Number.isInteger(res.code) ? res.code : 1,
+                timedOut: Boolean(res.timedOut),
+                store,
+              });
+            } catch (errCbErr) {
+              store.log(`PUSH_AUTOERROR_ERR agent=${agentId} ${errCbErr?.message || errCbErr}`);
             }
           }
-          if (throwOnError) throw err;
-        } finally {
-          if (spec && typeof spec.cleanup === 'function') {
-            try { spec.cleanup(); } catch {}
+          if (throwOnError) {
+            throw new Error(`${this.name} failed (${errMsg})${diagnostics ? `\n${diagnostics}` : ''}`);
           }
+        }
+      } catch (err) {
+        if (!recordedResult) {
+          const finishedAt = Date.now();
+          const durationMs = finishedAt - startedAt;
+          const errMsg = String(err?.message || err).slice(0, 200);
+          store.updateListenerState(agentId, cur => ({
+            ...cur,
+            mode: 'push',
+            runtime: this.name,
+            ...workerPids(cur, null, workerPid),
+            last_run_at: finishedAt,
+            last_duration_ms: durationMs,
+            last_exit_code: 1,
+            runs_total: Number(cur.runs_total || 0) + 1,
+            consecutive_failures: Number(cur.consecutive_failures || 0) + 1,
+            last_error: errMsg,
+            updated_at: finishedAt,
+          }));
+          store.recordMetric?.('push_err', 1, { agent: agentId });
+          store.log(`PUSH_ERROR agent=${agentId} runtime=${this.name} ${err?.message || err}`);
+          if (agentCfg?.runtime_options?.auto_reply === true && typeof effectiveOnError === 'function') {
+            try {
+              await effectiveOnError({
+                agentId,
+                agentCfg,
+                items,
+                error: errMsg,
+                diagnostics: `elapsed=${Math.max(0, durationMs)}ms`,
+                durationMs,
+                sessionId: '',
+                code: 1,
+                timedOut: false,
+                store,
+              });
+            } catch (errCbErr) {
+              store.log(`PUSH_AUTOERROR_ERR agent=${agentId} ${errCbErr?.message || errCbErr}`);
+            }
+          }
+        }
+        if (throwOnError) throw err;
+      } finally {
+        if (spec && typeof spec.cleanup === 'function') {
+          try { spec.cleanup(); } catch {}
         }
       }
     } finally {

@@ -23,7 +23,7 @@ import {
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import { createChannelAdapter, hasChannelAdapter, listChannelAdapters } from '../src/adapters/channel/registry.mjs';
 import { getRuntimeAdapter, listRuntimeAdapters } from '../src/adapters/runtime/registry.mjs';
-import { extractPushResult } from '../src/adapters/runtime/push-runner.mjs';
+import { extractPushResult, PushRuntimeAdapter, threadLockKey, batchGroupKey } from '../src/adapters/runtime/push-runner.mjs';
 import {
   computeDiscordWaveform,
   probeDurationSeconds,
@@ -416,6 +416,121 @@ fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: process.
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+function pushFixture(t, max_concurrency) {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-isolation-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const store = new RelayStateStore({ stateDir, attachmentDir: path.join(stateDir, 'files'), quietStdout: true });
+  const cfg = { runtime_options: { max_concurrency, debounce_ms: 0, auto_reply: true } };
+  const adapter = new PushRuntimeAdapter('test-push');
+  const message = (thread_id, content, peer = false) => createEnvelope({
+    target: 'worker', thread_id, content,
+    channel: peer ? 'peer:caller->worker' : thread_id,
+    source_type: peer ? 'agent' : 'human',
+    kind: peer ? 'request' : 'message',
+    sender: { id: peer ? 'caller' : 'user' },
+  });
+  const runs = [];
+  adapter.buildCommand = async ({ items, prevState }) => {
+    runs.push(items);
+    return { turn: items[0].content, prevState };
+  };
+  return { adapter, store, cfg, message, runs };
+}
+
+test('push isolates peer and Discord batches and routes each reply to its own origin at concurrency 1', async t => {
+  const { adapter, store, cfg, message, runs } = pushFixture(t, 1);
+  const peer = message('rel_peer_1', 'background', true);
+  const human = message('discord:thread:9901', 'live');
+  const replies = [];
+  adapter._execCommand = async ({ turn }) => ({ code: 0, stdout: 'reply-' + turn });
+  store.enqueue('worker', peer);
+  await adapter.deliver('worker', cfg, human, store, {
+    awaitCompletion: true,
+    onReply: ({ items, replyText }) => replies.push([items[0].channel, items[0].sender.id, replyText]),
+  });
+  assert.deepEqual(runs, [[human], [peer]]);
+  assert.deepEqual(replies, [[human.channel, 'user', 'reply-live'], [peer.channel, 'caller', 'reply-background']]);
+  assert.equal(store.peekCount('worker'), 0);
+
+  // Even a peer explicitly targeting the Discord thread has its own reply origin.
+  const shared = message(human.thread_id, 'shared', true);
+  const keys = { getThreadKey: threadLockKey, getBatchKey: batchGroupKey };
+  store.enqueue('worker', shared);
+  store.enqueue('worker', human);
+  store.enqueue('worker', human);
+  const queue = store.queuePath('worker');
+  const before = fs.statSync(queue);
+  assert.deepEqual(store.drainBatch('worker', { ...keys, busyKeys: new Set([threadLockKey(human)]) }).items, []);
+  assert.equal(fs.statSync(queue).ino, before.ino);
+  assert.equal(fs.statSync(queue).mtimeMs, before.mtimeMs);
+  // Simulate a writer recreating the queue between the rename and the append.
+  const arrival = message('rel_new', 'arrived during claim', true);
+  let appended = false;
+  const batch = store.drainBatch('worker', {
+    ...keys,
+    getBatchKey(item) {
+      if (!appended) {
+        store.enqueue('worker', arrival);
+        appended = true;
+      }
+      return batchGroupKey(item);
+    },
+  });
+  assert.deepEqual(batch.items, [human, human]);
+  assert.deepEqual(store.drain('worker'), [arrival, shared]);
+});
+
+test('push runs distinct threads concurrently but serializes Discord follow-ups at concurrency 2', async t => {
+  const { adapter, store, cfg, message, runs } = pushFixture(t, 2);
+  const bg = message('rel_bg_1', 'slow', true);
+  const first = message('discord:thread:9902', 'first');
+  const second = message(first.thread_id, 'second');
+  const slow = Promise.withResolvers();
+  const live = Promise.withResolvers();
+  const events = [];
+  let active = 0;
+  let peakActive = 0;
+  let resumed;
+  adapter._execCommand = async ({ turn, prevState }, { onSpawn }) => {
+    events.push('start-' + turn);
+    peakActive = Math.max(peakActive, ++active);
+    onSpawn(turn === 'slow' ? process.pid : process.ppid);
+    if (turn === 'slow') await slow.promise;
+    if (turn === 'first') await live.promise;
+    if (turn === 'second') resumed = prevState.thread_sessions?.[first.thread_id]?.session_id;
+    events.push('end-' + turn);
+    active--;
+    return { code: 0, stdout: JSON.stringify({ session_id: turn, result: turn }) };
+  };
+  const deliver = item => adapter.deliver('worker', cfg, item, store);
+  const state = () => store.readListenerState('worker');
+  try {
+    assert.equal((await deliver(bg)).delivered, 'dispatched');
+    await pollUntil(() => active === 1);
+    assert.equal((await deliver(first)).delivered, 'dispatched');
+    await pollUntil(() => active === 2);
+    assert.deepEqual(state().running_pids, [process.pid, process.ppid]);
+    assert.equal((await deliver(second)).delivered, 'queued');
+    assert.equal(adapter.triggerDrain('worker', cfg, store), false);
+    live.resolve();
+    await pollUntil(() => state().runs_total === 2);
+    assert.equal(state().running_pid, process.pid);
+    assert.equal(resumed, 'first');
+  } finally {
+    live.resolve();
+    slow.resolve();
+  }
+  await pollUntil(() => state()?.runs_total === 3);
+  assert.equal(peakActive, 2);
+  assert.deepEqual(events, ['start-slow', 'start-first', 'end-first', 'start-second', 'end-second', 'end-slow']);
+  assert.deepEqual(runs, [[bg], [first], [second]]);
+  assert.equal(state().thread_sessions[bg.thread_id].session_id, 'slow');
+  assert.equal(state().thread_sessions[first.thread_id].session_id, 'second');
+  assert.deepEqual(state().running_pids, []);
+  assert.equal(state().running_pid, 0);
+  assert.equal(store.peekCount('worker'), 0);
 });
 
 test('PushRuntimeAdapter serializes concurrent deliveries without overlap, tracks failures/recovery, and is skipped by Watchdog', async () => {

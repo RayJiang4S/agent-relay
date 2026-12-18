@@ -639,7 +639,15 @@ export class RelayStateStore {
       cur.status === 'running' || cur.status === 'queued' ? null : { status: 'queued' });
   }
 
-  async switchCloneRuntime(cloneId, { toRuntime, mode = 'summary', handoffPath = '' }) {
+  async switchCloneRuntime(cloneId, {
+    toRuntime,
+    mode = 'summary',
+    handoffPath = '',
+    model = undefined,
+    reasoningEffort = undefined,
+    managedHandoff = false,
+    preserveSourceSession = false,
+  }) {
     if (!['summary', 'fresh'].includes(mode)) throw new Error('invalid_switch_mode:' + mode);
     if (!toRuntime?.trim()) throw new Error('missing_runtime_agent');
     return this._updateDynamicBindings(({ bindings }) => {
@@ -659,16 +667,149 @@ export class RelayStateStore {
           if (fs.existsSync(candidate)) handoff = candidate;
         }
       }
-      const next = {
-        ...old, runtime_agent: toRuntime, agent: toRuntime,
-        handoff_path: handoff, pending_handoff: Boolean(handoff),
-        last_error: '', status: old.status === 'failed' ? 'waiting' : old.status,
+      if (old.handoff_managed && old.handoff_path && old.handoff_path !== handoff) {
+        this.cleanupManagedHandoff(old.handoff_path);
+      }
+      const next = normalizeClone({
+        ...old,
+        runtime_agent: toRuntime,
+        agent: toRuntime,
+        model: model !== undefined ? String(model).trim() : '',
+        reasoning_effort: reasoningEffort !== undefined ? String(reasoningEffort).trim() : '',
+        handoff_path: handoff,
+        pending_handoff: Boolean(handoff),
+        handoff_managed: Boolean(managedHandoff && handoff),
+        handoff_source_runtime: preserveSourceSession ? old.runtime_agent : '',
+        handoff_source_model: preserveSourceSession ? (old.model || '') : '',
+        handoff_source_effort: preserveSourceSession ? (old.reasoning_effort || '') : '',
+        pending_switch: null,
+        last_error: '',
+        status: old.status === 'failed' ? 'waiting' : old.status,
         updated_at: Date.now(),
-      };
-      this._pruneClone(old);
+      });
+      if (!preserveSourceSession) this._pruneClone(old);
       this._pruneClone(next);
       bindings[bindings.indexOf(old)] = next;
       return { ...next, previous_runtime: old.runtime_agent, switch_mode: mode };
+    });
+  }
+
+  managedHandoffsDir() {
+    return path.join(this.stateDir, 'handoffs');
+  }
+
+  isManagedHandoffPath(filePath) {
+    const raw = String(filePath || '').trim();
+    if (!raw) return false;
+    const canon = (p) => {
+      const resolved = path.resolve(expandPath(p));
+      try { return fs.realpathSync(resolved); } catch {}
+      try { return path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved)); } catch {}
+      return resolved;
+    };
+    const dir = canon(this.managedHandoffsDir());
+    const target = canon(raw);
+    return target.startsWith(dir + path.sep);
+  }
+
+  cleanupManagedHandoff(filePath) {
+    if (!this.isManagedHandoffPath(filePath)) return false;
+    try {
+      fs.unlinkSync(path.resolve(expandPath(String(filePath).trim())));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async updateClonePreferences(cloneId, { model, reasoning_effort, clearPending = true } = {}) {
+    if (!cloneId) throw new Error('missing_clone_id');
+    return this._updateDynamicBindings(({ bindings }) => {
+      const old = bindings.find(c => c.clone_id === cloneId);
+      if (!old) throw new Error('unknown_clone:' + cloneId);
+      if (old.status === 'archived') throw new Error('clone_archived:' + cloneId);
+      const next = normalizeClone({
+        ...old,
+        ...(model !== undefined ? { model: String(model).trim() } : {}),
+        ...(reasoning_effort !== undefined ? { reasoning_effort: String(reasoning_effort).trim() } : {}),
+        ...(clearPending ? { pending_switch: null } : {}),
+        updated_at: Date.now(),
+      });
+      bindings[bindings.indexOf(old)] = next;
+      return next;
+    });
+  }
+
+  async setPendingCloneSwitch(cloneId, pendingSwitch) {
+    if (!cloneId) throw new Error('missing_clone_id');
+    return this._updateDynamicBindings(({ bindings }) => {
+      const old = bindings.find(c => c.clone_id === cloneId);
+      if (!old) throw new Error('unknown_clone:' + cloneId);
+      if (old.status === 'archived') throw new Error('clone_archived:' + cloneId);
+      const next = normalizeClone({
+        ...old,
+        pending_switch: pendingSwitch && typeof pendingSwitch === 'object' ? { ...pendingSwitch } : null,
+        updated_at: Date.now(),
+      });
+      bindings[bindings.indexOf(old)] = next;
+      return next;
+    });
+  }
+
+  async restoreCloneFromFailedHandoff(cloneId) {
+    if (!cloneId) throw new Error('missing_clone_id');
+    return this._updateDynamicBindings(({ bindings }) => {
+      const old = bindings.find(c => c.clone_id === cloneId);
+      if (!old) throw new Error('unknown_clone:' + cloneId);
+      if (old.status === 'archived') throw new Error('clone_archived:' + cloneId);
+      if (old.status === 'running') throw new Error('clone_busy:' + cloneId);
+      if (!old.handoff_source_runtime) throw new Error('no_recoverable_handoff:' + cloneId);
+      if (old.handoff_managed && old.handoff_path) {
+        this.cleanupManagedHandoff(old.handoff_path);
+      }
+      this._pruneClone(old);
+      const next = normalizeClone({
+        ...old,
+        runtime_agent: old.handoff_source_runtime,
+        agent: old.handoff_source_runtime,
+        model: old.handoff_source_model || '',
+        reasoning_effort: old.handoff_source_effort || '',
+        handoff_path: '',
+        pending_handoff: false,
+        handoff_managed: false,
+        handoff_source_runtime: '',
+        handoff_source_model: '',
+        handoff_source_effort: '',
+        pending_switch: null,
+        last_error: '',
+        status: 'waiting',
+        updated_at: Date.now(),
+      });
+      bindings[bindings.indexOf(old)] = next;
+      return next;
+    });
+  }
+
+  moveQueuedThreadItems(fromAgent, toAgent, threadId, channelId = '') {
+    if (!fromAgent || !toAgent || fromAgent === toAgent) return 0;
+    const tid = String(threadId || '').trim();
+    const cid = String(channelId || '').trim();
+    if (!tid && !cid) return 0;
+    const qPath = this.queuePath(fromAgent);
+    return this._claimQueue(qPath, 0, (items) => {
+      const moved = [];
+      const remaining = [];
+      for (const item of items) {
+        const matches = (tid && item?.thread_id === tid) || (cid && item?.meta?.discord_channel_id === cid);
+        (matches ? moved : remaining).push(item);
+      }
+      if (remaining.length) {
+        fs.appendFileSync(qPath, remaining.map((it) => JSON.stringify(it) + '\n').join(''), 'utf8');
+      }
+      for (const item of moved) {
+        this.enqueue(toAgent, item);
+      }
+      return moved.length;
     });
   }
 
@@ -677,8 +818,12 @@ export class RelayStateStore {
     return this.upsertClone(patch, { updateId: cloneId });
   }
 
-  archiveClone(cloneId) {
-    return this.updateClone(cloneId, { status: 'archived' });
+  async archiveClone(cloneId) {
+    const existing = this.readClones({ includeArchived: true }).find((c) => c.clone_id === cloneId);
+    if (existing?.handoff_managed && existing.handoff_path) {
+      this.cleanupManagedHandoff(existing.handoff_path);
+    }
+    return this.updateClone(cloneId, { status: 'archived', pending_handoff: false, handoff_path: '', handoff_managed: false, pending_switch: null });
   }
 
   _pruneClone(c) {

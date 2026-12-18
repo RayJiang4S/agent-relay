@@ -6,6 +6,8 @@ import { expandPath } from '../../core/config.mjs';
 import {
   asList,
   canonicalPath,
+  isEffortAllowed,
+  isModelAllowed,
   latestThreadId,
   PushRuntimeAdapter,
   resumeThread,
@@ -85,6 +87,9 @@ export function resolveGrokCliOverrides(agentCfg, items = []) {
     }
     model = reqModel;
   }
+  if (model && !isModelAllowed(model, opts.allowed_models)) {
+    throw new Error(`grok-cli override rejected: model "${model}" is not in allowed_models`);
+  }
 
   let reasoningEffort = baseEffort;
   if (overrides.reasoning_effort !== undefined) {
@@ -93,6 +98,9 @@ export function resolveGrokCliOverrides(agentCfg, items = []) {
       throw new Error(`grok-cli override rejected: invalid reasoning_effort "${reqEffort}"`);
     }
     reasoningEffort = reqEffort;
+  }
+  if (reasoningEffort && !isEffortAllowed(reasoningEffort, opts.allowed_efforts)) {
+    throw new Error(`grok-cli override rejected: reasoning_effort "${reasoningEffort}" is not in allowed_efforts`);
   }
 
   let worktree = Boolean(opts.worktree);

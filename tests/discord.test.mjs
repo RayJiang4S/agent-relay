@@ -1259,6 +1259,30 @@ function interactionFixture(t) {
     agents: { worker: { runtime: 'codex-exec' }, next: { runtime: 'agy-cli' } },
     watchdog: { notify_agent: 'hub' },
   };
+  const defaultCatalogFn = async (agentId, agentCfg) => {
+    if (agentCfg?.runtime === 'agy-cli') {
+      return {
+        agentId, runtime: 'agy-cli', source: 'mock', defaultModel: 'gemini-4-carbon-medium',
+        models: [
+          { id: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (medium)', efforts: [], defaultEffort: '', embeddedEffort: 'medium', isDefault: true },
+          { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (high)', efforts: [], defaultEffort: '', embeddedEffort: 'high', isDefault: false },
+        ],
+      };
+    }
+    return {
+      agentId, runtime: agentCfg?.runtime || 'codex-exec', source: 'mock', defaultModel: 'gpt-6.3-astra',
+      models: [
+        { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', embeddedEffort: '', isDefault: true },
+      ],
+    };
+  };
+  const defaultHandoffFn = async ({ store: s, clone }) => {
+    fs.mkdirSync(s.managedHandoffsDir(), { recursive: true });
+    const handoffPath = path.join(s.managedHandoffsDir(), `handoff-${clone.clone_id.replace(/[^a-zA-Z0-9._-]+/g, '_')}.md`);
+    fs.writeFileSync(handoffPath, '# AGENT_RELAY_HANDOFF\n\n## 当前目标\n测试交接\n');
+    return { ok: true, handoffPath, managed: true, mode: 'session_summary', bytes: 64 };
+  };
+  const switchDrafts = new Map();
   const delivered = [];
   const invoke = async (name, options = {}, user = 'admin', agent = 'local', channel_id = 'room') => {
     const { handleDiscordInteraction } = await import('../src/adapters/channel/discord-interactions.mjs');
@@ -1271,7 +1295,10 @@ function interactionFixture(t) {
         calls.push({ method: 'collect', engines });
         return { engines: {} };
       },
-      interaction: { id: 'interaction', token: 'mock', user: { id: user }, channel_id,
+      getCatalogFn: options.getCatalogFn || defaultCatalogFn,
+      buildHandoffFn: options.buildHandoffFn || defaultHandoffFn,
+      switchDrafts,
+      interaction: { id: 'interaction', application_id: 'app1', token: 'mock', user: { id: user }, channel_id,
         message: { id: 'card', components: options.rows, embeds: [{ title: 'Alert', description: 'details' }] },
         type: component ? 3 : 2,
         data: component ? { custom_id: name, values: options.values } : { name, options: Object.entries(options).map(([name, value]) => ({ name, value })) },
@@ -1281,11 +1308,12 @@ function interactionFixture(t) {
     });
     return { ...calls[0].body, calls };
   };
-  return { store, delivered, invoke, initConfig };
+  return { store, delivered, invoke, initConfig, switchDrafts };
 }
 
 const controls = res => res.data.components.flatMap(row => row.components);
 const findId = (res, label) => controls(res).find(b => b.label?.includes(label)).custom_id;
+const patched = res => ({ ...res, data: res.calls.findLast(c => c.method === 'PATCH').body });
 
 test('all five commands use Chinese descriptions and no arguments', async () => {
   const { buildGuildSlashCommands } = await import('../src/adapters/channel/discord-interactions.mjs');
@@ -1364,46 +1392,66 @@ test('task scope, coordinator, owner archive, thread switch and busy rejection',
   assert.deepEqual(denied, ['slash_denied', 'slash_denied']);
   assert.match((await invoke('switch', {}, 'reader')).data.content, /Owner/);
   assert.match((await invoke('switch', {}, 'admin', 'local', 'missing')).data.content, /未绑定/);
-  assert.match((await invoke('switch')).data.content, /正在执行/);
+  const busyRes = await invoke('switch');
+  assert.equal(busyRes.type, 5);
+  assert.equal(busyRes.data.flags, 64);
+  const busyPanel = patched(busyRes);
+  assert.match(busyPanel.data.embeds[0].description, /正在执行中/);
+  assert.ok(findId(busyPanel, '本轮结束后生效'));
+
   await store.updateClone('local/one', { status: 'waiting' });
-  const preview = await invoke('switch');
-  assert.equal(preview.data.flags, 64);
-  assert.equal(controls(preview)[3].disabled, true);
-  const selected = await invoke(controls(preview)[0].custom_id, { values: ['next'] });
-  const fresh = await invoke(findId(selected, '全新开始'));
-  assert.match(fresh.data.embeds[0].description, /next.*全新开始/s);
+  const emptyPreview = patched(await invoke('switch'));
+  const emptySelected = patched(await invoke(controls(emptyPreview)[0].custom_id, { values: ['next'] }));
+  assert.match(emptySelected.data.embeds[0].description, /暂不可跨引擎切换/);
+  assert.equal(controls(emptySelected).some(c => c.label?.includes('全新开始')), false);
+  assert.equal(controls(emptySelected).find(c => c.label?.includes('应用更改')).disabled, true);
+
+  await store.writeListenerState('worker', { thread_sessions: { room: { session_id: 'sess-worker-1' } } });
+  const preview = patched(await invoke('switch'));
+  assert.equal(preview.type, 5);
+  assert.equal(controls(preview).find(c => c.label?.includes('应用更改')).disabled, true);
+  const selected = patched(await invoke(controls(preview)[0].custom_id, { values: ['next'] }));
+  assert.match(selected.data.embeds[0].description, /跨引擎智能交接.*next/s);
   assert.equal(store.findCloneByThread('room').runtime_agent, 'worker');
-  const ok = findId(fresh, '确认切换');
+  const ok = findId(selected, '应用更改');
   assert.equal((await invoke(ok, {}, 'reader')).data.flags, 64);
   assert.equal((await invoke(ok, {}, 'admin', 'local', 'other')).data.flags, 64);
-  await store.updateClone('local/one', { status: 'running' });
-  assert.match((await invoke(ok)).data.content, /正在执行/);
-  await store.updateClone('local/one', { status: 'waiting' });
-  const switched = await invoke(ok);
-  assert.equal(switched.type, 7);
+  for (const legacy of ['relay:switch:mode:fresh:next', 'relay:switch:ok:next', 'relay:switch:rt:next', 'relay:switch:cancel']) {
+    const legRes = await invoke(legacy);
+    assert.equal(legRes.data.flags, 64);
+    assert.match(legRes.data.content, /旧版切换卡片|已过期/);
+  }
+  const switched = patched(await invoke(ok));
+  assert.equal(switched.type, 6);
   assert.deepEqual(switched.data.components, []);
   assert.equal(store.findCloneByThread('room').runtime_agent, 'next');
   assert.equal((await invoke(ok)).data.flags, 64);
 
   const card = await invoke('task');
   assert.equal(card.data.components.length, 1);
-  const ask = await invoke(findId(card, '归档当前任务'));
-  assert.equal(ask.type, 7);
-  assert.match(ask.data.embeds[0].description, /<#room>.*next.*待命中/);
-  assert.equal((await invoke(findId(ask, '取消返回'))).type, 7);
-  const archive = findId(ask, '确认归档');
-  assert.equal((await invoke(archive, {}, 'reader')).data.flags, 64);
-  assert.equal((await invoke(archive, {}, 'admin', 'local', 'other')).data.flags, 64);
+  assert.equal(controls(card).some(b => b.label?.includes('归档当前任务')), false);
+  assert.deepEqual(controls(card).map(b => b.label), ['📦 查看已归档', '🔄 刷新']);
+  const origArchive = store.archiveClone.bind(store);
+  let archiveCalls = 0;
+  store.archiveClone = async (...args) => { archiveCalls += 1; return origArchive(...args); };
+  for (const legacyTask of ['relay:task:arch:room:0:local', 'relay:task:archok:room', 'relay:task:archno:0:local']) {
+    for (const user of ['admin', 'delegate', 'reader']) {
+      const legacyRes = await invoke(legacyTask, {}, user);
+      assert.equal(legacyRes.data.flags, 64);
+      assert.match(legacyRes.data.content, user === 'delegate' ? /已停用|只读|无权/ : /已停用|只读/);
+    }
+  }
+  assert.equal(archiveCalls, 0);
   assert.ok(store.findCloneByThread('room'));
-  const receipt = await invoke(archive, {}, 'delegate');
-  assert.equal(receipt.type, 7);
+  await origArchive('local/one');
   assert.equal(store.findCloneByThread('room'), null);
-  assert.equal((await invoke(archive)).data.flags, 64);
-  const empty = await invoke(findId(receipt, '返回任务列表'));
+  const empty = await invoke(findId(card, '刷新'));
   assert.equal(empty.data.embeds[0].description, '暂无未归档任务。');
   const archived = await invoke(findId(empty, '查看已归档'));
   assert.equal(archived.data.embeds[0].title, '📦 local 已归档 · 1');
   assert.match(archived.data.embeds[0].description, /📦 <#room>\n　AGY · 已归档/);
+  const backToActive = await invoke(findId(archived, '返回未归档'));
+  assert.equal(backToActive.data.embeds[0].description, '暂无未归档任务。');
   assert.equal((await invoke('task', {}, 'reader', 'hub')).data.components.length, 1);
 });
 
@@ -1651,22 +1699,28 @@ test('team and engine menus page safely, preserve long targets and reject expire
   for (const id of ids) initConfig.agents[id] = { runtime: 'codex-exec' };
   store.readClones = () => ids.map(owner => ({ owner, status: 'waiting', runtime_agent: 'worker' }));
   store.findCloneByThread = () => ({ clone_id: 'local/a', owner: 'local', runtime_agent: 'worker', status: 'waiting' });
-  const select = (res, value) => invoke(controls(res)[0].custom_id,
-    { rows: res.data.components, values: [value] }, 'admin', 'hub');
+  await store.writeListenerState('worker', { thread_sessions: { room: { session_id: 'sess-worker-1' } } });
+  const select = async (res, value) => {
+    const out = await invoke(controls(res)[0].custom_id, { rows: res.data.components, values: [value] }, 'admin', 'hub');
+    return out.calls.some(c => c.method === 'PATCH') ? patched(out) : out;
+  };
   for (const cmd of ['task', 'switch']) {
-    const first = await invoke(cmd, {}, 'admin', 'hub');
+    const firstRaw = await invoke(cmd, {}, 'admin', 'hub');
+    const first = firstRaw.calls.some(c => c.method === 'PATCH') ? patched(firstRaw) : firstRaw;
     const second = await select(first, '__optnext:2');
     const hashed = controls(second)[0].options.find(o => o.value.startsWith('h:')).value;
     const selected = await select(second, hashed);
     const back = await select(selected, '__optprev:1');
-    assert.deepEqual(back.data.embeds, selected.data.embeds);
     const buttons = controls(back);
     assert.ok(buttons.every(b => b.custom_id.length <= 100));
     assert.equal(new Set(buttons.map(b => b.custom_id)).size, buttons.length);
-    assert.ok(buttons.some(b => b.custom_id.endsWith(hashed)));
-    if (cmd === 'switch') {
+    if (cmd === 'task') {
+      assert.deepEqual(back.data.embeds, selected.data.embeds);
+      assert.ok(buttons.some(b => b.custom_id.endsWith(hashed)));
+    } else {
+      assert.match(back.data.embeds[0].description, new RegExp(long.slice(0, 20)));
       delete initConfig.agents[long];
-      assert.equal((await invoke(findId(back, '确认切换'))).data.flags, 64);
+      assert.equal((await invoke(findId(back, '应用更改'))).data.flags, 64);
     }
   }
 });
@@ -2274,23 +2328,24 @@ test('switch, archive confirm and flow hide technical IDs and disambiguate dupli
     'codex-dup': { name: '通用专家', runtime: 'codex-exec' },
   };
   await store.upsertClone({ clone_id: 'local/t1', runtime_agent: 'codex-main', channel_id: 'room', status: 'waiting' });
+  await store.writeListenerState('codex-main', { thread_sessions: { room: { session_id: 'sess-codex-main' } } });
 
-  const preview = await invoke('switch');
+  const preview = patched(await invoke('switch'));
   const menu = controls(preview)[0];
-  assert.deepEqual(menu.options.map(o => o.label), ['通用专家 · AGY', '通用专家 · Codex']);
-  assert.match(preview.data.embeds[0].description, /当前引擎　⚡ 极速助手/);
+  assert.deepEqual(menu.options.map(o => o.label), ['⚡ 极速助手（当前）', '通用专家 · AGY', '通用专家 · Codex']);
+  assert.match(preview.data.embeds[0].description, /・引擎：⚡ 极速助手/);
   assert.doesNotMatch(preview.data.embeds[0].description, /codex-main/);
 
-  const picked = await invoke(menu.custom_id, { values: [menu.options[0].value] });
-  assert.match(picked.data.embeds[0].description, /目标引擎　通用专家 · AGY/);
-  const ok = await invoke(findId(picked, '确认切换'));
-  assert.match(ok.data.embeds[0].description, /⚡ 极速助手 → 通用专家 · AGY/);
+  const picked = patched(await invoke(menu.custom_id, { values: [menu.options[1].value] }));
+  assert.match(picked.data.embeds[0].description, /・引擎：⚡ 极速助手 → \*\*通用专家 · AGY\*\*/);
+  const ok = patched(await invoke(findId(picked, '应用更改')));
+  assert.match(ok.data.embeds[0].description, /⚡ 极速助手 → \*\*通用专家 · AGY\*\*/);
   assert.doesNotMatch(ok.data.embeds[0].description, /codex-main|agy-dup/);
 
   const taskCard = await invoke('task');
-  const ask = await invoke(findId(taskCard, '归档当前任务'));
-  assert.equal(ask.data.embeds[0].description, '<#room> · 通用专家 · AGY · 待命中');
-  assert.doesNotMatch(ask.data.embeds[0].description, /agy-dup/);
+  assert.equal(controls(taskCard).some(b => b.label?.includes('归档当前任务')), false);
+  assert.match(taskCard.data.embeds[0].description, /<#room>\n　AGY · 待命中/);
+  assert.doesNotMatch(taskCard.data.embeds[0].description, /agy-dup/);
 
   // Verify residual system fields cleaned in /flow (unknown kind -> 消息).
   store.recordPeerFlow({ from: 'codex-main', to: 'agy-dup', kind: 'custom_internal', summary: 'hello' });

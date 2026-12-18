@@ -5,8 +5,34 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { expandPath } from '../../core/config.mjs';
 import { formatInboundBatch } from '../../core/envelope.mjs';
+import { readValidatedManagedHandoff } from '../../core/handoff.mjs';
 import { isPidAlive } from '../../core/proc.mjs';
 import { RuntimeAdapter } from '../interfaces.mjs';
+
+export function detectEmbeddedEffort(modelId, label = '') {
+  const idMatch = String(modelId || '').trim().match(/-(none|low|medium|high|xhigh|max)$/i);
+  if (idMatch) return idMatch[1].toLowerCase();
+  const labelMatch = String(label || '').trim().match(/\((none|low|medium|high|xhigh|max)\)\s*$/i);
+  return labelMatch ? labelMatch[1].toLowerCase() : '';
+}
+
+export function matchesModelPattern(value, pattern) {
+  const v = String(value || '').trim();
+  const p = String(pattern || '').trim();
+  if (!v || !p) return false;
+  const regex = new RegExp('^' + p.split('*').map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$', 'i');
+  return regex.test(v);
+}
+
+export function isModelAllowed(model, allowedModels) {
+  if (!Array.isArray(allowedModels) || !model) return true;
+  return allowedModels.some((pat) => matchesModelPattern(model, pat));
+}
+
+export function isEffortAllowed(effort, allowedEfforts) {
+  if (!Array.isArray(allowedEfforts) || !effort) return true;
+  return allowedEfforts.some((pat) => matchesModelPattern(effort, pat));
+}
 
 const ABORT_CONTEXT_TTL = 30 * 60 * 1000;
 
@@ -662,12 +688,20 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     this._onErrorByAgent = new Map();
     this._onRunStartByAgent = new Map();
     this._onRunFinishByAgent = new Map();
+    this._onPendingSwitchByAgent = new Map();
+    this._configByAgent = new Map();
     this._abortedContext = new Map();
   }
 
-  _cacheRunCallbacks(agentId, { onRunStart, onRunFinish }) {
+  _cacheRunCallbacks(agentId, { onRunStart, onRunFinish, onPendingCrossEngineSwitch, config }) {
     if (typeof onRunStart === 'function') this._onRunStartByAgent.set(agentId, onRunStart);
     if (typeof onRunFinish === 'function') this._onRunFinishByAgent.set(agentId, onRunFinish);
+    if (typeof onPendingCrossEngineSwitch === 'function') {
+      this._onPendingSwitchByAgent.set(agentId, onPendingCrossEngineSwitch);
+    }
+    if (config && typeof config === 'object') {
+      this._configByAgent.set(agentId, config);
+    }
   }
 
   pauseDispatch() { this._draining = true; }
@@ -900,13 +934,55 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
       const handoffInjected = Boolean(clone?.pending_handoff && clone.handoff_path);
       const finishClone = async (ok, error, aborted = false) => {
         if (!clone) return;
-        await store.transitionCloneStatus({ cloneId: clone.clone_id, runtimeAgent: agentId }, cur => {
-          if (!ok) return cur.status === 'done' ? null : { status: 'failed', last_error: error.slice(0, 200) };
+        let pendingSwitch = null;
+        const updatedClone = await store.transitionCloneStatus({ cloneId: clone.clone_id, runtimeAgent: agentId }, cur => {
+          if (!ok) {
+            if (cur.status === 'done') return null;
+            const patch = { status: 'failed', last_error: error.slice(0, 200) };
+            if (cur.pending_switch?.kind === 'same_engine') {
+              Object.assign(patch, {
+                model: cur.pending_switch.model ?? cur.model,
+                reasoning_effort: cur.pending_switch.reasoning_effort ?? cur.reasoning_effort,
+                pending_switch: null,
+              });
+            }
+            return patch;
+          }
           const patch = { last_error: '' };
           if (cur.status === 'running' || cur.status === 'queued') patch.status = 'waiting';
-          if (!aborted && handoffInjected && cur.handoff_path === clone.handoff_path) patch.pending_handoff = false;
+          if (!aborted && handoffInjected && cur.handoff_path === clone.handoff_path) {
+            patch.pending_handoff = false;
+            if (cur.handoff_managed) {
+              store.cleanupManagedHandoff?.(cur.handoff_path);
+              patch.handoff_path = '';
+              patch.handoff_managed = false;
+            }
+            if (cur.handoff_source_runtime) {
+              store.pruneThreadSessions?.({ threadId: cur.thread_id, agentIds: [cur.handoff_source_runtime] });
+              patch.handoff_source_runtime = '';
+              patch.handoff_source_model = '';
+              patch.handoff_source_effort = '';
+            }
+          }
+          if (cur.pending_switch?.kind === 'same_engine') {
+            patch.model = cur.pending_switch.model ?? cur.model;
+            patch.reasoning_effort = cur.pending_switch.reasoning_effort ?? cur.reasoning_effort;
+            patch.pending_switch = null;
+          } else if (!aborted && cur.pending_switch?.kind === 'cross_engine') {
+            pendingSwitch = cur.pending_switch;
+          }
           return patch;
         });
+        if (ok && !aborted && pendingSwitch?.kind === 'cross_engine' && updatedClone) {
+          const onPendingSwitch = this._onPendingSwitchByAgent.get(agentId);
+          if (typeof onPendingSwitch === 'function') {
+            try {
+              await onPendingSwitch({ clone: updatedClone, pendingSwitch, store });
+            } catch (swErr) {
+              store.log(`PENDING_SWITCH_ERR clone=${clone.clone_id} ${swErr?.message || swErr}`);
+            }
+          }
+        }
       };
       const effectiveOnError = typeof onError === 'function' ? onError : this._onErrorByAgent.get(agentId);
       const { run, previousText } = createDiscordRun(agentId, items, lastThreadId, this._abortedContext);
@@ -919,7 +995,19 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
         const inboundHop = items.reduce((max, it) => Number.isFinite(it.hop) ? Math.max(max, it.hop) : max, 0);
         const inboundMaxHops = items.findLast(it => it.max_hops)?.max_hops || 3;
         let header = clone ? `[CLONE_CTX] self=${clone.clone_id} owner=${clone.owner || '-'} hop=${inboundHop}/${inboundMaxHops}\n` : '';
-        if (handoffInjected) header += `[HANDOFF_CTX] Read ${clone.handoff_path} first to resume handoff context.\n`;
+        if (handoffInjected) {
+          const agentConfig = this._configByAgent.get(agentId) || {};
+          if (clone.handoff_managed) {
+            const hRes = readValidatedManagedHandoff(store, clone, agentConfig);
+            if (!hRes.ok) throw new Error(`managed handoff rejected (${hRes.reason})`);
+            header += `[HANDOFF_CTX]\n${hRes.text}\n[/HANDOFF_CTX]\n`;
+          } else {
+            const hRes = readValidatedManagedHandoff(store, clone, agentConfig);
+            header += hRes.ok
+              ? `[HANDOFF_CTX path=${clone.handoff_path}]\n${hRes.text}\n[/HANDOFF_CTX]\n`
+              : `[HANDOFF_CTX] Read ${clone.handoff_path} first to resume handoff context.\n`;
+          }
+        }
         if (previousText) {
           header += `[上一条被用户中途叫停的原始需求（如你的会话记忆里已包含则直接以新更正为准）]：\n${previousText}\n\n[用户现在的更正/补充]：\n`;
         }
@@ -928,7 +1016,22 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
         const autoReplyPrefix = agentCfg?.runtime_options?.auto_reply === true ? AUTO_REPLY_DIRECTIVE : '';
         const prompt = [sysPrefix, autoReplyPrefix, batchText].filter(Boolean).join('\n\n');
         const prev = store.readListenerState(agentId) || {};
-        spec = await this.buildCommand({ agentId, agentCfg, prompt, items, store, prevState: prev, memoryOnly: Boolean(previousText) });
+        const clonePrefs = {};
+        if (clone?.model) clonePrefs.model = clone.model;
+        if (clone?.reasoning_effort) clonePrefs.reasoning_effort = clone.reasoning_effort;
+        let buildItems = items;
+        if (Object.keys(clonePrefs).length > 0 && items.length > 0) {
+          let ovIdx = items.findLastIndex((it) => it?.meta?.runtime_overrides && typeof it.meta.runtime_overrides === 'object' && !Array.isArray(it.meta.runtime_overrides));
+          if (ovIdx < 0) ovIdx = items.length - 1;
+          buildItems = items.map((it, idx) => idx !== ovIdx ? it : {
+            ...it,
+            meta: {
+              ...it?.meta,
+              runtime_overrides: { ...clonePrefs, ...(it?.meta?.runtime_overrides || {}) },
+            },
+          });
+        }
+        spec = await this.buildCommand({ agentId, agentCfg, prompt, items: buildItems, store, prevState: prev, memoryOnly: Boolean(previousText) });
         spec.env = {
           ...spec.env,
           AGENT_RELAY_INBOUND_HOP: String(inboundHop),

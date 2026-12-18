@@ -1,14 +1,24 @@
+import crypto from 'node:crypto';
 import { getRuntimeAdapter } from '../runtime/registry.mjs';
 import { createEnvelope } from '../../core/envelope.mjs';
 import { loadConfig } from '../../core/config.mjs';
+import { buildManagedHandoff, inspectHandoffReadiness } from '../../core/handoff.mjs';
 import { collectQuota, resolveQuotaBins } from '../../core/quota.mjs';
 import { collectStatusSummary } from '../../core/status.mjs';
+import {
+  checkSameEngineOverrideCompatibility,
+  getEngineCatalog,
+  getHighCostWarning,
+  listSwitchableAgents,
+  resolveEffectiveCloneSettings,
+} from '../../core/switch-catalog.mjs';
 
 import { trackedRest } from './discord-rest.mjs';
 
 import {
-  digest, tokenFor, resolveToken, flowModel, flowPanel, taskPanel, archivePanel, archivedPanel,
-  switchPanel, switchedPanel, modes, statusPanel, buildQuotaEmbed, buildQuotaButtons,
+  digest, tokenFor, resolveToken, flowModel, flowPanel, taskPanel,
+  switchDraftPanel, switchHighCostConfirmPanel, switchAppliedPanel, switchRestoredPanel,
+  statusPanel, buildQuotaEmbed, buildQuotaButtons,
 } from './discord-panels.mjs';
 export { buildStatusEmbed, buildQuotaEmbed } from './discord-panels.mjs';
 
@@ -144,7 +154,22 @@ export function authorizeSlashInteraction(config, userId) {
 }
 
 const expired = '⚠️ 该卡片操作已失效或参数无效，请重新执行命令。';
-const busy = '⏳ 当前任务正在执行中，请等待本轮完成后再切换引擎。';
+const legacySwitchExpired = '⚠️ 该旧版切换卡片已停用（当前仅支持保留上下文的智能交接），请重新执行 `/switch`。';
+const legacyTaskArchiveDisabled = '⚠️ `/task` 归档按钮已停用（当前 `/task` 仅支持只读查看），请通过与本尊对话归档任务。';
+const SWITCH_DRAFT_TTL = 15 * 60 * 1000;
+const defaultSwitchDrafts = new Map();
+
+function pruneSwitchDrafts(drafts) {
+  const cutoff = Date.now() - SWITCH_DRAFT_TTL;
+  for (const [k, v] of drafts) {
+    if ((v?.createdAt || 0) < cutoff) drafts.delete(k);
+  }
+  while (drafts.size > 200) {
+    const oldestKey = drafts.keys().next().value;
+    if (oldestKey === undefined) break;
+    drafts.delete(oldestKey);
+  }
+}
 
 function requireValid(ok) {
   if (!ok) throw new Error('invalid component');
@@ -187,24 +212,19 @@ function routeFlow({ interaction, store, cfg, id }) {
   return flowPanel(model, resolve(key), Number(page), Number(group));
 }
 
-async function routeTask({ interaction, cfg, store, id, scope, channel, owner }) {
+async function routeTask({ interaction, cfg, store, id, scope }) {
+  if (/^relay:task:arch(?:ok|no)?:/.test(id)) {
+    return { error: legacyTaskArchiveDisabled };
+  }
   const all = store.readClones({ includeArchived: true });
   const team = scope === '*';
-  const current = owner && channel && store.findCloneByThread?.(channel);
-  const active = current && current.status !== 'archived' && (team || current.owner === scope);
-  const confirm = /^relay:task:archok:(h:[a-f0-9]{12}|[^:]+)$/.exec(id);
-  if (confirm) {
-    requireValid(active && tokenFor(channel) === confirm[1]);
-    await store.archiveClone(current.clone_id);
-    return archivedPanel(channel, scope);
-  }
   const menu = /^relay:task:owner:([01]):([1-9]\d*)$/.exec(id);
-  const action = /^relay:task:(?:(?:view|refresh|archno)|arch:(h:[a-f0-9]{12}|[^:]+)):([01]):(.+)$/.exec(id);
+  const action = /^relay:task:(?:view|refresh):([01]):(.+)$/.exec(id);
   requireValid(!id || menu || action);
-  const archived = (menu?.[1] ?? action?.[2]) === '1';
+  const archived = (menu?.[1] ?? action?.[1]) === '1';
   const clones = all.filter(c => (c.status === 'archived') === archived && (team || c.owner === scope));
   const waitingPeers = new Set((store.readSlaRequests?.() || []).filter(e => !e.resolved_at && e.from_actor).map(e => e.from_actor));
-  const render = (filter, group) => taskPanel(cfg, clones, filter, archived, team, group, active && channel, waitingPeers);
+  const render = (filter, group) => taskPanel(cfg, clones, filter, archived, team, group, '', waitingPeers);
   if (!id) return render(scope, 1);
   if (!team && menu) return { denied: true };
   const resolve = key => resolveToken(team ? [scope, ...all.map(c => c.owner)] : [scope], key);
@@ -216,47 +236,52 @@ async function routeTask({ interaction, cfg, store, id, scope, channel, owner })
     requireValid(flag === menu[1]);
     return render(resolve(key), next);
   }
-  const filter = resolve(action[3]);
-  if (action[1]) {
-    requireValid(active && action[1] === tokenFor(channel));
-    return archivePanel(cfg, channel, current, action[2], action[3]);
-  }
+  const filter = resolve(action[2]);
   return render(filter, 1);
 }
 
-async function routeSwitch({ interaction, cfg, store, id, channel }) {
-  const clone = channel && store.findCloneByThread(channel);
-  if (!clone || clone.status === 'archived') return { error: id ? expired :
-    '⚠️ 此频道未绑定活跃任务分身，请在任务 Thread 内使用 /switch。' };
-  if (clone.status === 'running') return { error: busy };
-  const current = clone.runtime_agent;
-  const targets = Object.keys(cfg.agents).filter(key => key !== current && isPush(cfg.agents[key])).sort();
-  if (!targets.length) return { error: id ? expired : '当前没有其他可选引擎，无需切换。' };
-  const stamp = digest(JSON.stringify([channel, clone.clone_id, current]));
-  const render = (target, mode, group) => switchPanel(cfg, channel, current, targets, target, mode, group, stamp);
-  if (!id) return render('', 'summary', 1);
-  if (id === 'relay:switch:cancel') return { embeds: [{ title: '已取消切换' }], components: [] };
-  const menu = /^relay:switch:rt:(summary|fresh):([1-9]\d*)$/.exec(id);
-  const ok = /^relay:switch:ok:(summary|fresh):(h:[a-f0-9]{12}):(.*)$/;
-  if (menu) {
-    const group = Number(menu[2]);
-    const { value, next } = selection(interaction, render('', menu[1], group));
-    const [, mode, origin, key] = interaction.message?.components || next
-      ? sibling(interaction, ok) : [null, menu[1], stamp, ''];
-    requireValid(origin === stamp && mode === menu[1]);
-    if (!next) return render(resolveToken(targets, value), mode, group);
-    return render(key && resolveToken(targets, key), mode, next);
-  }
-  const change = /^relay:switch:mode:(summary|fresh):([1-9]\d*):(h:[a-f0-9]{12}):(.*)$/.exec(id);
-  if (change) {
-    requireValid(change[3] === stamp);
-    return render(change[4] && resolveToken(targets, change[4]), change[1], Number(change[2]));
-  }
-  const [, mode, origin, key] = ok.exec(id);
-  requireValid(origin === stamp && key);
-  const toRuntime = resolveToken(targets, key);
-  await store.switchCloneRuntime(clone.clone_id, { toRuntime, mode, handoffPath: '' });
-  return switchedPanel(cfg, channel, current, toRuntime, mode);
+async function prepareSwitchView({ cfg, store, clone, draft, getCatalogFn, channel }) {
+  const targets = listSwitchableAgents(cfg, clone, draft.userId, { isOwner: draft.isOwner });
+  const catalog = await getCatalogFn(draft.engine, cfg.agents[draft.engine], { config: cfg });
+  const curCatalog = draft.engine === clone.runtime_agent
+    ? catalog
+    : await getCatalogFn(clone.runtime_agent, cfg.agents[clone.runtime_agent], { config: cfg });
+  const currentEffective = resolveEffectiveCloneSettings(clone, cfg.agents[clone.runtime_agent], curCatalog);
+  const crossEngine = draft.engine !== clone.runtime_agent;
+  const readiness = crossEngine ? inspectHandoffReadiness({ config: cfg, store, clone }) : { ready: true };
+  const targetEntry = catalog.models.find(m => m.id === draft.model) || null;
+  const effortToCheck = targetEntry?.embeddedEffort ? '' : draft.effort;
+  const compat = checkSameEngineOverrideCompatibility(cfg.agents[draft.engine]?.runtime, {
+    model: draft.model,
+    effort: effortToCheck,
+    catalog,
+    agentCfg: cfg.agents[draft.engine],
+  });
+  const highCostWarning = getHighCostWarning({
+    model: draft.model,
+    effort: effortToCheck,
+    agentCfg: cfg.agents[draft.engine],
+  });
+  return {
+    targets,
+    catalog,
+    currentEffective,
+    readiness,
+    compat,
+    highCostWarning,
+    panel: switchDraftPanel({
+      cfg,
+      channel,
+      clone,
+      targets,
+      draft,
+      catalog,
+      currentEffective,
+      readiness,
+      compat,
+      highCostWarning,
+    }),
+  };
 }
 
 export async function syncGuildCommands({
@@ -320,6 +345,9 @@ export async function handleDiscordInteraction({
   onComponent = null,
   collectQuotaFn = collectQuota,
   collectStatusFn = collectStatusSummary,
+  getCatalogFn = getEngineCatalog,
+  buildHandoffFn = buildManagedHandoff,
+  switchDrafts = defaultSwitchDrafts,
 }) {
   if (!interaction || typeof interaction !== 'object') return { handled: false };
   const interactionId = String(interaction.id || '');
@@ -354,7 +382,7 @@ export async function handleDiscordInteraction({
   const cmdName = component ? panel : String(interaction.data?.name || '').trim().toLowerCase();
   const preset = interaction.type === INTERACTION_TYPE_MESSAGE_COMPONENT &&
     /^relay:(alert|confirm):/.exec(customId)?.[1];
-  const privileged = preset || cmdName === 'flow' || cmdName === 'switch' || (cmdName === 'task' && /^relay:task:arch(?:ok)?:/.test(customId));
+  const privileged = preset || cmdName === 'flow' || cmdName === 'switch';
   const owner = isOwnerInteraction(liveCfg, userId);
   const problem = async (content, denied = false) => {
     await respondCallback({ type: INTERACTION_CALLBACK_CHANNEL_MESSAGE, data: {
@@ -399,7 +427,7 @@ export async function handleDiscordInteraction({
       const scoped = /^relay:task:(?:view|refresh|archno|arch:(?:h:[a-f0-9]{12}|[^:]+)):[01]:(.+)$/.exec(customId);
       if (scoped && scoped[1] !== tokenFor(bindings[0])) return problem('⛔ 此机器人只能查看所属本尊的任务。', true);
     }
-    const select = /^relay:(flow:filter|task:owner|switch:rt):/.test(customId);
+    const select = /^relay:(flow:filter|task:owner|switch:(?:eng|mod|eff|rt)):/.test(customId);
     const { component_type, values } = interaction.data;
     if (customId.length > 100 || (component_type != null && component_type !== (select ? 3 : 2)) ||
         (!select && values !== undefined)) return problem(expired);
@@ -462,7 +490,7 @@ export async function handleDiscordInteraction({
   if (!component && interaction.type !== INTERACTION_TYPE_APPLICATION_COMMAND) return { handled: false };
   const id = panel ? customId : '';
   const result = { handled: true, type: component ? 'component' : 'command', name: cmdName, public: false };
-  if (['flow', 'task', 'switch', 'status'].includes(cmdName)) {
+  if (['flow', 'task', 'status'].includes(cmdName)) {
     const scope = bindings.length === 1 && bindings[0] !== coordinator ? bindings[0] : '*';
     const ctx = { interaction, cfg: liveCfg, store, id, scope, channel: channelId, owner };
     let data;
@@ -472,10 +500,9 @@ export async function handleDiscordInteraction({
         const expanded = id === 'relay:status:detail' || id === 'relay:status:refresh:detail';
         data = statusPanel(collectStatusFn({ config: liveCfg, store }), { expanded });
       } else if (cmdName === 'flow') data = routeFlow(ctx);
-      else if (cmdName === 'task') data = await routeTask(ctx);
-      else data = await routeSwitch(ctx);
+      else data = await routeTask(ctx);
     } catch (err) {
-      return problem(err.message?.includes('clone_busy') ? busy : expired);
+      return problem(expired);
     }
     if (data.denied) return problem('⛔ 此机器人只能查看所属本尊的任务。', true);
     if (data.error) return problem(data.error);
@@ -483,6 +510,345 @@ export async function handleDiscordInteraction({
       data: { ...data, allowed_mentions: { parse: [] }, ...(!component && { flags: EPHEMERAL_FLAG }) } });
     store?.recordMetric?.('slash_ok', 1);
     return result;
+  }
+
+  if (cmdName === 'switch') {
+    if (id && (/^relay:switch:(?:mode|ok|rt):/.test(id) || id === 'relay:switch:cancel')) {
+      return problem(legacySwitchExpired);
+    }
+    const clone = channelId && store?.findCloneByThread?.(channelId);
+    if (!clone || clone.status === 'archived') {
+      return problem(id ? expired : '⚠️ 此频道未绑定活跃任务分身，请在任务 Thread 内使用 /switch。');
+    }
+
+    let parsedAction = '';
+    let draft = null;
+    if (!id) {
+      const targets = listSwitchableAgents(liveCfg, clone, userId, { isOwner: owner });
+      if (!targets.length) {
+        return problem('当前没有可供此任务调整的授权通用引擎。');
+      }
+      pruneSwitchDrafts(switchDrafts);
+      const draftId = crypto.randomBytes(6).toString('hex');
+      draft = {
+        draftId,
+        userId,
+        isOwner: owner,
+        channelId,
+        cloneId: clone.clone_id,
+        originRuntime: clone.runtime_agent,
+        engine: clone.runtime_agent,
+        model: clone.model || '',
+        effort: clone.reasoning_effort || '',
+        engPage: 1,
+        modPage: 1,
+        applying: false,
+        createdAt: Date.now(),
+      };
+      switchDrafts.set(draftId, draft);
+    } else {
+      const m = /^relay:switch:(eng|mod|eff|apply|step2|confirm|back|restore|unqueue|cancel):([a-f0-9]{12})(?::([1-9]\d*))?$/.exec(id);
+      if (!m) return problem(expired);
+      parsedAction = m[1];
+      const draftId = m[2];
+      pruneSwitchDrafts(switchDrafts);
+      draft = switchDrafts.get(draftId);
+      if (!draft || draft.userId !== userId || draft.channelId !== channelId || draft.cloneId !== clone.clone_id) {
+        return problem('⚠️ 该切换卡片已过期、无权限或不属于当前会话，请重新执行 `/switch`。');
+      }
+      if (draft.applying) {
+        return problem('⏳ 正在处理上一次切换请求，请勿重复点击。');
+      }
+      if (parsedAction === 'cancel') {
+        switchDrafts.delete(draftId);
+        await respondCallback({
+          type: INTERACTION_CALLBACK_UPDATE_MESSAGE,
+          data: { embeds: [{ title: '已取消调整', description: `<#${channelId}>` }], components: [], allowed_mentions: { parse: [] } },
+        });
+        store?.recordMetric?.('slash_ok', 1);
+        return result;
+      }
+      if (parsedAction === 'unqueue') {
+        await store.setPendingCloneSwitch(clone.clone_id, null);
+        switchDrafts.delete(draftId);
+        await respondCallback({
+          type: INTERACTION_CALLBACK_UPDATE_MESSAGE,
+          data: { embeds: [{ title: '🗑️ 已取消待生效切换', description: `<#${channelId}>` }], components: [], allowed_mentions: { parse: [] } },
+        });
+        store?.recordMetric?.('slash_ok', 1);
+        return result;
+      }
+      if (parsedAction === 'restore' && clone.status === 'running') {
+        return problem('⏳ 当前任务正在执行中，请等待本轮结束后再恢复原会话。');
+      }
+      if (['mod', 'eff', 'step2', 'apply', 'confirm'].includes(parsedAction)
+        && (!liveCfg.agents?.[draft.engine] || !listSwitchableAgents(liveCfg, clone, userId, { isOwner: owner }).includes(draft.engine))) {
+        switchDrafts.delete(draftId);
+        return problem('⚠️ 目标引擎已失效或无权限，请重新执行 `/switch`。');
+      }
+      if ((parsedAction === 'apply' || parsedAction === 'confirm') && clone.runtime_agent !== draft.originRuntime) {
+        switchDrafts.delete(draftId);
+        return problem('⚠️ 该分身的执行引擎已发生变化，请重新执行 `/switch`。');
+      }
+      if (parsedAction === 'apply' || parsedAction === 'confirm' || parsedAction === 'restore') {
+        draft.applying = true;
+      }
+    }
+
+    await respondCallback(component ? { type: INTERACTION_CALLBACK_DEFERRED_UPDATE_MESSAGE }
+      : { type: INTERACTION_CALLBACK_DEFERRED_CHANNEL_MESSAGE, data: { flags: EPHEMERAL_FLAG } });
+
+    const appId = String(interaction.application_id || '');
+    const patchOriginal = async (payload) => {
+      const res = await rest('PATCH', `/webhooks/${appId}/${interactionToken}/messages/@original`, token, {
+        ...payload,
+        allowed_mentions: { parse: [] },
+      }, 3, apiBase);
+      if (!res.ok) {
+        throw new Error(`Discord interaction patch HTTP ${res.status}: ${String(res.raw || '').slice(0, 200)}`);
+      }
+      return res;
+    };
+
+    try {
+      const liveClone = store.findCloneByThread(channelId);
+      if (!liveClone || liveClone.status === 'archived') {
+        switchDrafts.delete(draft.draftId);
+        await patchOriginal({ embeds: [{ title: '⚠️ 操作已失效', description: '当前任务已归档或不存在。' }], components: [] });
+        return result;
+      }
+
+      if (!id) {
+        const curCat = await getCatalogFn(draft.engine, liveCfg.agents[draft.engine], { config: liveCfg });
+        const curEff = resolveEffectiveCloneSettings(liveClone, liveCfg.agents[liveClone.runtime_agent], curCat);
+        draft.model = curEff.model.value;
+        draft.effort = curEff.modelEntry?.embeddedEffort ? '' : curEff.effort.value;
+        const view = await prepareSwitchView({ cfg: liveCfg, store, clone: liveClone, draft, getCatalogFn, channel: channelId });
+        await patchOriginal(view.panel);
+        store?.recordMetric?.('slash_ok', 1);
+        return result;
+      }
+
+      if (parsedAction === 'restore') {
+        const restored = await store.restoreCloneFromFailedHandoff(liveClone.clone_id);
+        switchDrafts.delete(draft.draftId);
+        await patchOriginal(switchRestoredPanel({
+          cfg: liveCfg,
+          channel: channelId,
+          restoredRuntime: restored.runtime_agent,
+          restoredModel: restored.model,
+          restoredEffort: restored.reasoning_effort,
+        }));
+        store?.recordMetric?.('slash_ok', 1);
+        return result;
+      }
+
+      if (parsedAction === 'eng' || parsedAction === 'mod' || parsedAction === 'eff') {
+        const targets = listSwitchableAgents(liveCfg, liveClone, userId, { isOwner: owner });
+        const values = interaction.data?.values;
+        if (!Array.isArray(values) || values.length !== 1) throw new Error('invalid switch selection');
+        const nav = /^__opt(?:prev|next):(\d+)$/.exec(values[0]);
+        if (parsedAction === 'eng') {
+          if (nav) {
+            draft.engPage = Number(nav[1]);
+          } else {
+            const nextEngine = resolveToken(targets, values[0]);
+            if (nextEngine !== draft.engine) {
+              draft.engine = nextEngine;
+              draft.modPage = 1;
+              const nextCat = await getCatalogFn(nextEngine, liveCfg.agents[nextEngine], { config: liveCfg });
+              if (nextEngine === liveClone.runtime_agent) {
+                const eff = resolveEffectiveCloneSettings(liveClone, liveCfg.agents[nextEngine], nextCat);
+                draft.model = eff.model.value;
+                draft.effort = eff.modelEntry?.embeddedEffort ? '' : eff.effort.value;
+              } else {
+                const m = nextCat.models.find(x => x.id === nextCat.defaultModel) || nextCat.models[0];
+                draft.model = m?.id || '';
+                const cfgEff = String(liveCfg.agents[nextEngine]?.runtime_options?.reasoning_effort || '').trim().toLowerCase();
+                draft.effort = m?.embeddedEffort ? '' : (cfgEff && m?.efforts?.includes(cfgEff) ? cfgEff : (m?.defaultEffort || ''));
+              }
+            }
+          }
+        } else if (parsedAction === 'mod') {
+          if (nav) {
+            draft.modPage = Number(nav[1]);
+          } else {
+            const cat = await getCatalogFn(draft.engine, liveCfg.agents[draft.engine], { config: liveCfg });
+            const nextModel = resolveToken(cat.models.map(m => m.id), values[0]);
+            draft.model = nextModel;
+            const entry = cat.models.find(m => m.id === nextModel);
+            if (entry?.embeddedEffort) {
+              draft.effort = '';
+            } else if (entry?.efforts?.length > 0) {
+              if (!entry.efforts.includes(draft.effort)) {
+                draft.effort = entry.defaultEffort || entry.efforts[0] || '';
+              }
+            } else {
+              draft.effort = '';
+            }
+          }
+        } else {
+          const cat = await getCatalogFn(draft.engine, liveCfg.agents[draft.engine], { config: liveCfg });
+          const entry = cat.models.find(m => m.id === draft.model);
+          const allowedEff = entry && !entry.embeddedEffort ? (entry.efforts || []) : [];
+          draft.effort = resolveToken(allowedEff, values[0]);
+        }
+        const view = await prepareSwitchView({ cfg: liveCfg, store, clone: liveClone, draft, getCatalogFn, channel: channelId });
+        await patchOriginal(view.panel);
+        store?.recordMetric?.('slash_ok', 1);
+        return result;
+      }
+
+      if (parsedAction === 'back') {
+        const view = await prepareSwitchView({ cfg: liveCfg, store, clone: liveClone, draft, getCatalogFn, channel: channelId });
+        await patchOriginal(view.panel);
+        store?.recordMetric?.('slash_ok', 1);
+        return result;
+      }
+
+      const view = await prepareSwitchView({ cfg: liveCfg, store, clone: liveClone, draft, getCatalogFn, channel: channelId });
+      const crossEngine = draft.engine !== liveClone.runtime_agent;
+      const curEffVal = view.currentEffective.modelEntry?.embeddedEffort ? '' : view.currentEffective.effort.value;
+      const nextEffVal = view.catalog.models.find(m => m.id === draft.model)?.embeddedEffort ? '' : draft.effort;
+      const dirty = crossEngine || draft.model !== view.currentEffective.model.value || nextEffVal !== curEffVal;
+      if (!dirty || !view.compat.ok || (crossEngine && !view.readiness.ready)) {
+        await patchOriginal(view.panel);
+        return result;
+      }
+
+      if (parsedAction === 'step2') {
+        await patchOriginal(switchHighCostConfirmPanel({
+          cfg: liveCfg,
+          channel: channelId,
+          clone: liveClone,
+          draft,
+          catalog: view.catalog,
+          highCostWarning: view.highCostWarning,
+          readiness: view.readiness,
+        }));
+        store?.recordMetric?.('slash_ok', 1);
+        return result;
+      }
+
+      if (parsedAction === 'apply' && view.highCostWarning) {
+        await patchOriginal(switchHighCostConfirmPanel({
+          cfg: liveCfg,
+          channel: channelId,
+          clone: liveClone,
+          draft,
+          catalog: view.catalog,
+          highCostWarning: view.highCostWarning,
+          readiness: view.readiness,
+        }));
+        return result;
+      }
+
+      // Apply / Confirm
+      if (liveClone.status === 'running') {
+        await store.setPendingCloneSwitch(liveClone.clone_id, crossEngine
+          ? { kind: 'cross_engine', toRuntime: draft.engine, model: draft.model, reasoning_effort: nextEffVal }
+          : { kind: 'same_engine', model: draft.model, reasoning_effort: nextEffVal });
+        switchDrafts.delete(draft.draftId);
+        await patchOriginal(switchAppliedPanel({
+          cfg: liveCfg,
+          channel: channelId,
+          fromRuntime: liveClone.runtime_agent,
+          toRuntime: draft.engine,
+          fromModel: view.currentEffective.model.value,
+          toModel: draft.model,
+          fromEffort: curEffVal,
+          toEffort: nextEffVal,
+          queued: true,
+          crossEngine,
+        }));
+        store?.recordMetric?.('slash_ok', 1);
+        return result;
+      }
+
+      if (!crossEngine) {
+        await store.updateClonePreferences(liveClone.clone_id, {
+          model: draft.model,
+          reasoning_effort: nextEffVal,
+        });
+        switchDrafts.delete(draft.draftId);
+        await patchOriginal(switchAppliedPanel({
+          cfg: liveCfg,
+          channel: channelId,
+          fromRuntime: liveClone.runtime_agent,
+          toRuntime: draft.engine,
+          fromModel: view.currentEffective.model.value,
+          toModel: draft.model,
+          fromEffort: curEffVal,
+          toEffort: nextEffVal,
+          queued: false,
+          crossEngine: false,
+        }));
+        store?.recordMetric?.('slash_ok', 1);
+        return result;
+      }
+
+      // Cross-engine immediate smart handoff
+      const handoffRes = await buildHandoffFn({
+        config: liveCfg,
+        store,
+        clone: liveClone,
+        toRuntime: draft.engine,
+      });
+      if (!handoffRes?.ok || !handoffRes.handoffPath) {
+        await patchOriginal({
+          embeds: [{
+            title: '⛔ 无法完成跨引擎交接',
+            description: `<#${channelId}>\n${handoffRes?.message || '未能生成有效交接摘要，已安全保留在原引擎会话。'}`,
+            color: 0xe74c3c,
+          }],
+          components: [],
+        });
+        switchDrafts.delete(draft.draftId);
+        return result;
+      }
+
+      await store.switchCloneRuntime(liveClone.clone_id, {
+        toRuntime: draft.engine,
+        mode: 'summary',
+        handoffPath: handoffRes.handoffPath,
+        model: draft.model,
+        reasoningEffort: nextEffVal,
+        managedHandoff: true,
+        preserveSourceSession: true,
+      });
+      switchDrafts.delete(draft.draftId);
+      await patchOriginal(switchAppliedPanel({
+        cfg: liveCfg,
+        channel: channelId,
+        fromRuntime: liveClone.runtime_agent,
+        toRuntime: draft.engine,
+        fromModel: view.currentEffective.model.value,
+        toModel: draft.model,
+        fromEffort: curEffVal,
+        toEffort: nextEffVal,
+        queued: false,
+        crossEngine: true,
+        handoffDetail: handoffRes.mode === 'copy_user_handoff'
+          ? '已从工作区 `handoff.md` 生成受管一次性交接副本；新引擎首次成功读取后自动清理，原文件保持不动。'
+          : '已由原引擎生成一次性交接摘要；新引擎首次成功读取后自动清理临时副本，失败可无损恢复原会话。',
+      }));
+      store?.recordMetric?.('slash_ok', 1);
+      return result;
+    } catch (err) {
+      if (draft && !['apply', 'confirm', 'restore'].includes(parsedAction)) {
+        // Keep draft usable for transient UI errors unless applying.
+      } else if (draft) {
+        draft.applying = false;
+      }
+      await patchOriginal({
+        embeds: [{ title: '⚠️ 切换操作失败', description: String(err?.message || err).slice(0, 500), color: 0xe74c3c }],
+        components: [],
+      }).catch(() => {});
+      store?.recordMetric?.('slash_err', 1);
+      return { handled: true, type: component ? 'component' : 'command', name: 'switch', error: err?.message || String(err) };
+    } finally {
+      if (draft) draft.applying = false;
+    }
   }
 
   if (cmdName === 'quota') {

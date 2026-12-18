@@ -1,6 +1,9 @@
 import { expandPath } from '../../core/config.mjs';
 import {
   canonicalPath,
+  detectEmbeddedEffort,
+  isEffortAllowed,
+  isModelAllowed,
   latestThreadId,
   PushRuntimeAdapter,
   resumeThread,
@@ -79,6 +82,9 @@ export function resolveAgyCliOverrides(agentCfg, items = []) {
     }
     model = reqModel;
   }
+  if (model && !isModelAllowed(model, opts.allowed_models)) {
+    throw new Error(`agy-cli override rejected: model "${model}" is not in allowed_models`);
+  }
 
   const reqEffortRaw = overrides.reasoning_effort !== undefined ? overrides.reasoning_effort : overrides.effort;
   if (reqEffortRaw !== undefined) {
@@ -87,6 +93,11 @@ export function resolveAgyCliOverrides(agentCfg, items = []) {
       throw new Error(`agy-cli override rejected: invalid effort "${reqEffort}"`);
     }
     effort = reqEffort;
+  }
+  if (detectEmbeddedEffort(model)) {
+    effort = '';
+  } else if (effort && !isEffortAllowed(effort, opts.allowed_efforts)) {
+    throw new Error(`agy-cli override rejected: effort "${effort}" is not in allowed_efforts`);
   }
 
   let ephemeral = Boolean(opts.ephemeral);

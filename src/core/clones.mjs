@@ -48,6 +48,15 @@ export function normalizeClone(record, existing = []) {
     last_run_at: Number.isFinite(lastRun) && lastRun > 0 ? lastRun : 0,
     last_error: text(record.last_error), handoff_path: text(record.handoff_path),
     pending_handoff: Boolean(record.pending_handoff),
+    handoff_managed: Boolean(record.handoff_managed),
+    handoff_source_runtime: text(record.handoff_source_runtime),
+    handoff_source_model: text(record.handoff_source_model),
+    handoff_source_effort: text(record.handoff_source_effort),
+    model: text(record.model),
+    reasoning_effort: text(record.reasoning_effort),
+    pending_switch: record.pending_switch && typeof record.pending_switch === 'object' && !Array.isArray(record.pending_switch)
+      ? { ...record.pending_switch }
+      : null,
     status, trust_domain: text(record.trust_domain),
     allow_peer_to: record.allow_peer_to ?? [], deny_peer_to: record.deny_peer_to ?? [],
     created_at: record.created_at ?? Date.now(), updated_at: record.updated_at ?? record.created_at ?? Date.now(),

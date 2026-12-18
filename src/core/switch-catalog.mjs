@@ -1,0 +1,419 @@
+import { execFile, spawn } from 'node:child_process';
+import {
+  detectEmbeddedEffort,
+  isEffortAllowed,
+  isModelAllowed,
+  matchesModelPattern,
+} from '../adapters/runtime/push-runner.mjs';
+import { getRuntimeAdapter } from '../adapters/runtime/registry.mjs';
+import { expandPath } from './config.mjs';
+import { killProcessGroup, resolveQuotaBins, runSingleFlight, stripAnsiForTui } from './quota.mjs';
+
+export { detectEmbeddedEffort, isEffortAllowed, isModelAllowed };
+export const CODEX_VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+export const HIGH_COST_EFFORTS = new Set(['xhigh', 'max', 'ultra', 'persistent']);
+const CATALOG_TTL_MS = 5 * 60 * 1000;
+const catalogCache = new Map();
+
+export const EFFORT_LABELS = {
+  none: '无思考',
+  low: '低（low）',
+  medium: '中（medium）',
+  high: '高（high）',
+  xhigh: '极高（xhigh）',
+  max: '最大（max）',
+  ultra: 'Ultra（ultra）',
+  persistent: '持久（persistent）',
+};
+
+export function clearSwitchCatalogCache() {
+  catalogCache.clear();
+}
+
+export function isPushRuntime(agentCfg) {
+  try {
+    return getRuntimeAdapter(agentCfg?.runtime).mode === 'push';
+  } catch {
+    return false;
+  }
+}
+
+export function listSwitchableAgents(cfg, clone, userId, { isOwner = false } = {}) {
+  const agents = cfg?.agents || {};
+  const bindings = Array.isArray(cfg?.channels?.discord?.bindings) ? cfg.channels.discord.bindings : [];
+  const staticBound = new Set(bindings.filter((b) => b && b.enabled !== false && b.agent).map((b) => b.agent));
+  const cloneDomain = String(clone?.trust_domain || agents?.[clone?.owner]?.trust_domain || '').trim() || 'default';
+  const user = cfg?.users?.[String(userId || '')];
+  const userAllowed = Array.isArray(user?.allowed_agents) && user.allowed_agents.length > 0
+    ? user.allowed_agents
+    : isOwner ? ['*'] : [];
+
+  const isTargetPermitted = (id, agentCfg) => {
+    if (!isPushRuntime(agentCfg)) return false;
+    if (!userAllowed.includes('*') && !userAllowed.includes(id)) return false;
+    if (id === clone?.runtime_agent) return true;
+    if (agentCfg?.switchable === false) return false;
+    if (agentCfg?.switchable !== true) {
+      if (staticBound.has(id)) return false;
+      const opts = agentCfg?.runtime_options || {};
+      if (opts.system_prompt || opts.system_prompt_file) return false;
+    }
+    const targetDomain = String(agentCfg?.trust_domain || '').trim();
+    if (targetDomain && targetDomain !== cloneDomain) return false;
+    const denyTo = Array.isArray(agentCfg?.deny_peer_to) ? agentCfg.deny_peer_to : [];
+    if (denyTo.includes(`domain:${cloneDomain}`) || denyTo.includes(clone?.owner) || denyTo.includes(clone?.clone_id)) {
+      return false;
+    }
+    const cloneDeny = Array.isArray(clone?.deny_peer_to) ? clone.deny_peer_to : [];
+    if (cloneDeny.includes(id) || (targetDomain && cloneDeny.includes(`domain:${targetDomain}`))) {
+      return false;
+    }
+    return true;
+  };
+
+  const eligible = Object.keys(agents).filter((id) => isTargetPermitted(id, agents[id])).sort();
+  if (clone?.runtime_agent && eligible.includes(clone.runtime_agent)) {
+    return [clone.runtime_agent, ...eligible.filter((id) => id !== clone.runtime_agent)];
+  }
+  return eligible;
+}
+
+function runCommandText(bin, args, timeoutMs = 5000, env) {
+  return new Promise((resolve) => {
+    execFile(bin, args, { timeout: timeoutMs, encoding: 'utf8', maxBuffer: 1024 * 1024, ...(env ? { env } : {}) }, (err, stdout, stderr) => {
+      resolve({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || ''), error: err?.message || '' });
+    });
+  });
+}
+
+function probeCodexModelList(codexBin, timeoutMs = 5000, env) {
+  return new Promise((resolve) => {
+    const budget = Math.max(1000, Number(timeoutMs) || 5000);
+    let child;
+    let settled = false;
+    let buffer = '';
+    let sentList = false;
+    let clearHardKill = () => {};
+
+    const finish = (models) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child?.stdin?.end(); } catch {}
+      clearHardKill = killProcessGroup(child);
+      resolve(models);
+    };
+
+    try {
+      child = spawn(codexBin, ['app-server'], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+        ...(env ? { env } : {}),
+      });
+    } catch {
+      resolve(null);
+      return;
+    }
+
+    const timer = setTimeout(() => finish(null), budget);
+    timer.unref?.();
+
+    const writeMsg = (obj) => {
+      if (!settled && child.stdin?.writable) {
+        try { child.stdin.write(JSON.stringify(obj) + '\n'); } catch {}
+      }
+    };
+
+    child.on('error', () => finish(null));
+    child.on('close', () => {
+      clearHardKill();
+      finish(null);
+    });
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk) => {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id === 1 && !sentList) {
+          if (msg.error) return finish(null);
+          sentList = true;
+          writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
+          writeMsg({ jsonrpc: '2.0', id: 2, method: 'model/list', params: {} });
+        } else if (msg.id === 2) {
+          if (msg.error || !Array.isArray(msg.result?.data)) return finish(null);
+          const models = msg.result.data
+            .filter((m) => m && !m.hidden && (m.id || m.model))
+            .map((m) => {
+              const id = String(m.id || m.model).trim();
+              const efforts = (Array.isArray(m.supportedReasoningEfforts) ? m.supportedReasoningEfforts : [])
+                .map((e) => String(e?.reasoningEffort || e || '').trim().toLowerCase())
+                .filter((e) => CODEX_VALID_REASONING_EFFORTS.has(e));
+              return {
+                id,
+                label: String(m.displayName || id).trim(),
+                efforts: [...new Set(efforts)],
+                defaultEffort: String(m.defaultReasoningEffort || '').trim().toLowerCase(),
+                embeddedEffort: '',
+                isDefault: Boolean(m.isDefault),
+              };
+            });
+          return finish(models);
+        }
+      }
+    });
+
+    writeMsg({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'agent-relay', version: '0.1' } } });
+  });
+}
+
+export function parseAgyModelsOutput(raw) {
+  const clean = stripAnsiForTui(raw);
+  const models = [];
+  const seen = new Set();
+  for (const line of clean.split(/[\r\n]+/)) {
+    const trimmed = line.trim();
+    if (!trimmed || /fetching available models|usage:|error:/i.test(trimmed)) continue;
+    const match = trimmed.match(/^([a-z0-9][a-z0-9._-]+)(?:\t+|\s{2,})(.+)$/i);
+    if (!match) continue;
+    const id = match[1].trim();
+    const label = match[2].trim();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const embeddedEffort = detectEmbeddedEffort(id, label);
+    models.push({
+      id,
+      label,
+      efforts: [],
+      defaultEffort: '',
+      embeddedEffort,
+      isDefault: false,
+    });
+  }
+  return models;
+}
+
+export function parseGrokModelsOutput(raw) {
+  const clean = stripAnsiForTui(raw);
+  let defaultModel = '';
+  const defMatch = clean.match(/Default model:\s*([a-z0-9._:\[\]=-]+)/i);
+  if (defMatch) defaultModel = defMatch[1].trim();
+  const models = [];
+  const seen = new Set();
+  for (const line of clean.split('\n')) {
+    const match = line.match(/^\s*[*•-]\s+([a-z0-9][a-z0-9._:\[\]=-]*)/i);
+    if (!match) continue;
+    const id = match[1].trim();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    models.push({
+      id,
+      label: id,
+      efforts: [],
+      defaultEffort: '',
+      embeddedEffort: '',
+      isDefault: id === defaultModel || /\(default\)/i.test(line),
+    });
+  }
+  return { defaultModel, models };
+}
+
+function buildCatalogFallback(opts) {
+  const ids = [];
+  if (typeof opts?.model === 'string' && opts.model.trim()) ids.push(opts.model.trim());
+  for (const pat of Array.isArray(opts?.allowed_models) ? opts.allowed_models : []) {
+    const s = String(pat || '').trim();
+    if (s && !s.includes('*') && !ids.includes(s)) ids.push(s);
+  }
+  return ids.map((id) => ({
+    id,
+    label: id,
+    efforts: [],
+    defaultEffort: '',
+    embeddedEffort: detectEmbeddedEffort(id),
+    isDefault: id === opts?.model,
+  }));
+}
+
+export async function getEngineCatalog(agentId, agentCfg, {
+  config = {},
+  env = process.env,
+  homeDir,
+  timeoutMs = 5000,
+  bypassCache = false,
+} = {}) {
+  const runtime = String(agentCfg?.runtime || '').trim();
+  const opts = agentCfg?.runtime_options || {};
+  const quotaBins = resolveQuotaBins(config, { env, homeDir });
+  const bin = opts.command ? expandPath(String(opts.command))
+    : opts.bin ? expandPath(String(opts.bin))
+    : runtime === 'codex-exec' ? quotaBins.codexBin
+    : runtime === 'agy-cli' ? quotaBins.agyBin
+    : runtime === 'grok-cli' ? quotaBins.grokBin
+    : '';
+
+  const cacheKey = `${runtime}:${bin}`;
+  let base = null;
+  if (!bypassCache) {
+    const cached = catalogCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < CATALOG_TTL_MS) {
+      base = cached.value;
+    }
+  }
+
+  if (!base) {
+    base = await runSingleFlight(`catalog:${cacheKey}`, async () => {
+      let models = null;
+      let source = 'fallback';
+      if (runtime === 'codex-exec' && bin) {
+        models = await probeCodexModelList(bin, timeoutMs, env);
+        if (models?.length) source = 'cli:codex app-server';
+      } else if (runtime === 'agy-cli' && bin) {
+        const res = await runCommandText(bin, ['models'], timeoutMs, env);
+        const parsed = parseAgyModelsOutput(res.stdout);
+        if (parsed.length) {
+          models = parsed;
+          source = 'cli:agy models';
+        }
+      } else if (runtime === 'grok-cli' && bin) {
+        const res = await runCommandText(bin, ['models'], timeoutMs, env);
+        const parsed = parseGrokModelsOutput(res.stdout);
+        if (parsed.models.length) {
+          models = parsed.models;
+          source = 'cli:grok models';
+        }
+      }
+      const value = { source, models: models || [] };
+      if (source !== 'fallback') {
+        catalogCache.set(cacheKey, { at: Date.now(), value });
+      }
+      return value;
+    });
+  }
+
+  const allowedModels = Array.isArray(opts.allowed_models) ? opts.allowed_models : null;
+  const allowedEfforts = Array.isArray(opts.allowed_efforts) ? opts.allowed_efforts : null;
+  let models = (base.models.length ? base.models : buildCatalogFallback(opts))
+    .map((m) => {
+      let efforts = [...(m.efforts || [])];
+      if (!m.embeddedEffort && runtime === 'grok-cli') {
+        if (Array.isArray(opts.model_efforts?.[m.id])) efforts = opts.model_efforts[m.id];
+        else if (Array.isArray(opts.supported_efforts)) efforts = opts.supported_efforts;
+      } else if (!m.embeddedEffort && runtime === 'agy-cli' && Array.isArray(opts.supported_efforts)) {
+        efforts = opts.supported_efforts;
+      }
+      if (m.embeddedEffort) efforts = [];
+      else efforts = efforts.filter((e) => isEffortAllowed(e, allowedEfforts));
+      return { ...m, efforts };
+    })
+    .filter((m) => isModelAllowed(m.id, allowedModels));
+
+  const configuredModel = typeof opts.model === 'string' ? opts.model.trim() : '';
+  if (configuredModel && isModelAllowed(configuredModel, allowedModels) && !models.some((m) => m.id === configuredModel)) {
+    models = [{
+      id: configuredModel,
+      label: configuredModel,
+      efforts: Array.isArray(opts.supported_efforts) ? opts.supported_efforts.filter((e) => isEffortAllowed(e, allowedEfforts)) : [],
+      defaultEffort: String(opts.reasoning_effort || opts.effort || '').trim().toLowerCase(),
+      embeddedEffort: detectEmbeddedEffort(configuredModel),
+      isDefault: true,
+    }, ...models];
+  }
+
+  const defaultModel = configuredModel || models.find((m) => m.isDefault)?.id || models[0]?.id || '';
+  return {
+    agentId,
+    runtime,
+    source: base.source,
+    defaultModel,
+    models,
+  };
+}
+
+export function resolveEffectiveCloneSettings(clone, agentCfg, catalog) {
+  const opts = agentCfg?.runtime_options || {};
+  const cloneModel = String(clone?.model || '').trim();
+  const cfgModel = String(opts.model || '').trim();
+  const cliDefault = String(catalog?.defaultModel || '').trim();
+  const modelValue = cloneModel || cfgModel || cliDefault;
+  const modelSource = cloneModel ? 'clone' : cfgModel ? 'config_default' : cliDefault ? 'cli_default' : 'unknown';
+  const entry = catalog?.models?.find((m) => m.id === modelValue) || null;
+  const modelLabel = !modelValue
+    ? '未知（默认）'
+    : modelSource === 'clone'
+      ? (entry?.label || modelValue)
+      : `${entry?.label || modelValue}（默认）`;
+
+  const embedded = entry?.embeddedEffort || detectEmbeddedEffort(modelValue);
+  const cloneEffort = String(clone?.reasoning_effort || '').trim().toLowerCase();
+  const cfgEffort = String(opts.reasoning_effort ?? opts.effort ?? '').trim().toLowerCase();
+  const modelDefaultEffort = String(entry?.defaultEffort || '').trim().toLowerCase();
+
+  let effort;
+  if (embedded) {
+    effort = { value: embedded, source: 'embedded', label: `${EFFORT_LABELS[embedded] || embedded}（模型内置）` };
+  } else if (cloneEffort) {
+    effort = { value: cloneEffort, source: 'clone', label: EFFORT_LABELS[cloneEffort] || cloneEffort };
+  } else if (cfgEffort) {
+    effort = { value: cfgEffort, source: 'config_default', label: `${EFFORT_LABELS[cfgEffort] || cfgEffort}（默认）` };
+  } else if (modelDefaultEffort) {
+    effort = { value: modelDefaultEffort, source: 'model_default', label: `${EFFORT_LABELS[modelDefaultEffort] || modelDefaultEffort}（默认）` };
+  } else if (agentCfg?.runtime === 'grok-cli' && (!entry || entry.efforts.length === 0)) {
+    effort = { value: '', source: 'unsupported', label: '未暴露（按模型默认）' };
+  } else {
+    effort = { value: '', source: 'unknown', label: '默认（未确认）' };
+  }
+
+  return {
+    model: { value: modelValue, source: modelSource, label: modelLabel },
+    effort,
+    modelEntry: entry,
+  };
+}
+
+export function checkSameEngineOverrideCompatibility(runtimeName, { model = '', effort = '', catalog = null, agentCfg = null } = {}) {
+  const opts = agentCfg?.runtime_options || {};
+  if (model && !isModelAllowed(model, opts.allowed_models)) {
+    return { ok: false, reason: `模型 \`${model}\` 不在当前 Relay 白名单（allowed_models）内。` };
+  }
+  const embedded = detectEmbeddedEffort(model);
+  if (!embedded && effort && !isEffortAllowed(effort, opts.allowed_efforts)) {
+    return { ok: false, reason: `强度 \`${effort}\` 不在当前 Relay 白名单（allowed_efforts）内。` };
+  }
+  const entry = model ? catalog?.models?.find((m) => m.id === model) : null;
+  if (!embedded && effort) {
+    if (runtimeName === 'codex-exec' && !CODEX_VALID_REASONING_EFFORTS.has(effort)) {
+      return { ok: false, reason: `Codex 不支持思考强度 \`${effort}\`。` };
+    }
+    if (entry?.efforts?.length > 0 && !entry.efforts.includes(effort)) {
+      return { ok: false, reason: `模型 \`${model}\` 不支持思考强度 \`${effort}\`。` };
+    }
+    if (runtimeName === 'grok-cli' && (!entry || entry.efforts.length === 0)) {
+      return { ok: false, reason: `当前 Grok 模型 \`${model || '默认'}\` 未确认支持独立思考强度参数，已拦截以避免静默失效。` };
+    }
+  }
+  return { ok: true };
+}
+
+export function getHighCostWarning({ model = '', effort = '', agentCfg = null } = {}) {
+  const embedded = detectEmbeddedEffort(model);
+  const effectiveEffort = (embedded || String(effort || '').trim()).toLowerCase();
+  const extraHighModels = Array.isArray(agentCfg?.runtime_options?.high_cost_models)
+    ? agentCfg.runtime_options.high_cost_models
+    : [];
+  const reasons = [];
+  if (HIGH_COST_EFFORTS.has(effectiveEffort)) {
+    reasons.push(`高强度推理（${EFFORT_LABELS[effectiveEffort] || effectiveEffort}）`);
+  }
+  if (/(?:^|[-_])(opus|orchestrator|ultra|max)(?:$|[-_])/i.test(String(model || ''))
+    || extraHighModels.some((pat) => matchesModelPattern(model, pat))) {
+    reasons.push(`高耗额模型（${model}）`);
+  }
+  if (!reasons.length) return '';
+  return `所选配置包含${reasons.join('、')}，额度消耗显著更高。`;
+}

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { EFFORT_LABELS, getHighCostWarning } from '../../core/switch-catalog.mjs';
 
 const BJT_OFFSET_MS = 8 * 3600_000;
 const WEEKDAYS_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -258,53 +259,276 @@ export function taskPanel(cfg, clones, scope, archived, team, group, channel, wa
     button(`relay:task:view:${1 - flag}:${key}`, archived ? '⬅️ 返回未归档' : '📦 查看已归档'),
     refresh(`relay:task:refresh:${flag}:${key}`),
   ];
-  if (channel) actions.push(button(`relay:task:arch:${tokenFor(channel)}:${flag}:${key}`, '🗂️ 归档当前任务', 4));
   components.push(row(...actions));
   const visible = clones.filter(c => scope === '*' || c.owner === scope);
   return { embeds: [buildTaskEmbed(visible, scope, cfg, archived, waitingPeers)], components };
 }
 
-export function archivePanel(cfgOrChannel, channel, clone, flag, key) {
-  const cfg = typeof cfgOrChannel === 'string' ? null : cfgOrChannel;
-  const resolvedChannel = typeof cfgOrChannel === 'string' ? cfgOrChannel : channel;
-  const targetClone = typeof cfgOrChannel === 'string' ? channel : clone;
-  const resolvedFlag = typeof cfgOrChannel === 'string' ? clone : flag;
-  const resolvedKey = typeof cfgOrChannel === 'string' ? flag : key;
-  const runtimeLabel = cfg
-    ? resolveAgentLabels(cfg, [...Object.keys(cfg?.agents || {}), targetClone.runtime_agent])(targetClone.runtime_agent)
-    : targetClone.runtime_agent;
-  return { embeds: [{ title: '🗂️ 确认归档当前任务？',
-    description: `<#${resolvedChannel}> · ${short(runtimeLabel)} · ${TASK_STATES[targetClone.status]?.[1] || '未知状态'}` }],
-    components: [row(button('relay:task:archok:' + tokenFor(resolvedChannel), '✅ 确认归档', 4),
-      button(`relay:task:archno:${resolvedFlag}:${resolvedKey}`, '❌ 取消返回'))] };
+function formatEngineModelLines(agentLabel, modelLabel, effortLabel) {
+  return [
+    `・引擎：${agentLabel}`,
+    `・模型：${modelLabel || '未知（默认）'}`,
+    `・强度：${effortLabel || '默认（未确认）'}`,
+  ];
 }
 
-export function archivedPanel(channel, scope) {
-  return { embeds: [{ title: '📦 任务已归档', description: `<#${channel}>` }],
-    components: [row(button('relay:task:view:0:' + tokenFor(scope), '⬅️ 返回任务列表'))] };
+function summarizeSwitchTarget(draft, catalog, cfg, labels) {
+  const entry = catalog?.models?.find(m => m.id === draft.model) || null;
+  const modelText = entry?.label || draft.model || '默认模型';
+  const effortText = entry?.embeddedEffort
+    ? `${EFFORT_LABELS[entry.embeddedEffort] || entry.embeddedEffort}（模型内置）`
+    : draft.effort
+      ? (EFFORT_LABELS[draft.effort] || draft.effort)
+      : entry?.efforts?.length
+        ? (EFFORT_LABELS[entry.defaultEffort] || entry.defaultEffort || '模型默认')
+        : cfg?.agents?.[draft.engine]?.runtime === 'grok-cli'
+          ? '随模型默认（未暴露）'
+          : '默认（未指定）';
+  return { engineText: labels(draft.engine), modelText, effortText, entry };
 }
 
-export const modes = { summary: '📝 摘要交接', fresh: '🆕 全新开始' };
+export function switchDraftPanel({
+  cfg,
+  channel,
+  clone,
+  targets,
+  draft,
+  catalog,
+  currentEffective,
+  readiness,
+  compat,
+  highCostWarning = '',
+}) {
+  const labels = resolveAgentLabels(cfg, [...Object.keys(cfg?.agents || {}), clone.runtime_agent, ...targets]);
+  const target = summarizeSwitchTarget(draft, catalog, cfg, labels);
+  const engineChanged = draft.engine !== clone.runtime_agent;
+  const currentEffortComparable = currentEffective.modelEntry?.embeddedEffort ? '' : currentEffective.effort.value;
+  const nextEffortComparable = target.entry?.embeddedEffort ? '' : draft.effort;
+  const modelChanged = draft.model !== currentEffective.model.value;
+  const effortChanged = nextEffortComparable !== currentEffortComparable;
+  const dirty = engineChanged || modelChanged || effortChanged;
+  const busy = clone.status === 'running';
 
-export function switchPanel(cfg, channel, current, targets, target, mode, group, stamp) {
-  const name = resolveAgentLabels(cfg, [current, ...targets]);
-  const key = target ? tokenFor(target) : '';
-  return { embeds: [{ title: '🔄 切换执行引擎',
-    description: `<#${channel}>\n当前引擎　${name(current)}\n目标引擎　${target ? name(target) : '请选择'}\n交接方式　${modes[mode]}` }],
-    components: [
-      menu(`relay:switch:rt:${mode}:${group}`, '选择目标引擎', targets.map(id => option(name(id), id)), group, null, key),
-      row(...Object.entries(modes).map(([id, label]) =>
-        button(`relay:switch:mode:${id}:${group}:${stamp}:${key}`, label, id === mode ? 1 : 2))),
-      row(button(`relay:switch:ok:${mode}:${stamp}:${key}`, '✅ 确认切换', 3, !target),
-        button('relay:switch:cancel', '❌ 取消')),
-    ] };
+  const lines = [`<#${channel}>${busy ? ' · ⏳ **当前正在执行中**' : ''}`];
+  lines.push('', '**当前配置**');
+  lines.push(...formatEngineModelLines(labels(clone.runtime_agent), currentEffective.model.label, currentEffective.effort.label));
+
+  if (clone.pending_switch) {
+    const ps = clone.pending_switch;
+    const psLabel = ps.kind === 'cross_engine'
+      ? `切换至 ${labels(ps.toRuntime)}${ps.model ? ` / ${ps.model}` : ''}`
+      : `调整为 ${ps.model || currentEffective.model.value}${ps.reasoning_effort ? `（${ps.reasoning_effort}）` : ''}`;
+    lines.push('', `⏳ **已预约本轮结束后生效**：${psLabel}`);
+  }
+  if (clone.handoff_source_runtime && clone.status !== 'running') {
+    lines.push('', `🛟 **交接保护**：若目标引擎未能接续，可点下方「恢复原会话」无损退回 **${labels(clone.handoff_source_runtime)}**。`);
+  }
+
+  const modeTag = !dirty
+    ? '未修改'
+    : engineChanged
+      ? '跨引擎智能交接'
+      : '同引擎续接（保留会话）';
+  lines.push('', `**调整预览（${modeTag}）**`);
+  lines.push(`・引擎：${engineChanged ? `${labels(clone.runtime_agent)} → **${target.engineText}**` : target.engineText}`);
+  lines.push(`・模型：${modelChanged ? `${currentEffective.model.label} → **${target.modelText}**` : target.modelText}`);
+  lines.push(`・强度：${effortChanged ? `${currentEffective.effort.label} → **${target.effortText}**` : target.effortText}`);
+
+  if (dirty && !compat?.ok) {
+    lines.push('', `🚫 **兼容拦截**：${compat.reason}`);
+  } else if (dirty && !engineChanged) {
+    lines.push('', '🔒 **同引擎原地续接**：仅更新此分身持久偏好（重启保留），沿用现有会话上下文，不清空、不触发摘要。');
+  } else if (dirty && engineChanged) {
+    if (!readiness?.ready) {
+      lines.push('', `⛔ **暂不可跨引擎切换**：${readiness?.reason || '缺少有效交接上下文，拒绝静默空白切换。'}`);
+    } else if (readiness.requiresInference) {
+      lines.push('', '🧠 **智能一次性交接**：确认时将先调用当前引擎提炼结构化交接摘要（保留进度，会产生一次摘要推理）；新引擎首次成功读取后自动销毁临时副本，失败可无损恢复原会话。');
+    } else {
+      lines.push('', '📄 **智能一次性交接**：将基于当前工作区 `handoff.md` 生成受管一次性交接副本（不会删除你的原 `handoff.md`）；新引擎首次成功后自动清理临时副本。');
+    }
+  }
+
+  if (busy && dirty) {
+    lines.push('', '⏳ **忙时保护**：不会中断当前轮次，应用后将记入本轮结束自动切换。');
+  }
+  if (dirty && highCostWarning) {
+    lines.push('', `💸 **高耗额提醒**：${highCostWarning}（需下一步独立确认）`);
+  }
+
+  const components = [];
+  const engineItems = targets.map(id => option(
+    `${labels(id)}${id === clone.runtime_agent ? '（当前）' : ''}`,
+    id
+  ));
+  components.push(menu(
+    `relay:switch:eng:${draft.draftId}:${draft.engPage}`,
+    '选择执行引擎',
+    engineItems,
+    draft.engPage,
+    null,
+    tokenFor(draft.engine)
+  ));
+
+  const models = Array.isArray(catalog?.models) ? catalog.models : [];
+  if (models.length > 0) {
+    const modelItems = models.map(m => {
+      const tags = [];
+      if (m.id === currentEffective.model.value && draft.engine === clone.runtime_agent) tags.push('当前');
+      else if (m.isDefault) tags.push('默认');
+      if (getHighCostWarning({ model: m.id, agentCfg: cfg?.agents?.[draft.engine] })) tags.push('高耗');
+      const suffix = tags.length ? `（${tags.join('·')}）` : '';
+      return option(`${m.label || m.id}${suffix}`, m.id);
+    });
+    components.push(menu(
+      `relay:switch:mod:${draft.draftId}:${draft.modPage}`,
+      '选择模型',
+      modelItems,
+      draft.modPage,
+      null,
+      draft.model ? tokenFor(draft.model) : ''
+    ));
+  }
+
+  const efforts = target.entry && !target.entry.embeddedEffort ? (target.entry.efforts || []) : [];
+  if (efforts.length > 0) {
+    const effortItems = efforts.map(e => {
+      const tags = [];
+      if (e === target.entry.defaultEffort) tags.push('默认');
+      if (getHighCostWarning({ effort: e })) tags.push('高耗');
+      return option(`${EFFORT_LABELS[e] || e}${tags.length ? `·${tags.join('/')}` : ''}`, e);
+    });
+    components.push(menu(
+      `relay:switch:eff:${draft.draftId}`,
+      '选择思考强度',
+      effortItems,
+      1,
+      null,
+      draft.effort ? tokenFor(draft.effort) : ''
+    ));
+  }
+
+  const blocked = !dirty || !compat?.ok || (engineChanged && !readiness?.ready);
+  const actions = [];
+  if (highCostWarning) {
+    actions.push(button(`relay:switch:step2:${draft.draftId}`, '⚠️ 下一步：确认高耗额', 1, blocked));
+  } else {
+    actions.push(button(
+      `relay:switch:apply:${draft.draftId}`,
+      busy ? '⏳ 本轮结束后生效' : '✅ 应用更改',
+      3,
+      blocked
+    ));
+  }
+  if (clone.pending_switch) {
+    actions.push(button(`relay:switch:unqueue:${draft.draftId}`, '🗑️ 取消待生效', 2));
+  }
+  if (clone.handoff_source_runtime && clone.status !== 'running') {
+    actions.push(button(`relay:switch:restore:${draft.draftId}`, '↩️ 恢复原会话', 1));
+  }
+  actions.push(button(`relay:switch:cancel:${draft.draftId}`, '❌ 取消', 2));
+  components.push(row(...actions));
+
+  return {
+    embeds: [{
+      title: '🎛️ 调整当前任务引擎与模型',
+      description: lines.join('\n').slice(0, 3900),
+      color: blocked && dirty ? 0xe74c3c : highCostWarning ? 0xe67e22 : 0x3498db,
+    }],
+    components,
+  };
 }
 
-export function switchedPanel(cfg, channel, current, toRuntime, mode) {
-  const name = resolveAgentLabels(cfg, [...Object.keys(cfg?.agents || {}), current, toRuntime]);
-  return { embeds: [{ title: '✅ 已切换引擎',
-    description: `<#${channel}>\n${name(current)} → ${name(toRuntime)}\n交接方式　${modes[mode]}` }],
-    components: [] };
+export function switchHighCostConfirmPanel({
+  cfg,
+  channel,
+  clone,
+  draft,
+  catalog,
+  highCostWarning,
+  readiness,
+}) {
+  const labels = resolveAgentLabels(cfg, [...Object.keys(cfg?.agents || {}), clone.runtime_agent, draft.engine]);
+  const target = summarizeSwitchTarget(draft, catalog, cfg, labels);
+  const crossEngine = draft.engine !== clone.runtime_agent;
+  const busy = clone.status === 'running';
+  const lines = [
+    `<#${channel}>`,
+    '',
+    `目标配置：**${target.engineText}** · **${target.modelText}** · **${target.effortText}**`,
+    `💸 ${highCostWarning}`,
+  ];
+  if (crossEngine) {
+    lines.push(readiness?.requiresInference
+      ? '🧠 本次跨引擎切换将先执行一次交接摘要推理以保留进度。'
+      : '📄 本次跨引擎切换将生成受管一次性交接副本。');
+  }
+  if (busy) {
+    lines.push('⏳ 当前分身繁忙，确认后将在本轮结束后自动生效。');
+  }
+  return {
+    embeds: [{
+      title: '⚠️ 确认启用高耗额配置？',
+      description: lines.join('\n').slice(0, 3900),
+      color: 0xe67e22,
+    }],
+    components: [row(
+      button(`relay:switch:confirm:${draft.draftId}`, busy ? '⚠️ 确认预约高耗额' : '⚠️ 确认启用高耗额', 4),
+      button(`relay:switch:back:${draft.draftId}`, '⬅️ 返回调整', 2),
+      button(`relay:switch:cancel:${draft.draftId}`, '❌ 取消', 2),
+    )],
+  };
+}
+
+export function switchAppliedPanel({
+  cfg,
+  channel,
+  fromRuntime,
+  toRuntime,
+  fromModel,
+  toModel,
+  fromEffort,
+  toEffort,
+  queued = false,
+  crossEngine = false,
+  handoffDetail = '',
+}) {
+  const labels = resolveAgentLabels(cfg, [...Object.keys(cfg?.agents || {}), fromRuntime, toRuntime]);
+  const lines = [
+    `<#${channel}>`,
+    `・引擎：${crossEngine ? `${labels(fromRuntime)} → **${labels(toRuntime)}**` : labels(toRuntime)}`,
+    `・模型：${fromModel && fromModel !== toModel ? `${fromModel} → **${toModel || '默认'}**` : (toModel || '默认')}`,
+    ...(toEffort || fromEffort ? [`・强度：${fromEffort !== toEffort ? `${fromEffort || '默认'} → **${toEffort || '默认'}**` : (toEffort || '默认')}`] : []),
+    '',
+    queued
+      ? '⏳ 已预约在本轮执行结束后自动生效，当前任务不会被中断。'
+      : crossEngine
+        ? `🧠 ${handoffDetail || '已生成一次性交接摘要，将在新引擎首次执行并确认读取后自动清理。'}`
+        : '🔒 已写入当前分身持久偏好，后续轮次直接沿用原会话上下文生效。',
+  ];
+  return {
+    embeds: [{
+      title: queued ? '⏳ 已预约本轮结束后切换' : '✅ 已更新任务配置',
+      description: lines.join('\n').slice(0, 3900),
+      color: queued ? 0xf1c40f : 0x2ecc71,
+    }],
+    components: [],
+  };
+}
+
+export function switchRestoredPanel({ cfg, channel, restoredRuntime, restoredModel, restoredEffort }) {
+  const labels = resolveAgentLabels(cfg, [...Object.keys(cfg?.agents || {}), restoredRuntime]);
+  const lines = [
+    `<#${channel}>`,
+    `・引擎：**${labels(restoredRuntime)}**`,
+    ...(restoredModel ? [`・模型：${restoredModel}`] : []),
+    ...(restoredEffort ? [`・强度：${EFFORT_LABELS[restoredEffort] || restoredEffort}`] : []),
+    '',
+    '🛟 已清理临时交接副本并无损切回原引擎与原会话。',
+  ];
+  return {
+    embeds: [{ title: '↩️ 已恢复原会话', description: lines.join('\n'), color: 0x2ecc71 }],
+    components: [],
+  };
 }
 
 export function flowModel(cfg, clones, records) {

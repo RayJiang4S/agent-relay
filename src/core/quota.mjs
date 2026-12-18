@@ -13,7 +13,7 @@ function finiteNumber(v) {
   return v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null;
 }
 
-function runSingleFlight(key, fn) {
+export function runSingleFlight(key, fn) {
   if (inFlightProbes.has(key)) return inFlightProbes.get(key);
   const promise = Promise.resolve()
     .then(fn)
@@ -24,7 +24,7 @@ function runSingleFlight(key, fn) {
   return promise;
 }
 
-function killProcessGroup(child) {
+export function killProcessGroup(child) {
   if (!child?.pid) return () => {};
   const tryKill = (sig) => {
     if (process.platform !== 'win32') {
@@ -55,7 +55,7 @@ function isExecutableFile(filePath) {
   }
 }
 
-function expandHomeRef(raw, homeDir) {
+export function expandHomeRef(raw, homeDir) {
   const s = String(raw || '').trim();
   if (!s) return '';
   if (s === '~') return homeDir;

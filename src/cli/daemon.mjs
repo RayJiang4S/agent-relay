@@ -7,6 +7,7 @@ import { createChannelAdapter, hasChannelAdapter } from '../adapters/channel/reg
 import { getRuntimeAdapter, listRuntimeAdapters } from '../adapters/runtime/registry.mjs';
 import { formatPushErrorBody } from '../adapters/runtime/push-runner.mjs';
 import { loadConfig } from '../core/config.mjs';
+import { applyPendingCrossEngineSwitch } from '../core/handoff.mjs';
 import { isAgentRelayProcess, isPidAlive, terminateAndWait } from '../core/proc.mjs';
 import {
   buildDropAlertBody,
@@ -311,7 +312,34 @@ export async function cmdDaemon(positionals = [], flags = {}) {
       // Remove the registration synchronously, without holding the worker lock on Discord I/O.
       activeChannels.get('discord')?.finishPushRun({ store, run, aborted }).catch(() => {});
     };
-    return { onReply, onError, onRunStart, onRunFinish };
+    const onPendingCrossEngineSwitch = async ({ clone, pendingSwitch }) => {
+      let latestCfg = liveCfgFallback;
+      try { latestCfg = loadConfig(config.configPath); } catch {}
+      const targetCfg = latestCfg.agents?.[pendingSwitch?.toRuntime];
+      if (!targetCfg) return;
+      const targetRuntime = getRuntimeAdapter(targetCfg.runtime || 'wait-queue');
+      if (targetRuntime.mode !== 'push') return;
+      const targetCbs = buildPushCallbacks(latestCfg);
+      const res = await applyPendingCrossEngineSwitch({
+        config: latestCfg,
+        store,
+        clone,
+        pendingSwitch,
+        triggerDrain: (toId) => targetRuntime.triggerDrain(toId, targetCfg, store, targetCbs),
+      });
+      if (!res?.ok && clone.channel_id) {
+        const botAgent = clone.owner || latestCfg.watchdog?.notify_agent || clone.runtime_agent;
+        store.enqueueOutbox({
+          channel: 'discord',
+          agent: botAgent,
+          channelId: clone.channel_id,
+          body: `⚠️ 本轮结束后自动切换至 \`${pendingSwitch.toRuntime}\` 失败（${res?.message || res?.reason || '无法生成有效交接'}），已安全保留在原引擎会话。`,
+          plain: true,
+        });
+        triggerOutbox();
+      }
+    };
+    return { onReply, onError, onRunStart, onRunFinish, onPendingCrossEngineSwitch, config: liveCfgFallback };
   };
 
   const deliver = async (envelope, liveCfg = config) => {

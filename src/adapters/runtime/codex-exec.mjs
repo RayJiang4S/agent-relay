@@ -6,6 +6,8 @@ import { expandPath } from '../../core/config.mjs';
 import {
   asList,
   canonicalPath,
+  isEffortAllowed,
+  isModelAllowed,
   latestThreadId,
   PushRuntimeAdapter,
   resumeThread,
@@ -92,6 +94,9 @@ export function resolveCodexExecOverrides(agentCfg, items = []) {
     }
     model = reqModel;
   }
+  if (model && !isModelAllowed(model, opts.allowed_models)) {
+    throw new Error(`codex-exec override rejected: model "${model}" is not in allowed_models`);
+  }
 
   let reasoningEffort = baseEffort;
   if (overrides.reasoning_effort !== undefined) {
@@ -100,6 +105,9 @@ export function resolveCodexExecOverrides(agentCfg, items = []) {
       throw new Error(`codex-exec override rejected: invalid reasoning_effort "${reqEffort}"`);
     }
     reasoningEffort = reqEffort;
+  }
+  if (reasoningEffort && !isEffortAllowed(reasoningEffort, opts.allowed_efforts)) {
+    throw new Error(`codex-exec override rejected: reasoning_effort "${reasoningEffort}" is not in allowed_efforts`);
   }
 
   let serviceTier = baseTier;

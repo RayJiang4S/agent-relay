@@ -176,7 +176,7 @@ export function flowModel(cfg, clones, records) {
   const agents = new Set([...Object.keys(cfg.agents || {}), ...owners.values()].filter(Boolean));
   const actors = new Set(records.flatMap(r => [r.from, r.to]).filter(Boolean));
   const filters = new Map([['all', '🌐 全部成员']]);
-  for (const id of agents) filters.set('o:' + id, '本尊（含旗下分身）· ' + name(id));
+  for (const id of agents) filters.set('o:' + id, name(id));
   for (const id of owners.keys()) filters.set('c:' + id, '具体分身 · ' + name(id));
   for (const id of actors) if (!owners.has(id) && !agents.has(id)) filters.set('a:' + id, '流水节点 · ' + name(id));
   return { name, owners, records, filters };

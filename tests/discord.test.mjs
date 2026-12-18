@@ -1604,7 +1604,7 @@ test('flow resolves names, sanitizes mobile entries and preserves whole Unicode 
 
 test('flow exact endpoints, historical owners, long tokens and menu navigation retain page', async t => {
   const { store, invoke, initConfig } = interactionFixture(t);
-  initConfig.agents.unit = {};
+  initConfig.agents.unit = { name: '📡 协调员' };
   initConfig.agents.unit2 = {};
   const long = 'x'.repeat(150);
   store.readClones = () => [{ clone_id: 'old', owner: 'unit', status: 'archived' }];
@@ -1615,6 +1615,9 @@ test('flow exact endpoints, historical owners, long tokens and menu navigation r
   const card = await run('flow');
   assert.equal(card.data.flags, 64);
   const menu = controls(card)[0];
+  assert.equal(menu.options[0].label, '🌐 全部成员');
+  assert.equal(menu.options.find(o => o.value === 'o:unit')?.label, '📡 协调员');
+  assert.equal(menu.options.find(o => o.value === 'c:old')?.label, '具体分身 · old');
   const pick = value => run(menu.custom_id, value);
   for (const [key, count] of [['o:unit', 9], ['c:old', 1], ['a:node', 1]]) {
     assert.match((await pick(key)).data.embeds[0].title, new RegExp('共 ' + count + ' 条'));

@@ -22,7 +22,16 @@ export async function sendPeerMessage({
   const env = process.env;
   const context = { config, store, callerActor: env.AGENT_RELAY_ACTOR, callerOwner: env.AGENT_RELAY_OWNER };
   const from = resolveActor(fromAgent || env.AGENT_RELAY_ACTOR, context);
+  const recordFlow = (delivered, target = toAgent, thread = threadId) => {
+    try {
+      store?.recordPeerFlow?.({
+        from: from.actor || fromAgent || env.AGENT_RELAY_ACTOR || '', to: target || '',
+        kind, thread_id: thread, delivered, summary: body,
+      });
+    } catch { /* Cache failures must never change delivery outcomes. */ }
+  };
   const reject = error => {
+    recordFlow('rejected:' + error);
     store?.recordMetric?.('peer_rejected', 1, { agent: from.actor || fromAgent });
     return { ok: false, error };
   };
@@ -105,9 +114,11 @@ export async function sendPeerMessage({
       result = await runtime.deliver(toAgent, auth.toCfg, envelope, store, { awaitCompletion: true });
     }
   } catch (err) {
+    recordFlow('error:' + String(err?.message || err), to.actor, envelope.thread_id);
     if (track) store.updateSlaRequests(entries => entries.filter(e => e.id !== envelope.id));
     throw err;
   }
+  recordFlow(result.delivered, to.actor, envelope.thread_id);
   store.recordMetric?.('peer_sent', 1, { agent: fromAgent });
   store.log(
     `PEER ${fromAgent}->${to.actor} kind=${kind} hop=${hop}/${auth.effectiveMax} thread=${envelope.thread_id} delivered=${result.delivered}`

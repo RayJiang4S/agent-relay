@@ -1383,3 +1383,51 @@ test('discord send posts buttons on the final text chunk and the only embed', as
   assert.deepEqual(posts[1].components, posts[2].components);
   assert.equal(posts[2].embeds[0].title, 'Issue');
 });
+
+test('only coordinator defaults include flow and explicit selections override defaults', async () => {
+  const { buildGuildSlashCommands } = await import('../src/adapters/channel/discord-interactions.mjs');
+  const config = { watchdog: { notify_agent: 'hub' } };
+  const names = (agent, commands) => buildGuildSlashCommands(commands, { agent, config }).map(def => def.name);
+  const base = ['quota', 'status', 'task', 'switch'];
+  assert.deepEqual(names('hub'), [...base, 'flow']);
+  assert.deepEqual(names('worker'), base);
+  assert.deepEqual(names(undefined), base);
+  assert.deepEqual(names('worker', 'flow'), ['flow']);
+  assert.deepEqual(names('hub', 'quota'), ['quota']);
+  const [flow] = buildGuildSlashCommands(['flow']);
+  assert.deepEqual(flow.options.map(o => o.type), [3, 4, 5]);
+  assert.equal(flow.options[1].min_value, 1);
+  assert.equal(flow.options[1].max_value, 25);
+});
+
+test('flow enforces owner and coordinator, filters both endpoints and keeps newest whole lines', async t => {
+  const { store, invoke } = interactionFixture(t);
+  const metrics = [];
+  store.recordMetric = key => metrics.push(key);
+  const flow = async (options, user = 'admin', agent = 'hub') => (await invoke('flow', options, user, agent)).data;
+  for (const denied of [await flow({ public: true }, 'reader'), await flow({}, 'admin', 'local')]) {
+    assert.equal(denied.flags, 64);
+    assert.match(denied.content, /⛔/);
+  }
+  assert.deepEqual(metrics, ['slash_denied', 'slash_denied']);
+  const add = (from, to, delivered, summary, id) => store.recordPeerFlow({
+    from, to, delivered, kind: 'notify', summary, thread_id: 'discord:thread:' + id,
+  });
+  add('alpha', 'beta', 'awake', 'first', 101);
+  add('beta', 'alpha', 'rejected:blocked', 'second', 102);
+  add('gamma', 'beta', 'error:offline', 'third', 103);
+  const data = await flow({ agent: 'LPH' });
+  assert.equal(data.flags, 64);
+  assert.deepEqual(data.allowed_mentions, { parse: [] });
+  assert.match(data.embeds[0].description, /^\d\d:\d\d 📤 alpha → beta \| notify \| first <#101>\n\d\d:\d\d 🚫 beta → alpha \| notify \| second <#102>$/);
+  const visible = await flow({ public: true, limit: 0 });
+  assert.equal(visible.flags, 0);
+  assert.match(visible.embeds[0].description, /^\d\d:\d\d 🚫 .*third <#103>$/);
+  for (let i = 0; i < 25; i++) add('alpha', 'beta', 'awake', 'x'.repeat(120), 200 + i);
+  const description = (await flow({ limit: 99 })).embeds[0].description;
+  assert.ok(description.length <= 3800);
+  const lines = description.split('\n');
+  assert.ok(lines.length > 15 && lines.length < 25);
+  lines.forEach((line, i) => assert.equal(line.slice(5),
+    ' 📤 alpha → beta | notify | ' + 'x'.repeat(120) + ' <#' + (225 - lines.length + i) + '>'));
+});

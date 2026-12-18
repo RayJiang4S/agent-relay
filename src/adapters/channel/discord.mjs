@@ -1053,7 +1053,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       }
     }
     return syncGuildCommands({
-      config, clearGlobal,
+      config, agent, clearGlobal,
       token,
       guildId: gid,
       commands,

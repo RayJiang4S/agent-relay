@@ -143,6 +143,12 @@ test('local-peer send delivers to queue and enforces max_hops anti-loop guard', 
       body: 'All healthy.',
     });
     assert.equal(finalReply.ok, true);
+    assert.deepEqual(store.readPeerFlow().map(row => row.delivered), [
+      r1.delivered, 'rejected:' + selfRes.error, 'rejected:' + loopRes.error, finalReply.delivered,
+    ]);
+    store.enqueue = () => { throw new Error('queue unavailable'); };
+    await assert.rejects(sendPeerMessage({ config, store, fromAgent: 'chief', toAgent: 'ops' }), /queue unavailable/);
+    assert.equal(store.readPeerFlow().at(-1).delivered, 'error:queue unavailable');
     const chiefFormatted = formatInboundBatch(store.drain('chief'));
     assert.match(chiefFormatted, /no_reply_needed/);
   } finally {
@@ -799,4 +805,26 @@ test('SLA resolves on reply and atomically alerts only pull queues once', async 
   }
   const metrics = JSON.parse(fs.readFileSync(path.join(stateDir, 'metrics-daily.json')));
   assert.equal(Object.values(metrics.days)[0].totals.sla_alert, 2);
+});
+
+test('peer flow skips corrupt lines and rotates only after 300 valid entries', t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-flow-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const store = new RelayStateStore({ stateDir });
+  const file = path.join(stateDir, 'peer-flow.jsonl');
+  assert.deepEqual(store.readPeerFlow(), []);
+  fs.writeFileSync(file, '\n{bad\nnull\n{}\n');
+  const record = summary => store.recordPeerFlow({ from: 'alpha', to: 'beta', kind: 'notify', delivered: 'awake', summary });
+  record('  a\n\t b ' + 'x'.repeat(120));
+  assert.equal(store.readPeerFlow()[0].summary, 'a b ' + 'x'.repeat(115) + '…');
+  for (let i = 2; i <= 300; i++) record(String(i));
+  assert.equal(store.readPeerFlow().length, 15);
+  assert.equal(store.readPeerFlow({ limit: 100 }).length, 25);
+  const before = fs.statSync(file);
+  assert.equal(fs.readFileSync(file, 'utf8').split('\n').length, 305);
+  record('301');
+  assert.notEqual(fs.statSync(file).ino, before.ino);
+  const rows = fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(rows.map(row => row.summary), Array.from({ length: 200 }, (_, i) => String(i + 102)));
+  assert.equal(store.readPeerFlow({ limit: 0 })[0].summary, '301');
 });

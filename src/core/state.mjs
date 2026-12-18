@@ -32,6 +32,7 @@ export class RelayStateStore {
     this.daemonFile = path.join(stateDir, 'daemon.json');
     this.dynamicBindingsFile = path.join(stateDir, 'discord-dynamic-bindings.json');
     this._dynamicBindingsCache = null;
+    this.peerFlowFile = path.join(stateDir, 'peer-flow.jsonl');
     this.logFile = path.join(stateDir, 'relay.log');
     this.attachmentDir = attachmentDir;
     this.attachmentRetentionMs = attachmentRetentionDays * 24 * 60 * 60 * 1000;
@@ -43,6 +44,53 @@ export class RelayStateStore {
     fs.mkdirSync(this.queueDir, { recursive: true });
     fs.mkdirSync(this.listenerDir, { recursive: true });
     fs.mkdirSync(this.outboxDir, { recursive: true });
+  }
+
+  _peerFlowRows() {
+    let text;
+    try { text = fs.readFileSync(this.peerFlowFile, 'utf8'); }
+    catch (err) {
+      if (err.code === 'ENOENT') return [];
+      throw err;
+    }
+    const rows = [];
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const row = JSON.parse(line);
+        if (['ts', 'from', 'to', 'kind', 'thread_id', 'delivered', 'summary']
+          .every(key => typeof row?.[key] === 'string') && Number.isFinite(Date.parse(row.ts))) rows.push(row);
+      } catch { /* Ignore partial or corrupt records. */ }
+    }
+    return rows;
+  }
+
+  recordPeerFlow({ from = '', to = '', kind = '', thread_id = '', delivered = '', summary = '' }) {
+    const chars = Array.from(String(summary).trim().replace(/\s+/g, ' '));
+    const row = {
+      ts: new Date().toISOString(), from, to, kind, thread_id, delivered,
+      summary: chars.length > 120 ? chars.slice(0, 119).join('') + '…' : chars.join(''),
+    };
+    const file = this.peerFlowFile;
+    this._withStateLock(file, () => {
+      fs.appendFileSync(file, JSON.stringify(row) + '\n', { mode: 0o600 });
+      const rows = this._peerFlowRows();
+      if (rows.length <= 300) return;
+      const tmp = file + '.tmp.' + crypto.randomUUID();
+      try {
+        fs.writeFileSync(tmp, rows.slice(-200).map(row => JSON.stringify(row)).join('\n') + '\n', { mode: 0o600 });
+        fs.renameSync(tmp, file);
+      } finally {
+        fs.rmSync(tmp, { force: true });
+      }
+    });
+  }
+
+  readPeerFlow({ agent, limit = 15 } = {}) {
+    const filter = String(agent ?? '').trim().toLowerCase();
+    const count = Number.isFinite(Number(limit)) ? Math.max(1, Math.min(25, Math.trunc(limit))) : 15;
+    return this._peerFlowRows().filter(row => !filter ||
+      row.from.toLowerCase().includes(filter) || row.to.toLowerCase().includes(filter)).slice(-count);
   }
 
   writeDaemonState(stateObj) {

@@ -1688,6 +1688,12 @@ console.log(JSON.stringify({
     assert.equal(replyItems[0].thread_id, 'grok-daemon-th-1');
     assert.equal(replyItems[0].hop, 1);
     assert.equal(replyItems[0].content, 'Extracted clean Grok body only');
+    const reply = await pollUntil(() => store.readPeerFlow().find(row => row.kind === 'reply'));
+    assert.equal(reply.thread_id, replyItems[0].thread_id);
+    assert.equal(reply.summary, replyItems[0].content);
+    assert.equal(reply.from, 'grok_worker');
+    assert.equal(reply.to, 'chief');
+    assert.equal(reply.delivered, 'queued_offline');
 
     await new Promise((r) => setTimeout(r, 150));
     const lines = fs.readFileSync(captureLog, 'utf8').trim().split('\n');

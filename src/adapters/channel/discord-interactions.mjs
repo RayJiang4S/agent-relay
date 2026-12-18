@@ -16,7 +16,8 @@ export const INTERACTION_CALLBACK_DEFERRED_CHANNEL_MESSAGE = 5;
 
 export const EPHEMERAL_FLAG = 1 << 6; // 64
 export const INTERACTION_CALLBACK_UPDATE_MESSAGE = 7;
-const VALID_BUILTIN_COMMANDS = ['quota', 'status', 'task', 'switch'];
+const DEFAULT_BUILTIN_COMMANDS = ['quota', 'status', 'task', 'switch'];
+const VALID_BUILTIN_COMMANDS = [...DEFAULT_BUILTIN_COMMANDS, 'flow'];
 
 function option(name, description, values, type = 3) {
   return { type, name, description, required: false,
@@ -66,6 +67,14 @@ export function buildConfirmButtons(agentId, { action } = {}) {
 }
 
 const COMMAND_DEFS = {
+  flow: {
+    name: 'flow', description: 'Show recent peer collaboration flow (0-token)',
+    options: [
+      option('agent', 'Filter by sender or recipient ID or keyword'),
+      { ...option('limit', 'Number of entries (default 15)', null, 4), min_value: 1, max_value: 25 },
+      option('public', 'Show publicly (default false)', null, 5),
+    ],
+  },
   task: {
     name: 'task', description: 'List tasks or archive a clone',
     options: [
@@ -123,7 +132,7 @@ const COMMAND_DEFS = {
   },
 };
 
-export function buildGuildSlashCommands(requested = VALID_BUILTIN_COMMANDS, { clear = false, config } = {}) {
+export function buildGuildSlashCommands(requested, { clear = false, config, agent } = {}) {
   if (clear) return [];
   const rawList = Array.isArray(requested)
     ? requested
@@ -131,7 +140,9 @@ export function buildGuildSlashCommands(requested = VALID_BUILTIN_COMMANDS, { cl
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-  const picked = rawList.length > 0 ? rawList : VALID_BUILTIN_COMMANDS;
+  const defaults = agent && config?.watchdog?.notify_agent === agent
+    ? VALID_BUILTIN_COMMANDS : DEFAULT_BUILTIN_COMMANDS;
+  const picked = rawList.length > 0 ? rawList : defaults;
   const seen = new Set();
   const defs = [];
   for (const rawName of picked) {
@@ -192,6 +203,22 @@ export function authorizeSlashInteraction(config, userId) {
   return { ok: false, reason: 'slash_requires_wildcard_or_slash_role' };
 }
 
+function buildFlowEmbed(rows) {
+  let description = '';
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const { ts, from, to, delivered, kind, summary, thread_id } = rows[i];
+    const time = new Date(ts).toTimeString().slice(0, 5);
+    const icon = /^(rejected|error):/.test(delivered) ? '🚫' : '📤';
+    const thread = /^discord:thread:(\d+)$/.exec(thread_id);
+    const line = (`${time} ${icon} ${from} → ${to} | ${kind} | ${summary}` +
+      (thread ? ` <#${thread[1]}>` : '')).replace(/[\r\n]+/g, ' ');
+    const next = description ? line + '\n' + description : line;
+    if (next.length > 3800) break;
+    description = next;
+  }
+  return { title: 'Peer collaboration flow', description: description || 'No matching peer activity.' };
+}
+
 function getOptionValue(interaction, name) {
   const opts = interaction?.data?.options;
   if (!Array.isArray(opts)) return undefined;
@@ -248,7 +275,8 @@ export function buildQuotaEmbed(report) {
 export async function syncGuildCommands({
   token,
   guildId,
-  commands = VALID_BUILTIN_COMMANDS,
+  commands,
+  agent,
   clear = false,
   clearGlobal = false,
   config,
@@ -261,7 +289,7 @@ export async function syncGuildCommands({
     throw new Error('Failed to resolve Discord application ID via GET /applications/@me');
   }
   if (!guildId && !clearGlobal) throw new Error('missing guild ID');
-  const defs = guildId ? buildGuildSlashCommands(commands, { clear, config }) : [];
+  const defs = guildId ? buildGuildSlashCommands(commands, { clear, config, agent }) : [];
   let global_before = null;
   if (clearGlobal) {
     const route = `/applications/${appId}/commands`;
@@ -338,7 +366,7 @@ export async function handleDiscordInteraction({
   const customId = String(interaction.data?.custom_id || '');
   const preset = interaction.type === INTERACTION_TYPE_MESSAGE_COMPONENT &&
     /^relay:(alert|confirm):/.exec(customId)?.[1];
-  const privileged = preset || cmdName === 'switch' || (cmdName === 'task' && opt('action') === 'archive');
+  const privileged = preset || cmdName === 'flow' || cmdName === 'switch' || (cmdName === 'task' && opt('action') === 'archive');
   const owner = isOwnerInteraction(liveCfg, userId);
   const problem = async (content, denied = false) => {
     await respondCallback({ type: INTERACTION_CALLBACK_CHANNEL_MESSAGE, data: {
@@ -348,7 +376,12 @@ export async function handleDiscordInteraction({
     store?.log?.(`DISCORD_INTERACTION_ERR cmd=${preset || cmdName} user=${userId} denied=${denied}`);
     return { handled: true, authorized: !denied, error: content };
   };
+  if (cmdName === 'flow' && botBindings.length && liveCfg.watchdog?.notify_agent &&
+      !botBindings.some(binding => binding.agent === liveCfg.watchdog.notify_agent)) {
+    return problem('⛔ Use the coordinator bot for /flow.', true);
+  }
   if (privileged && !owner) {
+    if (cmdName === 'flow') return problem('⛔ Owner role required to view peer flow.', true);
     return problem(preset ? '⛔ 仅 Owner 可操作此按钮。' : cmdName === 'switch'
       ? '⛔ Owner role required to switch clone engines.' : '⛔ Owner role required to archive tasks.', true);
   }
@@ -427,6 +460,16 @@ export async function handleDiscordInteraction({
 
   const isPublic = opt('public') ?? (cmdName === 'switch');
   const flags = isPublic ? 0 : EPHEMERAL_FLAG;
+
+  if (cmdName === 'flow') {
+    const limit = Math.min(25, Math.max(1, Math.trunc(opt('limit') ?? 15)));
+    const rows = store?.readPeerFlow?.({ agent: opt('agent'), limit }) ?? [];
+    await respondCallback({ type: INTERACTION_CALLBACK_CHANNEL_MESSAGE, data: {
+      embeds: [buildFlowEmbed(rows)], flags, allowed_mentions: { parse: [] },
+    } });
+    store?.recordMetric?.('slash_ok', 1);
+    return { handled: true, type: 'command', name: cmdName, public: isPublic };
+  }
 
   if (cmdName === 'task' || cmdName === 'switch') {
     let data;
@@ -523,7 +566,7 @@ export async function handleDiscordInteraction({
   await respondCallback({
     type: INTERACTION_CALLBACK_CHANNEL_MESSAGE,
     data: {
-      content: `Unknown command "/${cmdName}". Supported: /status, /quota, /task, /switch`,
+      content: `Unknown command "/${cmdName}". Supported: /status, /quota, /task, /switch, /flow`,
       flags: EPHEMERAL_FLAG,
     },
   });

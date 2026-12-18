@@ -516,16 +516,33 @@ function formatCountdownZh(diffMs) {
   return `还剩${days}天${hours > 0 ? `${hours}小时` : ''}`;
 }
 
-function formatLiveBarLine(win, checkedMs, freshPcts) {
+function formatLiveBarLine(win, checkedMs, freshPcts, { windowTag = '' } = {}) {
   const pct = finitePct(win.remaining_percent);
   freshPcts.push(pct);
-  const lines = [`${renderQuotaBar(pct)} **${formatPct(pct)}**`];
+  const tag = windowTag ? `（${windowTag}）` : '';
+  const lines = [`${renderQuotaBar(pct)} **${formatPct(pct)}**${tag}`];
   if (win.reset_time) {
     const resetMs = parseTimeMs(win.reset_time);
     const countdown = Number.isFinite(resetMs) ? formatCountdownZh(resetMs - checkedMs) : '';
     lines.push(`${formatResetZh(win.reset_time, checkedMs)} 重置${countdown ? ` · ${countdown}` : ''}`);
   }
   return lines.join('\n');
+}
+
+function appendLiveWindowLines(out, { weekly, fiveH, checkedMs, detailed, freshPcts, extraLines = [] }) {
+  const primary = weekly || fiveH;
+  out.push(formatLiveBarLine(primary, checkedMs, freshPcts, { windowTag: !weekly && fiveH ? '5小时' : '' }));
+  if (detailed) {
+    const pace = formatPaceZh(primary);
+    if (pace) out.push(pace);
+    for (const line of extraLines) {
+      if (line) out.push(line);
+    }
+  }
+  if (weekly && fiveH) {
+    const line5h = formatFiveHourLine(fiveH, checkedMs, { includePace: detailed });
+    if (line5h) out.push(line5h);
+  }
 }
 
 function formatFiveHourLine(win, checkedMs, { includePace = false } = {}) {
@@ -570,15 +587,7 @@ function renderAgySections(agy, checkedMs, detailed, freshPcts) {
     } else if (primary.reset_passed) {
       out.push(formatStaleNotice(agy.observed_at, 'reset_passed', true));
     } else {
-      out.push(formatLiveBarLine(primary, checkedMs, freshPcts));
-      if (detailed) {
-        const pace = formatPaceZh(primary);
-        if (pace) out.push(`　${pace}`);
-      }
-      if (weekly && fiveH) {
-        const line5h = formatFiveHourLine(fiveH, checkedMs, { includePace: detailed });
-        if (line5h) out.push(line5h);
-      }
+      appendLiveWindowLines(out, { weekly, fiveH, checkedMs, detailed, freshPcts });
     }
     return out.join('\n');
   });
@@ -604,15 +613,7 @@ function renderCodexSection(codex, checkedMs, detailed, freshPcts) {
   } else if (!fresh) {
     out.push('⚪ 暂不可用（暂未获取到实时额度）');
   } else {
-    out.push(formatLiveBarLine(primary, checkedMs, freshPcts));
-    if (detailed) {
-      const pace = formatPaceZh(primary);
-      if (pace) out.push(`　${pace}`);
-    }
-    if (weekly && fiveH) {
-      const line5h = formatFiveHourLine(fiveH, checkedMs, { includePace: detailed });
-      if (line5h) out.push(line5h);
-    }
+    appendLiveWindowLines(out, { weekly, fiveH, checkedMs, detailed, freshPcts });
   }
 
   if (detailed) {
@@ -657,19 +658,12 @@ function renderGrokSection(grok, checkedMs, detailed, freshPcts) {
   } else if (!isFreshPlan) {
     out.push(hasUsage ? '⚪ 暂无套餐实时余量（当前仅统计近7天用量）' : '⚪ 暂无套餐实时余量');
   } else {
-    out.push(formatLiveBarLine(primary, checkedMs, freshPcts));
-    if (detailed) {
-      const pace = formatPaceZh(primary);
-      if (pace) out.push(`　${pace}`);
-      if (primary.by_product && typeof primary.by_product === 'object') {
-        const parts = Object.entries(primary.by_product).map(([k, v]) => `${k} ${formatPct(Number(v))}`);
-        if (parts.length) out.push(`产品占比：${parts.join(' · ')}`);
-      }
+    const extraLines = [];
+    if (primary.by_product && typeof primary.by_product === 'object') {
+      const parts = Object.entries(primary.by_product).map(([k, v]) => `${k} ${formatPct(Number(v))}`);
+      if (parts.length) extraLines.push(`产品占比：${parts.join(' · ')}`);
     }
-    if (weekly && fiveH) {
-      const line5h = formatFiveHourLine(fiveH, checkedMs, { includePace: detailed });
-      if (line5h) out.push(line5h);
-    }
+    appendLiveWindowLines(out, { weekly, fiveH, checkedMs, detailed, freshPcts, extraLines });
   }
 
   if (detailed) {

@@ -2297,3 +2297,50 @@ test('switch, archive confirm and flow hide technical IDs and disambiguate dupli
   const flowEmbed = (await invoke('flow', {}, 'admin', 'hub')).data.embeds[0];
   assert.match(flowEmbed.description, /⚡ 极速助手 → 通用专家（消息）/);
 });
+
+test('quota card handles dual-window Codex cross-day 5h reset and labels 5h-only windows explicitly', async () => {
+  const { buildQuotaEmbed } = await import('../src/adapters/channel/discord-panels.mjs');
+  const dualCodex = buildQuotaEmbed({
+    checked_at: '2026-12-18T15:48:00.000Z', // 2026-12-18 23:48 BJT
+    engines: {
+      codex: {
+        status: 'ok',
+        plan_type: 'pro',
+        windows: [
+          { id: 'primary', window_minutes: 10080, remaining_percent: 84, reset_time: '2026-12-22T02:35:00.000Z', reset_passed: false },
+          { id: 'secondary', window_minutes: 300, remaining_percent: 95, reset_time: '2026-12-18T18:30:00.000Z', reset_passed: false },
+        ],
+      },
+    },
+  }, 'codex');
+  assert.match(dualCodex.description, /\*\*⚡ Codex Pro\*\*\n🟩{8}⬜⬜ \*\*84%\*\*\n周二 10:35 重置 · 还剩3天10小时\n5小时：95% · 明天 02:30 重置/u);
+
+  const weeklyOnly = buildQuotaEmbed({
+    checked_at: '2026-12-18T15:48:00.000Z',
+    engines: {
+      codex: {
+        status: 'ok',
+        plan_type: 'pro',
+        windows: [{ id: 'primary', window_minutes: 10080, remaining_percent: 84, reset_time: '2026-12-22T02:35:00.000Z', reset_passed: false }],
+      },
+    },
+  }, 'codex');
+  assert.doesNotMatch(weeklyOnly.description, /5小时/);
+
+  const fiveHourOnly = buildQuotaEmbed({
+    checked_at: '2026-12-18T15:48:00.000Z',
+    engines: {
+      agy: {
+        status: 'ok',
+        groups: [{ name: 'Gemini Models', buckets: [{ id: 'g-5', window: '5h', remaining_percent: 92, reset_time: '2026-12-18T18:30:00.000Z', reset_passed: false }] }],
+      },
+      codex: {
+        status: 'ok',
+        plan_type: 'pro',
+        windows: [{ id: 'primary', window_minutes: 300, remaining_percent: 88, reset_time: '2026-12-18T18:30:00.000Z', reset_passed: false }],
+      },
+    },
+  }, 'all');
+  assert.match(fiveHourOnly.description, /\*\*💎 Gemini（AGY）\*\*\n🟩{9}⬜ \*\*92%\*\*（5小时）\n明天 02:30 重置 · 还剩2小时42分钟/u);
+  assert.match(fiveHourOnly.description, /\*\*⚡ Codex Pro\*\*\n🟩{9}⬜ \*\*88%\*\*（5小时）\n明天 02:30 重置 · 还剩2小时42分钟/u);
+});

@@ -8,7 +8,7 @@ import { trackedRest } from './discord-rest.mjs';
 
 import {
   digest, tokenFor, resolveToken, flowModel, flowPanel, taskPanel, archivePanel, archivedPanel,
-  switchPanel, modes, statusPanel, buildQuotaEmbed, buildQuotaButtons,
+  switchPanel, switchedPanel, modes, statusPanel, buildQuotaEmbed, buildQuotaButtons,
 } from './discord-panels.mjs';
 export { buildStatusEmbed, buildQuotaEmbed } from './discord-panels.mjs';
 
@@ -219,7 +219,7 @@ async function routeTask({ interaction, cfg, store, id, scope, channel, owner })
   const filter = resolve(action[3]);
   if (action[1]) {
     requireValid(active && action[1] === tokenFor(channel));
-    return archivePanel(channel, current, action[2], action[3]);
+    return archivePanel(cfg, channel, current, action[2], action[3]);
   }
   return render(filter, 1);
 }
@@ -256,8 +256,7 @@ async function routeSwitch({ interaction, cfg, store, id, channel }) {
   requireValid(origin === stamp && key);
   const toRuntime = resolveToken(targets, key);
   await store.switchCloneRuntime(clone.clone_id, { toRuntime, mode, handoffPath: '' });
-  return { embeds: [{ title: '✅ 已切换引擎',
-    description: `<#${channel}> · ${current} → ${toRuntime} · ${modes[mode]}` }], components: [] };
+  return switchedPanel(cfg, channel, current, toRuntime, mode);
 }
 
 export async function syncGuildCommands({
@@ -469,8 +468,9 @@ export async function handleDiscordInteraction({
     let data;
     try {
       if (cmdName === 'status') {
-        requireValid(!id || id === 'relay:status:refresh');
-        data = statusPanel(collectStatusFn({ config: liveCfg, store }));
+        requireValid(['', 'relay:status:refresh', 'relay:status:detail', 'relay:status:summary', 'relay:status:refresh:detail'].includes(id));
+        const expanded = id === 'relay:status:detail' || id === 'relay:status:refresh:detail';
+        data = statusPanel(collectStatusFn({ config: liveCfg, store }), { expanded });
       } else if (cmdName === 'flow') data = routeFlow(ctx);
       else if (cmdName === 'task') data = await routeTask(ctx);
       else data = await routeSwitch(ctx);

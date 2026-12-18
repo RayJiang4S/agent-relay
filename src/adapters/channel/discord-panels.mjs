@@ -1,5 +1,94 @@
 import { createHash } from 'node:crypto';
-import { formatQuotaHuman } from '../../core/quota.mjs';
+
+const BJT_OFFSET_MS = 8 * 3600_000;
+const WEEKDAYS_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+const PLAN_LABELS = { pro: 'Pro', ultra: 'Ultra', plus: 'Plus', team: 'Team', max: 'Max', enterprise: 'Enterprise' };
+const VOICE_MODE_ZH = { auto: '自动降级', premium: '高质量优先', free: '免费语音', off: '已关闭' };
+const pad2 = n => String(n).padStart(2, '0');
+const toBjtDate = ms => new Date(ms + BJT_OFFSET_MS);
+const parseTimeMs = v => {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim()) {
+    const ms = Date.parse(v);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return NaN;
+};
+
+function formatBjtHm(v) {
+  const ms = parseTimeMs(v);
+  if (!Number.isFinite(ms)) return '--:--';
+  const d = toBjtDate(ms);
+  return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+}
+
+function formatBjtMdHm(v) {
+  const ms = parseTimeMs(v);
+  if (!Number.isFinite(ms)) return '未知时间';
+  const d = toBjtDate(ms);
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+}
+
+function formatResetZh(resetIso, nowMs, { short: shortSameDay = false } = {}) {
+  const resetMs = parseTimeMs(resetIso);
+  if (!Number.isFinite(resetMs)) return '重置时间待定';
+  const target = toBjtDate(resetMs);
+  const base = toBjtDate(Number.isFinite(nowMs) ? nowMs : Date.now());
+  const hm = `${pad2(target.getUTCHours())}:${pad2(target.getUTCMinutes())}`;
+  const dayNum = d => Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 86_400_000);
+  const diff = dayNum(target) - dayNum(base);
+  if (diff === 0) return shortSameDay ? hm : `今天 ${hm}`;
+  if (diff === 1) return `明天 ${hm}`;
+  if (diff >= 2 && diff <= 6) return `${WEEKDAYS_ZH[target.getUTCDay()]} ${hm}`;
+  return `${target.getUTCMonth() + 1}/${target.getUTCDate()} ${hm}`;
+}
+
+function formatPct(pct) {
+  if (!Number.isFinite(pct)) return '--';
+  const rounded = Math.round(pct * 10) / 10;
+  return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`;
+}
+
+export function renderQuotaBar(pct) {
+  if (!Number.isFinite(pct) || pct <= 0) return '⬜'.repeat(10);
+  const filled = Math.max(1, Math.min(10, Math.round(pct / 10)));
+  const block = pct >= 50 ? '🟩' : pct >= 20 ? '🟨' : '🟥';
+  return block.repeat(filled) + '⬜'.repeat(10 - filled);
+}
+
+function formatPlanLabel(plan) {
+  const key = String(plan || '').trim().toLowerCase();
+  if (!key) return '';
+  return PLAN_LABELS[key] || key.slice(0, 1).toUpperCase() + key.slice(1);
+}
+
+function formatPaceZh(win) {
+  if (!win || !Number.isFinite(win.pace_ratio)) return '';
+  const pace = Math.round(win.pace_ratio * 10) / 10;
+  const tag = pace >= 1.1 ? '余量充裕' : pace >= 0.8 ? '节奏均衡' : '消耗偏快';
+  const cycle = Number.isFinite(win.window_remaining_percent)
+    ? ` · 周期剩余 ${formatPct(win.window_remaining_percent)}`
+    : '';
+  return `节奏：${tag}（${pace}×）${cycle}`;
+}
+
+function formatTokensCompact(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num <= 0) return '0';
+  if (num >= 1e9) return `${(num / 1e9).toFixed(1)}B`;
+  if (num >= 1e6) return `${(num / 1e6).toFixed(1)}M`;
+  if (num >= 1e3) return `${(num / 1e3).toFixed(1)}K`;
+  return String(Math.round(num));
+}
+
+function formatCreditsBalance(credits) {
+  if (!credits) return '';
+  if (credits.unlimited) return '无限';
+  const val = Number(credits.balance);
+  if (!Number.isFinite(val)) return '';
+  if (val >= 100) return Math.round(val).toLocaleString('en-US');
+  return val.toLocaleString('en-US', { maximumFractionDigits: 2 });
+}
 
 export function tokenFor(id) {
   return id.length <= 40 && !/^(h:|__opt)|[\r\n]/.test(id) ? id : digest(id);
@@ -59,10 +148,39 @@ function formatRelativeZh(ts, now) {
 
 function taskEngine(agent, id) {
   const runtime = agent?.runtime || agent?.name || id || '';
+  if (runtime === 'wait-queue') return '常驻会话';
   if (runtime.startsWith('codex')) return 'Codex';
   if (runtime.startsWith('agy')) return 'AGY';
   if (runtime.startsWith('grok')) return 'Grok';
-  return runtime;
+  return agent?.name?.trim() || '执行引擎';
+}
+
+export function resolveAgentLabels(cfg, ids) {
+  const agents = cfg?.agents || {};
+  const list = [...new Set(ids.filter(Boolean))];
+  const rawNames = new Map(list.map(id => [id, String(agents[id]?.name || '').trim() || id]));
+  const nameCounts = new Map();
+  for (const name of rawNames.values()) nameCounts.set(name, (nameCounts.get(name) || 0) + 1);
+
+  const labels = new Map();
+  const engineGroups = new Map();
+  for (const id of list) {
+    const base = rawNames.get(id);
+    if (nameCounts.get(base) === 1) {
+      labels.set(id, short(base));
+      continue;
+    }
+    const candidate = `${base} · ${taskEngine(agents[id], id)}`;
+    engineGroups.set(candidate, [...(engineGroups.get(candidate) || []), id]);
+  }
+  for (const [candidate, groupIds] of engineGroups) {
+    if (groupIds.length === 1) {
+      labels.set(groupIds[0], short(candidate));
+    } else {
+      groupIds.forEach((id, idx) => labels.set(id, short(`${candidate} #${idx + 1}`)));
+    }
+  }
+  return id => labels.get(id) || short(String(agents[id]?.name || '').trim() || id);
 }
 
 function buildTaskEmbed(clones, scope, liveCfg, includeArchived, waitingPeers = null) {
@@ -141,11 +259,19 @@ export function taskPanel(cfg, clones, scope, archived, team, group, channel, wa
   return { embeds: [buildTaskEmbed(visible, scope, cfg, archived, waitingPeers)], components };
 }
 
-export function archivePanel(channel, clone, flag, key) {
+export function archivePanel(cfgOrChannel, channel, clone, flag, key) {
+  const cfg = typeof cfgOrChannel === 'string' ? null : cfgOrChannel;
+  const resolvedChannel = typeof cfgOrChannel === 'string' ? cfgOrChannel : channel;
+  const targetClone = typeof cfgOrChannel === 'string' ? channel : clone;
+  const resolvedFlag = typeof cfgOrChannel === 'string' ? clone : flag;
+  const resolvedKey = typeof cfgOrChannel === 'string' ? flag : key;
+  const runtimeLabel = cfg
+    ? resolveAgentLabels(cfg, [...Object.keys(cfg?.agents || {}), targetClone.runtime_agent])(targetClone.runtime_agent)
+    : targetClone.runtime_agent;
   return { embeds: [{ title: '🗂️ 确认归档当前任务？',
-    description: `<#${channel}> · ${short(clone.runtime_agent)} · ${TASK_STATES[clone.status]?.[1] || '未知状态'}` }],
-    components: [row(button('relay:task:archok:' + tokenFor(channel), '✅ 确认归档', 4),
-      button(`relay:task:archno:${flag}:${key}`, '❌ 取消返回'))] };
+    description: `<#${resolvedChannel}> · ${short(runtimeLabel)} · ${TASK_STATES[targetClone.status]?.[1] || '未知状态'}` }],
+    components: [row(button('relay:task:archok:' + tokenFor(resolvedChannel), '✅ 确认归档', 4),
+      button(`relay:task:archno:${resolvedFlag}:${resolvedKey}`, '❌ 取消返回'))] };
 }
 
 export function archivedPanel(channel, scope) {
@@ -156,7 +282,7 @@ export function archivedPanel(channel, scope) {
 export const modes = { summary: '📝 摘要交接', fresh: '🆕 全新开始' };
 
 export function switchPanel(cfg, channel, current, targets, target, mode, group, stamp) {
-  const name = id => short(cfg.agents[id]?.name ? `${cfg.agents[id].name}（${id}）` : id);
+  const name = resolveAgentLabels(cfg, [current, ...targets]);
   const key = target ? tokenFor(target) : '';
   return { embeds: [{ title: '🔄 切换执行引擎',
     description: `<#${channel}>\n当前引擎　${name(current)}\n目标引擎　${target ? name(target) : '请选择'}\n交接方式　${modes[mode]}` }],
@@ -169,6 +295,13 @@ export function switchPanel(cfg, channel, current, targets, target, mode, group,
     ] };
 }
 
+export function switchedPanel(cfg, channel, current, toRuntime, mode) {
+  const name = resolveAgentLabels(cfg, [...Object.keys(cfg?.agents || {}), current, toRuntime]);
+  return { embeds: [{ title: '✅ 已切换引擎',
+    description: `<#${channel}>\n${name(current)} → ${name(toRuntime)}\n交接方式　${modes[mode]}` }],
+    components: [] };
+}
+
 export function flowModel(cfg, clones, records) {
   const names = new Map(clones.filter(c => c.name && c.name !== c.slug && c.name !== c.clone_id)
     .map(c => [c.clone_id, c.name]));
@@ -179,7 +312,7 @@ export function flowModel(cfg, clones, records) {
   const filters = new Map([['all', '🌐 全部成员']]);
   for (const id of agents) filters.set('o:' + id, name(id));
   for (const id of owners.keys()) filters.set('c:' + id, '具体分身 · ' + name(id));
-  for (const id of actors) if (!owners.has(id) && !agents.has(id)) filters.set('a:' + id, '流水节点 · ' + name(id));
+  for (const id of actors) if (!owners.has(id) && !agents.has(id)) filters.set('a:' + id, '其他成员 · ' + name(id));
   return { name, owners, records, filters };
 }
 
@@ -200,7 +333,7 @@ export function flowPanel({ name, owners, records, filters }, filter, page, grou
   for (const row of rows.slice((page - 1) * pageSize, page * pageSize)) {
     const time = new Date(row.ts).toTimeString().slice(0, 5);
     const failed = /^(rejected|error):/.test(row.delivered);
-    const kind = Object.hasOwn(kinds, row.kind) ? kinds[row.kind] : cleanFlowText(row.kind) || '消息';
+    const kind = Object.hasOwn(kinds, row.kind) ? kinds[row.kind] : '消息';
     const from = cleanFlowText(name(row.from));
     const to = cleanFlowText(name(row.to));
     const heading = `**${failed ? '🚫 ' : ''}${time} · ${from} → ${to}（${kind}）**`;
@@ -224,8 +357,56 @@ export function flowPanel({ name, owners, records, filters }, filter, page, grou
   ] };
 }
 
-export function statusPanel(snapshot) {
-  return { embeds: [buildStatusEmbed(snapshot)], components: [row(refresh('relay:status:refresh'))] };
+const isNormalListener = listener => listener === 'listening' || listener === 'ready' || listener === 'running';
+
+function resolveStatusDisplayNames(agents) {
+  const counts = new Map();
+  const raw = agents.map(a => String(a?.name || '').trim() || String(a?.id || '未知成员'));
+  for (const label of raw) counts.set(label, (counts.get(label) || 0) + 1);
+  const seen = new Map();
+  return raw.map((label) => {
+    if (counts.get(label) === 1) return label;
+    const idx = (seen.get(label) || 0) + 1;
+    seen.set(label, idx);
+    return `${label} #${idx}`;
+  });
+}
+
+function classifyStatusAgents(snapshot) {
+  const raw = Array.isArray(snapshot?.agents) ? snapshot.agents : [];
+  const names = resolveStatusDisplayNames(raw);
+  const attention = [];
+  const normal = [];
+  raw.forEach((a, i) => {
+    const label = names[i];
+    const listener = String(a?.listener || '');
+    const queued = Number(a?.queued) || 0;
+    const failures = Number(a?.consecutive_failures) || 0;
+    const offline = !a?.alive || listener === 'offline';
+    const failing = failures > 0;
+    const healthy = !offline && !failing && queued === 0 && isNormalListener(listener);
+    const entry = { a, label, listener, queued, failures, offline, failing };
+    if (healthy) {
+      normal.push(entry);
+    } else {
+      const rank = offline ? 0 : failing ? 1 : !isNormalListener(listener) && listener !== 'busy_grace' ? 2 : queued > 0 ? 3 : 4;
+      attention.push({ ...entry, rank });
+    }
+  });
+  attention.sort((x, y) => x.rank - y.rank || y.queued - x.queued || x.label.localeCompare(y.label));
+  return { attention, normal };
+}
+
+export function statusPanel(snapshot, { expanded = false } = {}) {
+  const { normal } = classifyStatusAgents(snapshot);
+  const controls = [];
+  if (normal.length > 0) {
+    controls.push(button(expanded ? 'relay:status:summary' : 'relay:status:detail', expanded ? '🔼 收起成员' : '📋 展开成员'));
+    controls.push(refresh(expanded ? 'relay:status:refresh:detail' : 'relay:status:refresh'));
+  } else {
+    controls.push(refresh('relay:status:refresh'));
+  }
+  return { embeds: [buildStatusEmbed(snapshot, { expanded })], components: [row(...controls)] };
 }
 
 const engines = { all: '📊 全部', agy: 'AGY', codex: 'Codex', grok: 'Grok' };
@@ -234,54 +415,273 @@ export function buildQuotaButtons(active) {
     button('relay:quota:' + id, label, active === id ? 1 : 2)), refresh('relay:quota:refresh:' + active))];
 }
 
-export function buildStatusEmbed(snapshot) {
+export function buildStatusEmbed(snapshot, { expanded = false } = {}) {
   const daemonAlive = Boolean(snapshot?.daemon?.alive);
+  const outboxPending = Number(snapshot?.outbox_pending) || 0;
+  const { attention, normal } = classifyStatusAgents(snapshot);
+  const totalQueued = [...attention, ...normal].reduce((sum, x) => sum + x.queued, 0);
+  const hasSevere = !daemonAlive || attention.some(x => x.offline || x.failing);
+  const hasWarn = attention.length > 0 || outboxPending > 0;
+  const banner = hasSevere ? '🔴 **存在异常，需要关注**' : hasWarn ? '🟡 **运行正常，有排队或忙碌**' : '🟢 **系统健康，全员在线**';
+  const color = hasSevere ? 0xe74c3c : hasWarn ? 0xf1c40f : 0x2ecc71;
+
   const lines = [
-    `**守护进程**: ${daemonAlive ? `在线 (pid=${snapshot.daemon.pid})` : '离线'} · 待发送： ${snapshot?.outbox_pending ?? 0}`,
-    `**Discord**: ${snapshot?.channels?.discord?.enabled ? '已启用' : '已停用'} · 固定绑定 ${snapshot?.channels?.discord?.enabled_bindings ?? 0}/${snapshot?.channels?.discord?.total_bindings ?? 0} · 动态线程 ${snapshot?.channels?.discord?.dynamic_bindings ?? 0}`,
+    banner,
+    `守护进程：${daemonAlive ? '在线' : '离线'} · 成员 ${normal.length} 正常${attention.length ? ` / ${attention.length} 需关注` : ''}${totalQueued > 0 ? ` · 排队 ${totalQueued}` : ''}${outboxPending > 0 ? ` · 待发 ${outboxPending}` : ''}`,
   ];
-  if (snapshot?.voice) {
-    lines.push(
-      `**语音 (${snapshot.voice.mode})**: 高级 ${snapshot.voice.premium.today_chars}/${snapshot.voice.premium.daily_char_limit} 字符 · 免费 ${snapshot.voice.free.today_chars} 字符`
-    );
+  if (snapshot?.channels?.discord) {
+    const dc = snapshot.channels.discord;
+    lines.push(`Discord：${dc.enabled ? '已连接' : '已停用'}（固定频道 ${dc.enabled_bindings ?? 0}/${dc.total_bindings ?? 0} · 动态线程 ${dc.dynamic_bindings ?? 0}）`);
   }
-  const agents = Array.isArray(snapshot?.agents) ? snapshot.agents : [];
-  if (agents.length > 0) {
-    lines.push('');
-    for (const a of agents) {
-      const stateTag =
-        a.listener === 'listening' || a.listener === 'running'
-          ? `🟢 ${a.listener === 'listening' ? '监听中' : '运行中'}${a.pid ? `(${a.pid})` : ''}`
-          : a.listener === 'ready'
-            ? '🟢 就绪'
-            : a.listener === 'busy_grace'
-              ? '🟡 忙碌宽限期'
-              : `🔴 ${a.listener && a.listener !== 'offline' ? a.listener : '离线'}`;
-      const q = a.queued > 0 ? ` · 排队 ${a.queued}` : '';
-      const err = a.consecutive_failures > 0 ? ` · 连续失败 ${a.consecutive_failures}` : '';
-      lines.push(`• \`${a.id}\` (${a.runtime}) — ${stateTag}${q}${err}`);
+  if (snapshot?.voice) {
+    const modeZh = VOICE_MODE_ZH[snapshot.voice.mode] || '已启用';
+    lines.push(`语音：${modeZh}（高级 ${snapshot.voice.premium?.today_chars ?? 0}/${snapshot.voice.premium?.daily_char_limit ?? 0} 字 · 免费 ${snapshot.voice.free?.today_chars ?? 0} 字）`);
+  }
+
+  if (attention.length > 0) {
+    lines.push('', `⚠️ **需关注（${attention.length}）**`);
+    for (const item of attention) {
+      const stateZh = item.offline ? '🔴 离线'
+        : item.failing ? '🔴 异常'
+        : item.listener === 'busy_grace' ? '🟡 忙碌过渡'
+        : item.listener === 'running' ? '🟢 运行中'
+        : item.listener === 'ready' ? '🟢 就绪'
+        : item.listener === 'listening' ? '🟢 监听中'
+        : '🔴 状态异常';
+      const q = item.queued > 0 ? ` · 排队 ${item.queued}` : '';
+      const err = item.failures > 0 ? ` · 连续失败 ${item.failures}` : '';
+      lines.push(`• ${item.label} — ${stateZh}${q}${err}`);
     }
   }
+
+  if (normal.length > 0) {
+    lines.push('', `✅ **正常在线（${normal.length} 位）**`);
+    if (expanded) {
+      for (const item of normal) {
+        const stateZh = item.listener === 'running' ? '运行中' : item.listener === 'ready' ? '就绪' : '监听中';
+        const line = `• ${item.label} — ${stateZh}`;
+        if (lines.join('\n').length + line.length + 30 > 3850) {
+          lines.push('… 其余成员已省略');
+          break;
+        }
+        lines.push(line);
+      }
+    } else {
+      let compact = '';
+      for (let i = 0; i < normal.length; i++) {
+        const part = (i ? ' · ' : '') + normal[i].label;
+        if (lines.join('\n').length + compact.length + part.length + 24 > 3850) {
+          compact += ` …等 ${normal.length - i} 位`;
+          break;
+        }
+        compact += part;
+      }
+      if (compact) lines.push(compact);
+    }
+  }
+
   return {
-    title: '📡 运行状态总览',
+    title: `📡 运行状态总览 · ${formatBjtHm(Date.now())}`,
     description: lines.join('\n').slice(0, 3900),
-    color: daemonAlive ? 0x2ecc71 : 0xe67e22,
-    timestamp: new Date().toISOString(),
+    color,
   };
 }
 
+function formatStaleNotice(observedAt, staleReason, resetPassed) {
+  const obs = observedAt ? `上次记录 ${formatBjtMdHm(observedAt)}，` : '';
+  const reason = staleReason === 'reset_passed' || resetPassed
+    ? '重置时间已过，待重新采样'
+    : staleReason === 'age_exceeded'
+      ? '已超有效期，待重新采样'
+      : '状态已过期，待重新采样';
+  return `⚪ 快照已过期（${obs}${reason}）`;
+}
+
+const finitePct = v => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v))) ? Number(v) : null;
+
+function formatLiveBarLine(win, checkedMs, freshPcts) {
+  const pct = finitePct(win.remaining_percent);
+  freshPcts.push(pct);
+  const resetText = win.reset_time ? ` · ${formatResetZh(win.reset_time, checkedMs)} 重置` : '';
+  return `${renderQuotaBar(pct)} **${formatPct(pct)}**${resetText}`;
+}
+
+function formatFiveHourLine(win, checkedMs, { includePace = false } = {}) {
+  if (!win) return '';
+  if (win.reset_passed) return '　5小时：已到重置时间，待重新采样';
+  const pct = finitePct(win.remaining_percent);
+  if (pct === null) return '';
+  const reset = win.reset_time ? `（${formatResetZh(win.reset_time, checkedMs, { short: true })} 重置）` : '';
+  const pace = includePace ? formatPaceZh(win) : '';
+  return `　5小时：${formatPct(pct)}${reset}${pace ? ` · ${pace.replace(/^节奏：/, '')}` : ''}`;
+}
+
+function agyGroupHeading(name) {
+  const raw = String(name || '').trim();
+  if (/gemini/i.test(raw)) return '**💎 Gemini（AGY）**';
+  if (/claude|gpt|3p/i.test(raw)) return '**🟠 Claude & GPT（AGY）**';
+  return `**🧩 ${raw || '其他模型'}（AGY）**`;
+}
+
+function renderAgySections(agy, checkedMs, detailed, freshPcts) {
+  if (!agy || agy.status !== 'ok') {
+    const heads = detailed ? ['**🧩 AGY**'] : ['**💎 Gemini（AGY）**', '**🟠 Claude & GPT（AGY）**'];
+    return heads.map(h => `${h}\n⚪ 暂不可用（暂未获取到实时额度）`);
+  }
+  const groups = Array.isArray(agy.groups) ? agy.groups : [];
+  if (agy.stale) {
+    const notice = formatStaleNotice(agy.observed_at, agy.stale_reason, false);
+    if (!groups.length) return [`**🧩 AGY**\n${notice}`];
+    return groups.map(g => `${agyGroupHeading(g.name)}\n${notice}`);
+  }
+  if (!groups.length) {
+    return ['**💎 Gemini（AGY）**\n⚪ 暂不可用（暂未获取到实时额度）', '**🟠 Claude & GPT（AGY）**\n⚪ 暂不可用（暂未获取到实时额度）'];
+  }
+  return groups.map((g) => {
+    const buckets = Array.isArray(g.buckets) ? g.buckets : [];
+    const fiveH = buckets.find(b => b.window === '5h' || b.window_seconds === 18000);
+    const weekly = buckets.find(b => b.window === 'weekly' || b.window_seconds >= 432000) || buckets.find(b => b !== fiveH);
+    const out = [agyGroupHeading(g.name)];
+    const primary = weekly || fiveH;
+    if (!primary || finitePct(primary.remaining_percent) === null) {
+      out.push('⚪ 暂不可用（暂未获取到实时额度）');
+    } else if (primary.reset_passed) {
+      out.push(formatStaleNotice(agy.observed_at, 'reset_passed', true));
+    } else {
+      out.push(formatLiveBarLine(primary, checkedMs, freshPcts));
+      if (detailed) {
+        const pace = formatPaceZh(primary);
+        if (pace) out.push(`　${pace}`);
+      }
+      if (weekly && fiveH) {
+        const line5h = formatFiveHourLine(fiveH, checkedMs, { includePace: detailed });
+        if (line5h) out.push(line5h);
+      }
+    }
+    return out.join('\n');
+  });
+}
+
+function renderCodexSection(codex, checkedMs, detailed, freshPcts) {
+  const wins = Array.isArray(codex?.windows) ? codex.windows : [];
+  const fiveH = wins.find(w => w.window_minutes === 300 || w.window_seconds === 18000);
+  const weekly = wins.find(w => (w.window_minutes && w.window_minutes >= 7200) || (w.window_seconds && w.window_seconds >= 432000))
+    || wins.find(w => w !== fiveH);
+  const primary = weekly || fiveH;
+  const stale = Boolean(codex?.stale || primary?.reset_passed);
+  const fresh = Boolean(codex?.status === 'ok' && !stale && primary && finitePct(primary.remaining_percent) !== null);
+  const plan = fresh && codex.plan_type ? ' ' + formatPlanLabel(codex.plan_type) : '';
+  const out = [`**⚡ Codex${plan}**`];
+
+  if (!codex || codex.status !== 'ok') {
+    out.push('⚪ 暂不可用（暂未获取到实时额度）');
+    return out.join('\n');
+  }
+  if (stale) {
+    out.push(formatStaleNotice(codex.observed_at, codex.stale_reason, primary?.reset_passed));
+  } else if (!fresh) {
+    out.push('⚪ 暂不可用（暂未获取到实时额度）');
+  } else {
+    out.push(formatLiveBarLine(primary, checkedMs, freshPcts));
+    if (detailed) {
+      const pace = formatPaceZh(primary);
+      if (pace) out.push(`　${pace}`);
+    }
+    if (weekly && fiveH) {
+      const line5h = formatFiveHourLine(fiveH, checkedMs, { includePace: detailed });
+      if (line5h) out.push(line5h);
+    }
+  }
+
+  if (detailed) {
+    const bal = formatCreditsBalance(codex.credits);
+    if (bal) out.push(`积分余额：${bal}`);
+    if (codex.observed_at) out.push(`数据采样：${formatBjtMdHm(codex.observed_at)}`);
+  }
+  return out.join('\n');
+}
+
+function formatGrokBucketLine(label, bucket) {
+  if (!bucket || (!bucket.sessions && !bucket.model_calls && !bucket.total_tokens)) return '';
+  return `${label}：${bucket.sessions ?? 0} 次会话 · ${bucket.model_calls ?? 0} 次调用 · ${formatTokensCompact(bucket.total_tokens)} tokens`;
+}
+
+function renderGrokSection(grok, checkedMs, detailed, freshPcts) {
+  const wins = Array.isArray(grok?.windows) ? grok.windows : [];
+  const fiveH = wins.find(w => w.window === '5h' || w.window_minutes === 300 || w.window_seconds === 18000);
+  const weekly = wins.find(w => w !== fiveH && ((w.window_minutes && w.window_minutes >= 7200)
+    || (w.window_seconds && w.window_seconds >= 432000) || w.window === 'weekly')) || wins.find(w => w !== fiveH);
+  const primary = weekly || fiveH;
+  const hasStale = Boolean(grok?.stale || primary?.reset_passed);
+  const isFreshPlan = Boolean(grok?.status === 'ok' && !hasStale && grok?.plan_remaining_available !== false
+    && primary && finitePct(primary.remaining_percent) !== null);
+  const plan = isFreshPlan && grok.plan_type ? ' ' + formatPlanLabel(grok.plan_type) : '';
+  const out = [`**🚀 Grok${plan}**`];
+
+  const hasUsage = Boolean(grok?.last_24h?.total_tokens || grok?.last_7d?.total_tokens || grok?.last_7d?.sessions);
+  if (!grok || (grok.status !== 'ok' && !hasUsage)) {
+    out.push('⚪ 暂不可用（暂未获取到实时额度）');
+    return out.join('\n');
+  }
+  if (hasStale) {
+    out.push(formatStaleNotice(grok.plan_observed_at || grok.observed_at, grok.stale_reason, primary?.reset_passed));
+  } else if (!isFreshPlan) {
+    out.push(hasUsage ? '⚪ 暂无套餐实时余量（当前仅统计近7天用量）' : '⚪ 暂无套餐实时余量');
+  } else {
+    out.push(formatLiveBarLine(primary, checkedMs, freshPcts));
+    if (detailed) {
+      const pace = formatPaceZh(primary);
+      if (pace) out.push(`　${pace}`);
+      if (primary.by_product && typeof primary.by_product === 'object') {
+        const parts = Object.entries(primary.by_product).map(([k, v]) => `${k} ${formatPct(Number(v))}`);
+        if (parts.length) out.push(`产品占比：${parts.join(' · ')}`);
+      }
+    }
+    if (weekly && fiveH) {
+      const line5h = formatFiveHourLine(fiveH, checkedMs, { includePace: detailed });
+      if (line5h) out.push(line5h);
+    }
+  }
+
+  if (detailed) {
+    if (isFreshPlan && (grok.plan_observed_at || grok.observed_at)) {
+      out.push(`套餐采样：${formatBjtMdHm(grok.plan_observed_at || grok.observed_at)}`);
+    }
+    const line24 = formatGrokBucketLine('近24小时', grok.last_24h);
+    const line7d = formatGrokBucketLine('近7天', grok.last_7d);
+    if (line24) out.push(line24);
+    if (line7d) out.push(line7d);
+  }
+  return out.join('\n');
+}
+
 export function buildQuotaEmbed(report, active = 'all') {
-  const text = formatQuotaHuman(report)
-    .replace(/^Quota Summary/, '查询时间')
-    .replace(/^\[(agy|codex|grok)\] ok/gm, '【$1】正常')
-    .replaceAll(' plan=', ' 套餐=').replaceAll(' observed=', ' 采集时间=')
-    .replaceAll(' remaining', ' 剩余').replaceAll('% used', '% 已用')
-    .replaceAll('resets_in=', '重置倒计时=').replaceAll('pace=', '使用速率=')
-    .replaceAll('STALE:', '数据已过期：');
+  const checkedMs = parseTimeMs(report?.checked_at) || Date.now();
+  const data = report?.engines || {};
+  const freshPcts = [];
+  const sections = [];
+
+  if (active === 'all') {
+    sections.push(...renderAgySections(data.agy, checkedMs, false, freshPcts));
+    sections.push(renderCodexSection(data.codex, checkedMs, false, freshPcts));
+    sections.push(renderGrokSection(data.grok, checkedMs, false, freshPcts));
+  } else if (active === 'agy') {
+    sections.push(...renderAgySections(data.agy, checkedMs, true, freshPcts));
+  } else if (active === 'codex') {
+    sections.push(renderCodexSection(data.codex, checkedMs, true, freshPcts));
+  } else if (active === 'grok') {
+    sections.push(renderGrokSection(data.grok, checkedMs, true, freshPcts));
+  }
+
+  const minPct = freshPcts.length ? Math.min(...freshPcts) : null;
+  const color = minPct === null ? 0x95a5a6 : minPct >= 50 ? 0x2ecc71 : minPct >= 20 ? 0xf1c40f : 0xe74c3c;
+  const title = active === 'all'
+    ? `📊 AI 额度总览 · ${formatBjtHm(checkedMs)}`
+    : `📊 ${engines[active]} 额度详情 · ${formatBjtHm(checkedMs)}`;
+
   return {
-    title: `📊 实时额度与用量 · ${active === 'all' ? '全部' : engines[active]}`,
-    description: text.slice(0, 3900),
-    color: 0x3498db,
-    timestamp: new Date().toISOString(),
+    title,
+    description: sections.join('\n\n').slice(0, 3900),
+    color,
   };
 }

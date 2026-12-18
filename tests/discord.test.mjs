@@ -939,7 +939,8 @@ test('Discord 0-token slash commands sync cleanly, enforce authorization & defer
     assert.equal(statusCallback.body.type, INTERACTION_CALLBACK_CHANNEL_MESSAGE);
     assert.equal(statusCallback.body.data.flags, EPHEMERAL_FLAG);
     assert.match(statusCallback.body.data.embeds[0].title, /运行状态总览/);
-    assert.match(statusCallback.body.data.embeds[0].description, /`coord`/);
+    assert.match(statusCallback.body.data.embeds[0].description, /• Coordinator — 🔴 离线/);
+    assert.doesNotMatch(statusCallback.body.data.embeds[0].description, /`coord`/);
 
     // /quota (private deferred ACK type=5, then PATCH @original)
     await handleDiscordInteraction({
@@ -977,8 +978,8 @@ test('Discord 0-token slash commands sync cleanly, enforce authorization & defer
     const quotaPatch = calls.find((c) => c.url === '/webhooks/4444/tok-3/messages/@original');
     assert.equal(quotaAck.body.type, INTERACTION_CALLBACK_DEFERRED_CHANNEL_MESSAGE);
     assert.equal(quotaAck.body.data.flags, 64);
-    assert.match(quotaPatch.body.embeds[0].title, /实时额度/);
-    assert.match(quotaPatch.body.embeds[0].description, /【codex】正常/);
+    assert.match(quotaPatch.body.embeds[0].title, /AI 额度总览 · 08:00/);
+    assert.match(quotaPatch.body.embeds[0].description, /\*\*⚡ Codex Pro\*\*\n🟩{9}⬜ \*\*88%\*\*/u);
 
     // Phase 2 hook reservation (MESSAGE_COMPONENT type=3)
     const compRes = await handleDiscordInteraction({
@@ -1965,4 +1966,184 @@ test('ackDiscordIngest shows ⏳ only for queued push runs and registerPushRun c
   assert.equal(adapter._queuedPushMsgs.size, 1);
   adapter.stop();
   assert.equal(adapter._queuedPushMsgs.size, 0);
+});
+
+test('quota mobile card renders structured bars, Beijing reset times, and grey stale/missing notices', async () => {
+  const { buildQuotaEmbed, renderQuotaBar } = await import('../src/adapters/channel/discord-panels.mjs');
+  assert.equal(renderQuotaBar(0), '⬜'.repeat(10));
+  assert.equal(renderQuotaBar(0.4), '🟥' + '⬜'.repeat(9));
+  assert.equal(renderQuotaBar(19.9), '🟥🟥' + '⬜'.repeat(8));
+  assert.equal(renderQuotaBar(20), '🟨🟨' + '⬜'.repeat(8));
+  assert.equal(renderQuotaBar(50), '🟩🟩🟩🟩🟩' + '⬜'.repeat(5));
+  assert.equal(renderQuotaBar(100), '🟩'.repeat(10));
+
+  const report = {
+    checked_at: '2026-12-18T15:48:48.933Z', // 23:48 BJT
+    engines: {
+      agy: {
+        status: 'ok',
+        observed_at: '2026-12-18T15:48:48.933Z',
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'g-w', window: 'weekly', remaining_percent: 5.7, reset_time: '2026-12-20T00:48:01Z', window_remaining_percent: 19.6, pace_ratio: 0.29, reset_passed: false },
+              { id: 'g-5', window: '5h', remaining_percent: 93.7, reset_time: '2026-12-18T19:00:30Z', window_remaining_percent: 63.9, pace_ratio: 1.47, reset_passed: false },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: 'c-w', window: 'weekly', remaining_percent: 22.6, reset_time: '2026-12-22T14:37:09Z', window_remaining_percent: 56.4, pace_ratio: 0.4, reset_passed: false },
+              { id: 'c-5', window: '5h', remaining_percent: 100, reset_time: '2026-12-18T20:00:00Z', window_remaining_percent: 100, pace_ratio: 1, reset_passed: false },
+            ],
+          },
+        ],
+      },
+      codex: {
+        status: 'ok',
+        observed_at: '2026-12-18T15:48:36.118Z',
+        plan_type: 'pro',
+        windows: [
+          { id: 'primary', window_minutes: 10080, remaining_percent: 84, reset_time: '2026-12-22T02:35:52.000Z', window_remaining_percent: 49.3, pace_ratio: 1.7, reset_passed: false },
+        ],
+        credits: { has_credits: true, unlimited: false, balance: '58584.1596825' },
+      },
+      grok: {
+        status: 'ok',
+        plan_remaining_available: true,
+        plan_type: 'ultra',
+        plan_observed_at: '2026-12-15T16:47:14.000Z', // 12/16 00:47 BJT
+        stale: true,
+        stale_reason: 'reset_passed',
+        windows: [{ id: 'weekly', window_minutes: 10080, remaining_percent: 91.53, reset_passed: true }],
+        last_24h: { sessions: 10, model_calls: 107, total_tokens: 8033877 },
+        last_7d: { sessions: 89, model_calls: 908, total_tokens: 71570617 },
+      },
+    },
+  };
+
+  const all = buildQuotaEmbed(report, 'all');
+  assert.equal(all.title, '📊 AI 额度总览 · 23:48');
+  assert.equal(all.timestamp, undefined);
+  assert.match(all.description, /\*\*💎 Gemini（AGY）\*\*\n🟥⬜{9} \*\*5\.7%\*\* · 周日 08:48 重置\n　5小时：93\.7%（明天 03:00 重置）/u);
+  assert.match(all.description, /\*\*🟠 Claude & GPT（AGY）\*\*\n🟨🟨⬜{8} \*\*22\.6%\*\* · 周二 22:37 重置\n　5小时：100%（明天 04:00 重置）/u);
+  assert.match(all.description, /\*\*⚡ Codex Pro\*\*\n🟩{8}⬜⬜ \*\*84%\*\* · 周二 10:35 重置/u);
+  assert.match(all.description, /\*\*🚀 Grok\*\*\n⚪ 快照已过期（上次记录 12\/16 00:47，重置时间已过，待重新采样）/);
+  assert.doesNotMatch(all.description, /91\.5|Ultra|UTC|CLI|plan=|observed=|resets_in=|pace=|STALE:|local:/i);
+
+  const codexOnly = buildQuotaEmbed(report, 'codex');
+  assert.equal(codexOnly.title, '📊 Codex 额度详情 · 23:48');
+  assert.match(codexOnly.description, /节奏：余量充裕（1\.7×） · 周期剩余 49\.3%/);
+  assert.match(codexOnly.description, /积分余额：58,584/);
+
+  const grokOnly = buildQuotaEmbed(report, 'grok');
+  assert.match(grokOnly.description, /⚪ 快照已过期（上次记录 12\/16 00:47，重置时间已过，待重新采样）/);
+  assert.match(grokOnly.description, /近24小时：10 次会话 · 107 次调用 · 8\.0M tokens/);
+  assert.match(grokOnly.description, /近7天：89 次会话 · 908 次调用 · 71\.6M tokens/);
+
+  const agyOnly = buildQuotaEmbed(report, 'agy');
+  assert.match(agyOnly.description, /节奏：消耗偏快（0\.3×） · 周期剩余 19\.6%/);
+
+  // Stale by age and missing plan availability must not report 0% or live bars.
+  const edge = buildQuotaEmbed({
+    checked_at: '2026-12-18T15:48:48.933Z',
+    engines: {
+      agy: { status: 'unavailable' },
+      codex: { status: 'ok', windows: [{ id: 'primary', remaining_percent: null }] },
+      grok: { status: 'ok', plan_remaining_available: false, last_7d: { sessions: 2, model_calls: 4, total_tokens: 500 } },
+    },
+  }, 'all');
+  assert.doesNotMatch(edge.description, /\*\*0%\*\*|🟩|🟨|🟥/);
+  assert.match(edge.description, /暂不可用/);
+  assert.match(edge.description, /暂无套餐实时余量/);
+  const ageExpired = buildQuotaEmbed({
+    checked_at: '2026-12-18T15:48:48.933Z',
+    engines: { grok: { status: 'ok', stale: true, stale_reason: 'age_exceeded', plan_observed_at: '2026-12-17T10:00:00Z' } },
+  }, 'grok');
+  assert.match(ageExpired.description, /已超有效期/);
+});
+
+test('status card highlights abnormal/queued/offline members, toggles member expansion and hides technical IDs', async t => {
+  const { handleDiscordInteraction } = await import('../src/adapters/channel/discord-interactions.mjs');
+  const snapshot = {
+    daemon: { alive: true, pid: 25684 },
+    outbox_pending: 2,
+    channels: { discord: { enabled: true, enabled_bindings: 8, total_bindings: 8, dynamic_bindings: 1 } },
+    voice: { mode: 'auto', premium: { today_chars: 120, daily_char_limit: 20000 }, free: { today_chars: 0 } },
+    agents: [
+      { id: 'worker-a', name: '👑 总协调', runtime: 'wait-queue', listener: 'listening', alive: true, pid: 1001, queued: 0, consecutive_failures: 0 },
+      { id: 'worker-b', name: '⚡ 编码助手', runtime: 'codex-exec', listener: 'ready', alive: true, queued: 0, consecutive_failures: 0 },
+      { id: 'worker-c', name: '⚡ 编码助手', runtime: 'agy-cli', listener: 'running', alive: true, queued: 0, consecutive_failures: 0 },
+      { id: 'worker-q', name: '📡 研发助理', runtime: 'wait-queue', listener: 'busy_grace', alive: true, queued: 3, consecutive_failures: 0 },
+      { id: 'worker-off', name: '🛠️ 运维助理', runtime: 'wait-queue', listener: 'offline', alive: false, queued: 1, consecutive_failures: 2 },
+    ],
+  };
+  const callStatus = async (name, rows) => {
+    const calls = [];
+    const component = name.startsWith('relay:');
+    await handleDiscordInteraction({
+      initConfig: { users: { reader: { allowed_agents: ['*'] } } },
+      collectStatusFn: () => snapshot,
+      interaction: {
+        id: 'i1', token: 'tok', user: { id: 'reader' }, channel_id: 'room',
+        message: { id: 'm1', components: rows, flags: 64 },
+        type: component ? 3 : 2,
+        data: component ? { custom_id: name } : { name },
+      },
+      rest: async (_m, _r, _tok, body) => { calls.push(body); return { ok: true }; },
+    });
+    return calls[0];
+  };
+
+  const summary = await callStatus('status');
+  const embed = summary.data.embeds[0];
+  assert.equal(embed.timestamp, undefined);
+  assert.match(embed.title, /^📡 运行状态总览 · \d{2}:\d{2}$/);
+  assert.match(embed.description, /存在异常，需要关注/);
+  assert.match(embed.description, /⚠️ \*\*需关注（2）\*\*/);
+  assert.match(embed.description, /• 🛠️ 运维助理 — 🔴 离线 · 排队 1 · 连续失败 2/);
+  assert.match(embed.description, /• 📡 研发助理 — 🟡 忙碌过渡 · 排队 3/);
+  assert.match(embed.description, /✅ \*\*正常在线（3 位）\*\*\n👑 总协调 · ⚡ 编码助手 #1 · ⚡ 编码助手 #2/);
+  assert.doesNotMatch(embed.description, /25684|1001|pid=|wait-queue|codex-exec|agy-cli|worker-a|worker-off/);
+
+  const detail = await callStatus('relay:status:detail', summary.data.components);
+  assert.equal(detail.type, 7);
+  assert.match(detail.data.embeds[0].description, /• 👑 总协调 — 监听中\n• ⚡ 编码助手 #1 — 就绪\n• ⚡ 编码助手 #2 — 运行中/);
+  const refreshedDetail = await callStatus('relay:status:refresh:detail', detail.data.components);
+  assert.match(refreshedDetail.data.embeds[0].description, /• ⚡ 编码助手 #2 — 运行中/);
+  const collapsed = await callStatus('relay:status:summary', refreshedDetail.data.components);
+  assert.match(collapsed.data.embeds[0].description, /👑 总协调 · ⚡ 编码助手 #1 · ⚡ 编码助手 #2/);
+});
+
+test('switch, archive confirm and flow hide technical IDs and disambiguate duplicate display names', async t => {
+  const { store, invoke, initConfig } = interactionFixture(t);
+  initConfig.agents = {
+    'codex-main': { name: '⚡ 极速助手', runtime: 'codex-exec' },
+    'agy-dup': { name: '通用专家', runtime: 'agy-cli' },
+    'codex-dup': { name: '通用专家', runtime: 'codex-exec' },
+  };
+  await store.upsertClone({ clone_id: 'local/t1', runtime_agent: 'codex-main', channel_id: 'room', status: 'waiting' });
+
+  const preview = await invoke('switch');
+  const menu = controls(preview)[0];
+  assert.deepEqual(menu.options.map(o => o.label), ['通用专家 · AGY', '通用专家 · Codex']);
+  assert.match(preview.data.embeds[0].description, /当前引擎　⚡ 极速助手/);
+  assert.doesNotMatch(preview.data.embeds[0].description, /codex-main/);
+
+  const picked = await invoke(menu.custom_id, { values: [menu.options[0].value] });
+  assert.match(picked.data.embeds[0].description, /目标引擎　通用专家 · AGY/);
+  const ok = await invoke(findId(picked, '确认切换'));
+  assert.match(ok.data.embeds[0].description, /⚡ 极速助手 → 通用专家 · AGY/);
+  assert.doesNotMatch(ok.data.embeds[0].description, /codex-main|agy-dup/);
+
+  const taskCard = await invoke('task');
+  const ask = await invoke(findId(taskCard, '归档当前任务'));
+  assert.equal(ask.data.embeds[0].description, '<#room> · 通用专家 · AGY · 待命中');
+  assert.doesNotMatch(ask.data.embeds[0].description, /agy-dup/);
+
+  // Verify residual system fields cleaned in /flow (unknown kind -> 消息).
+  store.recordPeerFlow({ from: 'codex-main', to: 'agy-dup', kind: 'custom_internal', summary: 'hello' });
+  const flowEmbed = (await invoke('flow', {}, 'admin', 'hub')).data.embeds[0];
+  assert.match(flowEmbed.description, /⚡ 极速助手 → 通用专家（消息）/);
 });

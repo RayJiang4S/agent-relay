@@ -24,9 +24,9 @@ Most existing bridges either:
 
 With the daemon watchdog enabled, `agent-relay send --from <caller> --to <worker> --kind request --sla 120 --body "Check the build"` alerts once after 120 seconds without a reply. The default is 900 seconds. Use `--no-sla` to opt out. Only pull queues receive timeout notices.
 
-Run `agent-relay discord sync-commands --agent <agent> --guild <guild>` to install `/quota`, `/status`, `/task` and `/switch`. Only the coordinator bot (`--agent` matching `watchdog.notify_agent`) also registers the owner-only `/flow` by default. It privately shows five entries per page, newest first. Filter by ID or display name and use the Chinese navigation and refresh buttons without waking an agent. **`--clear-global` deletes all global commands for the application.** See [setup](skills/agent-relay/references/setup.md) for scope and permissions.
+Run `agent-relay discord sync-commands --agent <agent> --guild <guild>` to install `/quota`, `/status`, `/task` and `/switch`. Only the coordinator bot (`--agent` matching `watchdog.notify_agent`) also registers the owner-only `/flow` by default. It privately shows five entries per page, newest first. All five commands open private Chinese cards with no arguments. Tap a member to filter either endpoint, or page and refresh without waking an agent. **`--clear-global` deletes all global commands for the application.** See [setup](skills/agent-relay/references/setup.md) for scope and permissions.
 
-`/task` shows a private Chinese mobile card grouped by owner. Tap a thread to open it. Each entry shows the engine, status and last activity when available. Use `owner:*` for the team or `all:true` to include archived tasks.
+`/task` shows a private Chinese mobile card grouped by owner. Tap a thread to open it. Each entry shows the engine, status and last activity when available. Single-owner bots stay within their scope. Team cards offer an owner menu and a separate archive view. In a task thread, owners can confirm archiving or use `/switch` to preview an engine and choose summary handoff or a fresh start. Tap `/quota` to select an engine or `/status` to check and refresh local health.
 
 Both `discord send` and `reply --channel discord` accept one owner-only button preset or custom rows via `--buttons-json <json-array>`. The options are mutually exclusive.
 

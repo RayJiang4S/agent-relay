@@ -933,10 +933,10 @@ test('Discord 0-token slash commands sync cleanly, enforce authorization & defer
     const statusCallback = calls.find((c) => c.url === '/interactions/int-2/tok-2/callback');
     assert.equal(statusCallback.body.type, INTERACTION_CALLBACK_CHANNEL_MESSAGE);
     assert.equal(statusCallback.body.data.flags, EPHEMERAL_FLAG);
-    assert.match(statusCallback.body.data.embeds[0].title, /Status/);
+    assert.match(statusCallback.body.data.embeds[0].title, /运行状态总览/);
     assert.match(statusCallback.body.data.embeds[0].description, /`coord`/);
 
-    // /quota (public: true -> deferred ACK type=5 without ephemeral flag, then PATCH @original)
+    // /quota (private deferred ACK type=5, then PATCH @original)
     await handleDiscordInteraction({
       interaction: {
         id: 'int-3',
@@ -952,7 +952,7 @@ test('Discord 0-token slash commands sync cleanly, enforce authorization & defer
       apiBase,
       rest: discordRest,
       collectQuotaFn: async ({ engines }) => {
-        assert.equal(engines, 'codex');
+        assert.equal(engines, undefined);
         return {
           checked_at: '2026-12-16T00:00:00.000Z',
           engines: {
@@ -971,9 +971,9 @@ test('Discord 0-token slash commands sync cleanly, enforce authorization & defer
     const quotaAck = calls.find((c) => c.url === '/interactions/int-3/tok-3/callback');
     const quotaPatch = calls.find((c) => c.url === '/webhooks/4444/tok-3/messages/@original');
     assert.equal(quotaAck.body.type, INTERACTION_CALLBACK_DEFERRED_CHANNEL_MESSAGE);
-    assert.equal(quotaAck.body.data, undefined);
-    assert.match(quotaPatch.body.embeds[0].title, /Quota/);
-    assert.match(quotaPatch.body.embeds[0].description, /\[codex\] ok/);
+    assert.equal(quotaAck.body.data.flags, 64);
+    assert.match(quotaPatch.body.embeds[0].title, /实时额度/);
+    assert.match(quotaPatch.body.embeds[0].description, /【codex】正常/);
 
     // Phase 2 hook reservation (MESSAGE_COMPONENT type=3)
     const compRes = await handleDiscordInteraction({
@@ -1225,7 +1225,7 @@ test('Discord socket and REST failures persist separately alongside the legacy s
   assert.match(stats(), /Discord: .* err=3 ws_err=1 rest_err=2/);
 });
 
-test('global cleanup snapshots names, clears only globals without a guild, and limits runtime choices', async () => {
+test('global cleanup snapshots names, clears only globals without a guild, and omits runtime arguments', async () => {
   const { syncGuildCommands, buildGuildSlashCommands } = await import('../src/adapters/channel/discord-interactions.mjs');
   const calls = [];
   const result = await syncGuildCommands({ clearGlobal: true, restJson: async (method, route, token, body) => {
@@ -1240,8 +1240,7 @@ test('global cleanup snapshots names, clears only globals without a guild, and l
   assert.equal(result.global_cleared, true);
   const agents = { a: {}, ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => ['worker' + i, { runtime: 'codex-exec' }])) };
   const [def] = buildGuildSlashCommands(['switch'], { config: { agents } });
-  assert.equal(def.options[0].choices.length, 25);
-  assert.equal(def.options[0].choices[0].value, 'worker0');
+  assert.deepEqual(def.options, []);
 });
 
 function interactionFixture(t) {
@@ -1249,7 +1248,7 @@ function interactionFixture(t) {
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
   const store = new RelayStateStore({ stateDir, quietStdout: true });
   const initConfig = {
-    users: { admin: { role: 'Owner' }, reader: { allowed_agents: ['*'] }, delegate: {} },
+    users: { admin: { role: 'Owner', allowed_agents: ['*'] }, reader: { allowed_agents: ['*'] }, delegate: {} },
     channels: { discord: { slash_commands: { owner_users: ['delegate', 'unknown'] } } },
     agents: { worker: { runtime: 'codex-exec' }, next: { runtime: 'agy-cli' } },
     watchdog: { notify_agent: 'hub' },
@@ -1261,10 +1260,15 @@ function interactionFixture(t) {
     const component = name.startsWith('relay:');
     await handleDiscordInteraction({
       initConfig, store, botBindings: [{ agent }],
+      collectStatusFn: () => ({ daemon: { alive: false } }),
+      collectQuotaFn: async ({ engines }) => {
+        calls.push({ method: 'collect', engines });
+        return { engines: {} };
+      },
       interaction: { id: 'interaction', token: 'mock', user: { id: user }, channel_id,
-        message: { id: 'card', embeds: [{ title: 'Alert', description: 'details' }] },
+        message: { id: 'card', components: options.rows, embeds: [{ title: 'Alert', description: 'details' }] },
         type: component ? 3 : 2,
-        data: component ? { custom_id: name } : { name, options: Object.entries(options).map(([name, value]) => ({ name, value })) },
+        data: component ? { custom_id: name, values: options.values } : { name, options: Object.entries(options).map(([name, value]) => ({ name, value })) },
       },
       rest: async (method, route, token, body) => { calls.push({ method, route, body }); return { ok: true }; },
       deliver: async envelope => delivered.push(envelope),
@@ -1274,20 +1278,20 @@ function interactionFixture(t) {
   return { store, delivered, invoke, initConfig };
 }
 
-test('task command exposes Chinese options with stable Discord values', async () => {
+const controls = res => res.data.components.flatMap(row => row.components);
+const findId = (res, label) => controls(res).find(b => b.label?.includes(label)).custom_id;
+
+test('all five commands use Chinese descriptions and no arguments', async () => {
   const { buildGuildSlashCommands } = await import('../src/adapters/channel/discord-interactions.mjs');
-  const [task] = buildGuildSlashCommands(['task']);
-  assert.equal(task.description, '查看任务清单或归档任务（0-Token）');
-  assert.deepEqual(task.options.map(o => [o.name, o.type, o.description]), [
-    ['action', 3, '操作类型（默认查看清单）'],
-    ['owner', 3, '按本尊筛选（留空默认当前范围，* 表示全队）'],
-    ['clone', 3, '要归档的任务 ID（留空默认当前线程）'],
-    ['all', 5, '是否包含已归档任务（默认否）'],
-    ['public', 5, '是否在频道公开展示（默认仅自己可见）'],
-  ]);
-  assert.deepEqual(task.options[0].choices, [
-    { name: '查看清单', value: 'list' }, { name: '归档任务', value: 'archive' },
-  ]);
+  const expected = {
+    flow: '查看全队后台协作流水（点选筛选与翻页，仅自己可见）',
+    task: '查看与管理任务卡片（点选筛选与归档，仅自己可见）',
+    switch: '在当前任务线程内点选切换执行引擎（仅 Owner）',
+    quota: '查看与点选切换各引擎实时额度（仅自己可见）',
+    status: '查看守护进程、监听、队列与语音运行状态（仅自己可见）',
+  };
+  assert.deepEqual(buildGuildSlashCommands(Object.keys(expected)),
+    Object.entries(expected).map(([name, description]) => ({ name, description, options: [] })));
 });
 
 test('task mobile card groups owners, sorts work and omits invalid activity times', async t => {
@@ -1312,17 +1316,16 @@ test('task mobile card groups owners, sorts work and omits invalid activity time
   const { data } = await invoke('task', { all: true }, 'reader', 'hub');
   assert.equal(data.flags, 64);
   assert.deepEqual(data.allowed_mentions, { parse: [] });
-  assert.equal(data.components, undefined);
-  assert.equal(data.embeds[0].title, '📋 全部任务 · 8');
+  assert.equal(data.components.length, 2);
+  assert.equal(data.embeds[0].title, '📋 全部任务 · 7');
   assert.equal(data.embeds[0].description, [
-    '🟢 执行中 2 · ⏳ 排队中 1 · 💤 待命中 1 · ✅ 已完成 2 · 🔴 执行失败 1 · 📦 已归档 1',
-    '**📡 协调员**', '📦 <#13>', '　Codex · 已归档',
+    '🟢 执行中 2 · ⏳ 排队中 1 · 💤 待命中 1 · ✅ 已完成 2 · 🔴 执行失败 1',
     '**🧰 开发**', '🟢 <#10>', '　Codex · 执行中 · 刚刚', '🟢 <#11>', '　Codex · 执行中 · 1分钟前',
     '⏳ <#12>', '　AGY · 排队中 · 1天前', '🔴 检查', '　Grok · 执行失败 · 1小时前',
     '💤 未命名任务', '　AGY · 待命中', '**alpha**', '✅ 整理', '　AGY · 已完成',
     '**beta**', '✅ 未命名任务', '　Grok · 已完成',
   ].join('\n'));
-  const single = await invoke('task', { owner: 'alpha', public: true }, 'reader');
+  const single = await invoke('relay:task:owner:0:1', { values: ['alpha'] }, 'reader', 'hub');
   assert.equal(single.data.flags, undefined);
   assert.equal(single.data.embeds[0].description, '**alpha**\n✅ 整理\n　AGY · 已完成');
 });
@@ -1332,7 +1335,7 @@ test('task truncation preserves whole links, rows, headings and omitted count', 
   store.readClones = () => Array.from({ length: 300 }, (_, i) => ({
     owner: 'group' + Math.floor(i / 10), channel_id: String(i + 1), status: 'queued', runtime_agent: 'worker',
   }));
-  const { description } = (await invoke('task', { owner: '*' }, 'reader')).data.embeds[0];
+  const { description } = (await invoke('task', {}, 'reader', 'hub')).data.embeds[0];
   assert.ok(description.length <= 3800 && description.length > 3700);
   const shown = [...description.matchAll(/⏳ <#\d+>\n　Codex · 排队中/g)].length;
   assert.match(description, /^⏳ 排队中 300\n(?:\*\*group\d+\*\*\n(?:⏳ <#\d+>\n　Codex · 排队中\n)+)+… 其余 \d+ 条已省略$/);
@@ -1347,23 +1350,85 @@ test('task scope, coordinator, owner archive, thread switch and busy rejection',
   assert.equal(await list('local'), '**local**\n🟢 <#room>\n　Codex · 执行中 · 刚刚');
   assert.equal((await invoke('task', {}, 'reader')).data.embeds[0].title, '📋 local 任务 · 1');
   assert.match(await list('hub'), /^🟢 执行中 1 · 💤 待命中 1\n/);
-  assert.match(await list('local', { owner: '*' }), /<#other>/);
-  assert.equal(await list('empty', { all: true }), '暂无任务。');
-  const opts = { runtime: 'next' };
-  assert.match((await invoke('switch', opts, 'reader')).data.content, /Owner role/);
-  assert.match((await invoke('switch', opts, 'admin', 'local', 'missing')).data.content, /未绑定/);
-  assert.match((await invoke('switch', opts)).data.content, /正在执行/);
+  const denied = [];
+  store.recordMetric = key => denied.push(key);
+  for (const key of ['*', 'remote']) {
+    assert.match((await invoke('relay:task:refresh:0:' + key)).data.content, /⛔/);
+  }
+  assert.deepEqual(denied, ['slash_denied', 'slash_denied']);
+  assert.match((await invoke('switch', {}, 'reader')).data.content, /Owner/);
+  assert.match((await invoke('switch', {}, 'admin', 'local', 'missing')).data.content, /未绑定/);
+  assert.match((await invoke('switch')).data.content, /正在执行/);
   await store.updateClone('local/one', { status: 'waiting' });
-  const switched = await invoke('switch', opts);
-  assert.match(switched.data.content, /worker → next.*summary/);
-  assert.equal(switched.data.flags, undefined);
+  const preview = await invoke('switch');
+  assert.equal(preview.data.flags, 64);
+  assert.equal(controls(preview)[3].disabled, true);
+  const selected = await invoke(controls(preview)[0].custom_id, { values: ['next'] });
+  const fresh = await invoke(findId(selected, '全新开始'));
+  assert.match(fresh.data.embeds[0].description, /next.*全新开始/s);
+  assert.equal(store.findCloneByThread('room').runtime_agent, 'worker');
+  const ok = findId(fresh, '确认切换');
+  assert.equal((await invoke(ok, {}, 'reader')).data.flags, 64);
+  assert.equal((await invoke(ok, {}, 'admin', 'local', 'other')).data.flags, 64);
+  await store.updateClone('local/one', { status: 'running' });
+  assert.match((await invoke(ok)).data.content, /正在执行/);
+  await store.updateClone('local/one', { status: 'waiting' });
+  const switched = await invoke(ok);
+  assert.equal(switched.type, 7);
+  assert.deepEqual(switched.data.components, []);
   assert.equal(store.findCloneByThread('room').runtime_agent, 'next');
-  assert.equal((await invoke('task', { action: 'archive', public: true }, 'reader')).data.flags, 64);
+  assert.equal((await invoke(ok)).data.flags, 64);
+
+  const card = await invoke('task');
+  assert.equal(card.data.components.length, 1);
+  const ask = await invoke(findId(card, '归档当前任务'));
+  assert.equal(ask.type, 7);
+  assert.match(ask.data.embeds[0].description, /<#room>.*next.*待命中/);
+  assert.equal((await invoke(findId(ask, '取消返回'))).type, 7);
+  const archive = findId(ask, '确认归档');
+  assert.equal((await invoke(archive, {}, 'reader')).data.flags, 64);
+  assert.equal((await invoke(archive, {}, 'admin', 'local', 'other')).data.flags, 64);
   assert.ok(store.findCloneByThread('room'));
-  await invoke('task', { action: 'archive' }, 'delegate');
+  const receipt = await invoke(archive, {}, 'delegate');
+  assert.equal(receipt.type, 7);
   assert.equal(store.findCloneByThread('room'), null);
-  assert.equal(await list('local'), '暂无未归档任务。');
-  assert.match(await list('local', { all: true }), /📦 <#room>\n　AGY · 已归档/);
+  assert.equal((await invoke(archive)).data.flags, 64);
+  const empty = await invoke(findId(receipt, '返回任务列表'));
+  assert.equal(empty.data.embeds[0].description, '暂无未归档任务。');
+  const archived = await invoke(findId(empty, '查看已归档'));
+  assert.equal(archived.data.embeds[0].title, '📦 local 已归档 · 1');
+  assert.match(archived.data.embeds[0].description, /📦 <#room>\n　AGY · 已归档/);
+  assert.equal((await invoke('task', {}, 'reader', 'hub')).data.components.length, 1);
+});
+
+test('quota defers before collection and status updates in place', async t => {
+  const { invoke } = interactionFixture(t);
+  for (const [name, engine] of [['quota'], ['relay:quota:grok', 'grok'], ['relay:quota:refresh:grok', 'grok']]) {
+    const { type, calls } = await invoke(name, {}, 'reader');
+    assert.equal(type, engine ? 6 : 5);
+    assert.deepEqual(calls.map(c => c.method), ['POST', 'collect', 'PATCH']);
+    assert.equal(calls[1].engines, engine);
+    const buttons = calls[2].body.components[0].components;
+    assert.equal(buttons.length, 5);
+    assert.equal(buttons.find(b => b.style === 1).custom_id, 'relay:quota:' + (engine || 'all'));
+  }
+  const status = await invoke('status', {}, 'reader');
+  assert.equal(status.data.flags, 64);
+  assert.equal((await invoke(findId(status, '刷新'), {}, 'reader')).type, 7);
+});
+
+test('invalid components fail privately without dispatch', async t => {
+  const { store, invoke, delivered } = interactionFixture(t);
+  const metrics = [];
+  store.recordMetric = key => metrics.push(key);
+  for (const id of ['relay:flow:bad', 'relay:flow:next:99:1:all', 'relay:task:view:0:h:0123456789ab',
+    'relay:switch:ok:bad', 'relay:quota:refresh:any', 'relay:status:refresh:1']) {
+    const res = await invoke(id, {}, /quota|status/.test(id) ? 'reader' : 'admin', 'hub');
+    assert.equal(res.data.flags, 64);
+    assert.equal(res.calls.length, 1);
+  }
+  assert.deepEqual(metrics, Array(6).fill('slash_err'));
+  assert.deepEqual(delivered, []);
 });
 
 test('alert cards update inline, reject non-owners and dispatch only inspect', async t => {
@@ -1461,11 +1526,7 @@ test('only coordinator defaults include flow and explicit selections override de
   assert.deepEqual(names(undefined), base);
   assert.deepEqual(names('worker', 'flow'), ['flow']);
   assert.deepEqual(names('hub', 'quota'), ['quota']);
-  const [flow] = buildGuildSlashCommands(['flow']);
-  assert.equal(flow.description, '查看全队后台协作流水（仅自己可见）');
-  assert.deepEqual(flow.options, [
-    { name: 'agent', description: '按角色筛选（选填，不填看全队）', type: 3, required: false },
-  ]);
+
 });
 
 test('flow checks owner and coordinator on both commands and buttons', async t => {
@@ -1491,33 +1552,28 @@ test('flow privately pages and refreshes current records without delivery', asyn
   const add = i => store.recordPeerFlow({ from: 'alpha', to: 'beta', summary: String(i) });
   assert.equal((await run('flow')).data.embeds[0].description, '暂无协作流水。');
   for (let i = 1; i <= 6; i++) add(i);
-  const { data } = await run('flow', { agent: 'LPH', public: true, limit: 1 });
-  assert.equal(data.flags, 64);
+  const { data } = await run('relay:flow:filter:1', { values: ['a:alpha'] });
+  assert.equal(data.flags, undefined);
   assert.deepEqual(data.allowed_mentions, { parse: [] });
-  assert.equal(data.embeds[0].title, '📡 协作流水 · 筛选「LPH」（第 1/2 页 · 共 6 条）');
+  assert.equal(data.embeds[0].title, '📡 协作流水 · 筛选「alpha」（第 1/2 页 · 共 6 条）');
   assert.deepEqual(data.embeds[0].description.match(/↳ \d/g), ['↳ 6', '↳ 5', '↳ 4', '↳ 3', '↳ 2']);
-  const buttons = data.components[0].components;
+  const buttons = data.components[1].components;
   assert.deepEqual(buttons.map(b => b.disabled), [true, false, false]);
   assert.deepEqual(buttons.map(b => b.label), ['◀️ 上一页', '下一页 ▶️', '🔄 刷新']);
-  assert.ok(buttons.every(b => b.style === 2 && b.custom_id.endsWith(':LPH')));
+  assert.ok(buttons.every(b => b.style === 2 && b.custom_id.endsWith(':a:alpha')));
   const last = await run(buttons[1].custom_id);
   assert.equal(last.type, 7);
   assert.match(last.data.embeds[0].description, /↳ 1$/);
-  const controls = last.data.components[0].components;
+  const controls = last.data.components[1].components;
   assert.deepEqual(controls.map(b => b.disabled), [false, true, false]);
   assert.deepEqual((await run(controls[0].custom_id)).data.embeds, data.embeds);
   add(7);
   const refreshed = await run(controls[2].custom_id);
   assert.equal(refreshed.type, 7);
-  assert.match(refreshed.data.embeds[0].title, /第 1\/2 页 · 共 7 条/);
-  assert.match(refreshed.data.embeds[0].description, /↳ 7/);
+  assert.match(refreshed.data.embeds[0].title, /第 2\/2 页 · 共 7 条/);
+  assert.match(refreshed.data.embeds[0].description, /↳ 2/);
   assert.deepEqual(refreshed.data.allowed_mentions, { parse: [] });
-  const empty = await run('flow', { agent: '\n' + '🔍'.repeat(120) });
-  assert.equal(empty.data.embeds[0].description, '暂无匹配的协作流水。');
-  const ids = empty.data.components[0].components.map(b => b.custom_id);
-  assert.equal(new Set(ids).size, 3);
-  assert.ok(ids.every(id => id.length <= 100 && !/[\r\n]/.test(id)));
-  assert.deepEqual(metrics, Array(6).fill('slash_ok'));
+  assert.deepEqual(metrics, Array(5).fill('slash_ok'));
   assert.deepEqual(delivered, []);
 });
 
@@ -1540,9 +1596,68 @@ test('flow resolves names, sanitizes mobile entries and preserves whole Unicode 
     '**🚫 HH:MM · 助手 → 协 调（回复）**\n↳ ' + '🔍'.repeat(69) + '…',
     '**HH:MM · 协 调 → 助手（请求）**\n↳ （无内容）',
   ].join('\n\n'));
-  for (const keyword of ['助', '协', 'ASK1']) assert.equal((await run(keyword)).description, embed.description);
   initConfig.agents.worker.name = '长'.repeat(1600);
   const bounded = (await run('')).description;
   assert.ok(bounded.length <= 3800);
-  assert.match(bounded, /…$/);
+  assert.match(bounded, /…/);
+});
+
+test('flow exact endpoints, historical owners, long tokens and menu navigation retain page', async t => {
+  const { store, invoke, initConfig } = interactionFixture(t);
+  initConfig.agents.unit = {};
+  initConfig.agents.unit2 = {};
+  const long = 'x'.repeat(150);
+  store.readClones = () => [{ clone_id: 'old', owner: 'unit', status: 'archived' }];
+  const actors = ['unit2', 'unit', 'unit/sub', 'old', 'old2', 'node', 'node2', long,
+    ...Array.from({ length: 50 }, (_, i) => 'other' + i), ...Array(6).fill('unit')];
+  store.readPeerFlow = () => actors.map((a, i) => ({ from: i % 2 ? a : 'bot', to: i % 2 ? 'bot' : a, summary: a }));
+  const run = (id, value, rows) => invoke(id, value ? { values: [value], rows } : {}, 'admin', 'hub');
+  const card = await run('flow');
+  assert.equal(card.data.flags, 64);
+  const menu = controls(card)[0];
+  const pick = value => run(menu.custom_id, value);
+  for (const [key, count] of [['o:unit', 9], ['c:old', 1], ['a:node', 1]]) {
+    assert.match((await pick(key)).data.embeds[0].title, new RegExp('共 ' + count + ' 条'));
+  }
+  const hashed = menu.options.find(o => o.value.startsWith('h:')).value;
+  assert.match(hashed, /^h:[a-f0-9]{12}$/);
+  assert.match((await pick(hashed)).data.embeds[0].title, /共 1 条/);
+  const last = await run(findId(await pick('o:unit'), '下一页'));
+  const moved = await run(menu.custom_id, '__optnext:2', last.data.components);
+  assert.deepEqual(moved.data.embeds, last.data.embeds);
+  const second = controls(moved)[0];
+  assert.equal(second.options.length, 25);
+  assert.equal(second.options[0].value, 'all');
+  assert.equal(second.options[1].value, '__optprev:1');
+  const ids = controls(moved).map(c => c.custom_id);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.ok(ids.every(id => id.length <= 100));
+  assert.equal((await run(second.custom_id, '__optnext:9', moved.data.components)).data.flags, 64);
+});
+
+test('team and engine menus page safely, preserve long targets and reject expired selections', async t => {
+  const { store, invoke, initConfig } = interactionFixture(t);
+  const long = 'target'.repeat(25);
+  const ids = [...Array.from({ length: 30 }, (_, i) => 'agent' + i), long];
+  for (const id of ids) initConfig.agents[id] = { runtime: 'codex-exec' };
+  store.readClones = () => ids.map(owner => ({ owner, status: 'waiting', runtime_agent: 'worker' }));
+  store.findCloneByThread = () => ({ clone_id: 'local/a', owner: 'local', runtime_agent: 'worker', status: 'waiting' });
+  const select = (res, value) => invoke(controls(res)[0].custom_id,
+    { rows: res.data.components, values: [value] }, 'admin', 'hub');
+  for (const cmd of ['task', 'switch']) {
+    const first = await invoke(cmd, {}, 'admin', 'hub');
+    const second = await select(first, '__optnext:2');
+    const hashed = controls(second)[0].options.find(o => o.value.startsWith('h:')).value;
+    const selected = await select(second, hashed);
+    const back = await select(selected, '__optprev:1');
+    assert.deepEqual(back.data.embeds, selected.data.embeds);
+    const buttons = controls(back);
+    assert.ok(buttons.every(b => b.custom_id.length <= 100));
+    assert.equal(new Set(buttons.map(b => b.custom_id)).size, buttons.length);
+    assert.ok(buttons.some(b => b.custom_id.endsWith(hashed)));
+    if (cmd === 'switch') {
+      delete initConfig.agents[long];
+      assert.equal((await invoke(findId(back, '确认切换'))).data.flags, 64);
+    }
+  }
 });

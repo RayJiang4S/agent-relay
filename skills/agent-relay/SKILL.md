@@ -31,8 +31,8 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
 
 - **Shell-safe body rule (critical)**: When sending Markdown or multi-line text containing backticks (`` ` ``), `$VAR`, `$(cmd)`, or quotes via `send` / `reply`, **NEVER pass `--body "..."` in double quotes** (zsh/bash silently strips backticks as command substitution). Always use `--body -` with a single-quoted heredoc `<<'EOF'` (or `--body-file <path>` / `--stdin`).
 - Peer requests use a 900-second default SLA. Set `--sla <seconds>` or `--no-sla`. Timeout notices need no reply.
-- `discord send` accepts the same options as `reply --channel discord`. Choose one of `--buttons alert` (🔧 去查并修复), `--buttons confirm` (✅ 同意执行 / ❌ 先不做) or `--buttons-json <action-row-array>` for text or embeds. Presets require an owner. Only inspection and approval wake the agent. Owners can also archive with `/task action:archive` and switch engines with `/switch` in a task thread.
-- Only the coordinator bot (`--agent` matching `watchdog.notify_agent`) registers `/flow` by default. Owners can filter peer message summaries with `agent` and `limit` (1–25, default 15). Keep the default private reply unless the excerpts are safe to publish.
+- `discord send` accepts the same options as `reply --channel discord`. Choose one of `--buttons alert` (🔧 去查并修复), `--buttons confirm` (✅ 同意执行 / ❌ 先不做) or `--buttons-json <action-row-array>` for text or embeds. Presets require an owner. Only inspection and approval wake the agent. In a task thread, owners can confirm archiving via `/task` or preview and confirm an engine change via `/switch`.
+- Only the coordinator bot (`--agent` matching `watchdog.notify_agent`) registers `/flow` by default. All five commands take no arguments and show private Chinese cards. Owners can select a participant in `/flow` (five entries per page). Tap `/quota` to select an engine, `/status` to refresh health, or `/task` to browse active and archived tasks.
 - **Reply to IM (Discord)**:
   ```bash
   agent-relay reply --channel discord --agent <my_agent_id> [--channel-id <ch_id>] --reply-to <msg_id> --react "✅" --body - <<'EOF'

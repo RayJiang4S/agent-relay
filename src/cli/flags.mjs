@@ -156,7 +156,8 @@ Usage:
   agent-relay test-push <agent_id> [--body "<text>"] [--voice-file <path>] [--json] [--config <path>]
   agent-relay discord send --agent <agent> --body <text|-> [same options as reply --channel discord]
   agent-relay discord <guilds|channels|create-channel|grant-channel|create-thread|archive-thread|sync-commands> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--channel-id <id>] [--thread-id <id>] [--bind <agent>] [--starter "<msg>"] [--from-message <id>] [--auto-archive-minutes 60|1440|4320|10080] [--summary "<msg>"] [--lock] [--unbind|--keep-binding] [--commands quota,status,task,switch,flow] [--clear] [--clear-global] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--topic "<text>"] [--json]
-    /flow defaults to the coordinator bot only (--agent matching watchdog.notify_agent).
+    /quota /status /task /switch /flow 均无参数，中文卡片仅自己可见。
+    /flow 仅限协调员 Bot 的 Owner。Owner 可在任务线程内点选并确认归档或切换引擎。
   agent-relay format-stdin
 `);
 }

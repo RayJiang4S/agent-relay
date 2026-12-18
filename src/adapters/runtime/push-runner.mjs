@@ -100,7 +100,7 @@ function readNonEmptyOutputFile(outputFile) {
 }
 
 export const AUTO_REPLY_DIRECTIVE =
-  '[RELAY_AUTO_REPLY]: Output ONLY your final reply text directly. Do NOT call agent-relay reply or send commands yourself (the daemon delivers text/voice automatically). If input_mode=voice, inspect the attached audio file first and answer concisely in natural spoken phrasing.';
+  '[RELAY_AUTO_REPLY]: Output ONLY your final reply text directly. NEVER run agent-relay reply or send a duplicate --kind reply to the current caller or inbound channel. The daemon delivers text/voice automatically. You may use agent-relay send --kind request|notify to collaborate with your owner or permitted peers/clones. If input_mode=voice, inspect the attached audio file first and answer concisely in natural spoken phrasing.';
 
 export function asList(val) {
   if (Array.isArray(val)) return val.map(String).filter(Boolean);
@@ -797,19 +797,34 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     }
     try {
       let workerPid;
-      const batchText = formatInboundBatch(items);
+      const lastThreadId = latestThreadId(items);
+      const lastItem = items.at(-1);
+      const clone = store.findCloneByThread?.(lastThreadId, { runtimeAgent: agentId });
+      const inboundHop = items.reduce((max, it) => Number.isFinite(it.hop) ? Math.max(max, it.hop) : max, 0);
+      const inboundMaxHops = items.findLast(it => it.max_hops)?.max_hops || 3;
+      const header = clone ? `[CLONE_CTX] self=${clone.clone_id} owner=${clone.owner || '-'} hop=${inboundHop}/${inboundMaxHops}\n` : '';
+      const batchText = header + formatInboundBatch(items);
       const sysPrefix = buildSystemPromptPrefix(agentCfg);
       const autoReplyPrefix = agentCfg?.runtime_options?.auto_reply === true ? AUTO_REPLY_DIRECTIVE : '';
       const prompt = [sysPrefix, autoReplyPrefix, batchText].filter(Boolean).join('\n\n');
       const startedAt = Date.now();
       const prev = store.readListenerState(agentId) || {};
-      const lastThreadId = latestThreadId(items);
       const effectiveOnError = typeof onError === 'function' ? onError : this._onErrorByAgent.get(agentId);
       let spec = null;
       let recordedResult = false;
 
       try {
         spec = await this.buildCommand({ agentId, agentCfg, prompt, items, store, prevState: prev });
+        spec.env = {
+          ...spec.env,
+          AGENT_RELAY_INBOUND_HOP: String(inboundHop),
+          AGENT_RELAY_INBOUND_THREAD: lastThreadId,
+          AGENT_RELAY_ACTOR: clone?.clone_id || agentId,
+          AGENT_RELAY_OWNER: clone?.owner || '',
+          AGENT_RELAY_INBOUND_SENDER: lastItem.meta?.from_actor || lastItem.sender?.id || '',
+          AGENT_RELAY_INBOUND_SOURCE: String(lastItem.source_type || ''),
+          AGENT_RELAY_AUTO_REPLY: autoReplyPrefix ? '1' : '0',
+        };
         const timeoutMs = Number(spec.timeoutMs ?? agentCfg?.runtime_options?.timeout_ms ?? 300_000);
         const res = await this._execCommand(spec, {
           timeoutMs,

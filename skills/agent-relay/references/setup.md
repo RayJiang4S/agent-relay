@@ -125,3 +125,22 @@ Data sources (zero scraping/bypass):
   }
   ```
   Cache JSON contract (`schema_version: 1`): `{ "schema_version": 1, "observed_at": "<ISO>", "plan_type": "<plan>", "windows": [{ "id": "weekly", "remaining_percent": 91.53, "period_start": "<ISO>", "reset_time": "<ISO>", "by_product": { "product-a": 4.5 } }] }`. `agent-relay quota` derives `window_seconds` (via `window_seconds`, `window_minutes`, `reset_time - period_start`, or `id`), runs `computeWindowPacing`, and flags `stale: true` if `reset_passed` or `age_seconds > cache_max_age_seconds`.
+
+## Logical clones
+
+Register both the owner and runtime agent first. Use thread session mode on shared push engines. Start the daemon for queued delivery and enable `runtime_options.auto_reply` on the worker for automatic request replies.
+
+```sh
+agent-relay clones register --owner coordinator --runtime-agent worker --name "Review" --deny-peer-to domain:work
+agent-relay clones resolve review --from coordinator
+agent-relay clones update --id coordinator/review --cwd /path/to/project --status running
+agent-relay send --from coordinator/review --to other/check --kind request --body "Check the change"
+agent-relay clones archive --id coordinator/review
+agent-relay clones list --all --json
+```
+
+Omitting `--slug` generates one from the name and adds a numeric suffix on collision. A bare target first matches a static agent, then a sibling under the caller's owner. Without owner context only a globally unique slug resolves. Use the full ID to disambiguate. In a push subprocess, omit `--from` to use the injected actor. Requests and notifications advance the hop count even with `--hop 0`. Leave the inbound reply to the daemon.
+
+To bind a new Discord thread, run `agent-relay discord create-thread --agent coordinator --name Checks --bind worker --slug checks --owner coordinator --cwd /path/to/project --trust-domain lab`. The owner defaults to the parent agent, then the bound agent. Runtime path restrictions still apply. Local and Discord records share `discord-dynamic-bindings.json`. Archiving drops cached sessions and keeps up to 200 archived records. Use `discord archive-thread` to archive the remote thread as well.
+
+Set `trust_domain` on an agent or clone. Lookup checks the clone, owner and runtime in order, then uses `default`. Rules in `allow_peer_to` and `deny_peer_to` accept agent IDs, owner IDs, full clone IDs, `*` and `domain:<name>`. For example, an owner with `"deny_peer_to": ["domain:work"]` blocks every child from sending to that domain, even if the child allows `*`. Every nonempty outbound allowlist on the owner, runtime and clone must match. Receiver `allow_peer_from` and mesh settings still apply. These rules govern relay routing and assume trusted local CLI callers.

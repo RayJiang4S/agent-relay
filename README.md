@@ -90,6 +90,23 @@ agent-relay send --from coordinator --to backend --kind request --body "Please c
 
 Push agents run one batch at a time by default (`runtime_options.max_concurrency` defaults to `1`, range `1–16`). Set it to `2` to let a Discord thread run alongside a background request. Turns in the same thread always run serially, and peer and human messages get separate replies.
 
+## Owners and logical clones
+
+A clone has an address (`owner/slug`) and a conversation thread. Several clones can share one runtime agent. With the daemon running and `auto_reply: true`, the worker queues replies on the caller's thread, even when both clones use the same serial worker.
+
+```sh
+agent-relay clones register --owner coordinator --runtime-agent worker --slug review
+agent-relay clones list --owner coordinator
+agent-relay clones resolve review --from coordinator
+agent-relay send --from coordinator --to review --kind request --body "Check the test plan"
+agent-relay clones update --id coordinator/review --status running
+agent-relay clones archive --id coordinator/review
+```
+
+Use a bare slug within an owner and `owner/slug` across owners. Static agent IDs take precedence over bare slugs. Push subprocesses inherit the sender and advance the hop count automatically. They can send requests and notifications while the daemon handles the inbound reply.
+
+For a Discord thread, use `agent-relay discord create-thread --agent coordinator --name Review --bind worker --slug review --owner coordinator --cwd <dir> --trust-domain lab`. Choose a fresh slug. Set `trust_domain`, `allow_peer_to` and `deny_peer_to` on agents or clones to limit outbound messages. Every nonempty allowlist must match and any deny wins. See [setup](skills/agent-relay/references/setup.md#logical-clones) for examples.
+
 ## CLI Reference
 
 - `agent-relay init [--empty] [--force] [--config <path>]` — Create config (`--empty` starts with zero sample agents/bindings)
@@ -102,7 +119,7 @@ Push agents run one batch at a time by default (`runtime_options.max_concurrency
 - `agent-relay doctor [--json]` — Read-only diagnostics for config, runtime CLIs, voice toolchain, and Discord intents/permissions
 - `agent-relay quota [--json] [--engine agy,codex,grok]` — Unified quota & telemetry across Antigravity, Codex, and Grok Build (alias: `usage`). Set `quota.hint_file` to a local JSON file to prepend a fresh `hint_line` to normal `wait` deliveries only. `quota.hint_max_age_sec` defaults to 86400.
 - `agent-relay wait <agent_id>` — Arm standing background listener (`0% CPU` while idle)
-- `agent-relay send --from <agent> --to <agent> --body <text|-> [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]`
+- `agent-relay send [--from <actor>] --to <actor> --body <text|-> [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--max-hops <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]`
 - `agent-relay daemon [--quiet]` / `agent-relay reply` — Optional IM & push-runtime daemon (`codex-exec`, `agy-cli`, `grok-cli`, peer auto-reply) & outbound reply (see [setup guide](skills/agent-relay/references/setup.md))
 
 ## Guides & Recipes

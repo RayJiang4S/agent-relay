@@ -1,0 +1,83 @@
+export function normalizeSlug(raw) {
+  return String(raw ?? '').trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '').slice(0, 48) || 'clone';
+}
+
+export function generateUniqueSlug(base, owner, existingClones) {
+  const used = new Set(existingClones.map(c => c.clone_id || `${c.owner}/${c.slug}`));
+  const root = normalizeSlug(base);
+  let slug = root;
+  for (let i = 2; used.has(`${owner}/${slug}`); i++) {
+    const suffix = '-' + i;
+    slug = root.slice(0, 48 - suffix.length) + suffix;
+  }
+  return slug;
+}
+
+export function normalizeClone(record, existing = []) {
+  const text = value => String(value ?? '').trim();
+  const [prefix, suffix] = text(record.clone_id).split('/');
+  const agent = text(record.runtime_agent || record.agent);
+  const owner = text(record.owner || prefix || record.parent_agent || agent);
+  const channel = text(record.channel_id);
+  const name = text(record.name || record.thread_name);
+  const slug = record.slug || suffix
+    ? normalizeSlug(record.slug || suffix)
+    : generateUniqueSlug(name || channel, owner, existing);
+  const id = owner + '/' + slug;
+  const status = text(record.status || 'waiting');
+  if (!owner || owner.includes('/') || !agent || (record.clone_id && record.clone_id !== id)) {
+    throw new Error('invalid_clone_identity:' + id);
+  }
+  if (!['queued', 'running', 'waiting', 'done', 'failed', 'archived'].includes(status)) {
+    throw new Error('invalid_clone_status:' + status);
+  }
+  return {
+    ...record, clone_id: id, owner, slug, name: name || slug, agent, runtime_agent: agent,
+    channel_id: channel, parent_channel_id: text(record.parent_channel_id), parent_agent: text(record.parent_agent),
+    thread_id: text(record.thread_id) || (channel ? 'discord:thread:' + channel : 'clone:' + id),
+    cwd: text(record.cwd), worktree_repo: text(record.worktree_repo), worktree_path: text(record.worktree_path),
+    status, trust_domain: text(record.trust_domain),
+    allow_peer_to: record.allow_peer_to ?? [], deny_peer_to: record.deny_peer_to ?? [],
+    created_at: record.created_at ?? Date.now(), updated_at: record.updated_at ?? record.created_at ?? Date.now(),
+  };
+}
+
+export function normalizeBindings(records) {
+  const result = [];
+  for (const record of records) {
+    if (record && (record.agent || record.runtime_agent) && (record.channel_id || record.clone_id || record.owner)) {
+      result.push(normalizeClone(record, result));
+    }
+  }
+  return result;
+}
+
+export function resolveActor(target, { config, store, callerActor = '', callerOwner = '' }) {
+  target = String(target ?? '').trim();
+  const isAgent = id => Object.hasOwn(config.agents || {}, id);
+  const fail = reason => ({ ok: false, reason });
+  const found = clone => clone.status === 'archived'
+    ? fail('clone_archived:' + clone.clone_id)
+    : { ok: true, kind: 'clone', actor: clone.clone_id, agentId: clone.runtime_agent, clone };
+  if (!target.includes('/') && isAgent(target)) {
+    return { ok: true, kind: 'agent', actor: target, agentId: target, clone: null };
+  }
+  const records = store?.readClones?.({ includeArchived: true }) || [];
+  if (target.includes('/')) {
+    const match = records.find(c => c.clone_id === target);
+    return match ? found(match) : fail('unknown_clone:' + target);
+  }
+  const owner = callerOwner || (callerActor.includes('/') ? callerActor.split('/')[0] : isAgent(callerActor) ? callerActor : '');
+  const matches = records.filter(c => c.slug === target && c.clone_id !== callerActor);
+  const active = matches.filter(c => c.status !== 'archived');
+  const choices = active.filter(c => !owner || c.owner === owner);
+  if (choices.length === 1) return found(choices[0]);
+  if (choices.length) return fail('ambiguous_clone:' + choices.map(c => c.clone_id).join(','));
+  if (owner) {
+    const archived = matches.find(c => c.owner === owner);
+    if (archived) return found(archived);
+    if (active.length) return fail('clone_requires_owner_prefix:' + active.map(c => c.clone_id).join(','));
+  }
+  return fail('unknown_target:' + target);
+}

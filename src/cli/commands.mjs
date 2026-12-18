@@ -1,3 +1,4 @@
+import { resolveActor } from '../core/clones.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -145,11 +146,13 @@ export async function cmdDirectory(positionals, flags) {
     return hay.includes(query);
   });
 
+  const clones = store.readClones().filter(c =>
+    [c.clone_id, c.name, c.runtime_agent].join(' ').toLowerCase().includes(query));
   if (flags.json) {
-    console.log(JSON.stringify({ agents: rows }, null, 2));
+    console.log(JSON.stringify({ agents: rows, clones }, null, 2));
     return 0;
   }
-  if (rows.length === 0) {
+  if (!rows.length && !clones.length) {
     console.log(query ? `No agents matching "${query}".` : 'No agents registered.');
     return 0;
   }
@@ -157,6 +160,10 @@ export async function cmdDirectory(positionals, flags) {
     const aliasStr = r.aliases.length ? ` | aliases=[${r.aliases.join(', ')}]` : '';
     const linkStr = r.link ? ` | link=${r.link}` : '';
     console.log(`- ${r.id} (${r.name}) [${r.status}] | project=${r.project} | scope=${r.scope}${aliasStr}${linkStr}`);
+  }
+  if (clones.length) {
+    console.log('Clones:');
+    for (const c of clones) console.log(`- ${c.clone_id} (${c.name}) [${c.status}] runtime=${c.runtime_agent}`);
   }
   return 0;
 }
@@ -355,12 +362,13 @@ export async function cmdWait(positionals, flags) {
 export async function cmdSend(flags) {
   const config = loadConfig(flags.config);
   const store = makeStore(config, { quietStdout: Boolean(flags.json) });
-  const fromAgent = flags.from;
-  const toAgent = flags.to;
+  const env = process.env;
+  const fromAgent = String(flags.from ?? env.AGENT_RELAY_ACTOR ?? '').trim();
+  const toAgent = String(flags.to || '').trim();
   const body = resolveBodyInput(flags);
 
   if (!fromAgent || !toAgent || !body.trim()) {
-    console.error('usage: agent-relay send --from <agent> --to <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>]');
+    console.error('usage: agent-relay send [--from <actor>] --to <actor> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--thread <id>] [--hop <n>]');
     return 2;
   }
   if (flags.hop !== undefined && !/^\d+$/.test(String(flags.hop))) {
@@ -401,6 +409,16 @@ export async function cmdSend(flags) {
   if (flags.ephemeral !== undefined) runtimeOverrides.ephemeral = Boolean(flags.ephemeral);
   if (flags['timeout-ms'] !== undefined) runtimeOverrides.timeout_ms = Number(flags['timeout-ms']);
   const kind = String(flags.kind || 'request');
+  const envHop = /^\d+$/.test(env.AGENT_RELAY_INBOUND_HOP || '') ? Number(env.AGENT_RELAY_INBOUND_HOP) : -1;
+  if (env.AGENT_RELAY_AUTO_REPLY === '1' && kind === 'reply' && env.AGENT_RELAY_INBOUND_THREAD) {
+    const dest = resolveActor(toAgent, { config, store, callerActor: fromAgent, callerOwner: env.AGENT_RELAY_OWNER });
+    const sameThread = flags.thread === env.AGENT_RELAY_INBOUND_THREAD;
+    const caller = (dest.actor || toAgent) === env.AGENT_RELAY_INBOUND_SENDER;
+    if ((sameThread && env.AGENT_RELAY_INBOUND_SOURCE === 'human') || (caller && (sameThread || dest.clone))) {
+      console.error('auto_reply_duplicate_rejected: the daemon replies to the inbound caller automatically');
+      return 1;
+    }
+  }
   const res = await sendPeerMessage({
     config,
     store,
@@ -409,7 +427,7 @@ export async function cmdSend(flags) {
     kind,
     body,
     threadId: flags.thread || '',
-    hop: flags.hop !== undefined ? Number(flags.hop) : 0,
+    hop: Math.max(Number(flags.hop || 0), envHop + 1),
     maxHops: flags['max-hops'] !== undefined ? Number(flags['max-hops']) : 0,
     attachments: sendAttachments,
     ...(Object.keys(runtimeOverrides).length > 0 ? { meta: { runtime_overrides: runtimeOverrides } } : {}),
@@ -422,14 +440,15 @@ export async function cmdSend(flags) {
     `sent_peer from=${fromAgent} to=${toAgent} id=${res.id} thread=${res.thread_id} hop=${res.hop}/${res.max_hops} delivered=${res.delivered}`
   );
   if (kind === 'request') {
-    const fromCfg = config.agents?.[fromAgent];
-    if ((fromCfg?.runtime || 'wait-queue') === 'wait-queue') {
-      const senderSt = store.getListenerStatus(fromAgent);
+    const sender = resolveActor(fromAgent, { config, store, callerOwner: env.AGENT_RELAY_OWNER });
+    const fromCfg = config.agents?.[sender.agentId];
+    if (sender.ok && (fromCfg?.runtime || 'wait-queue') === 'wait-queue') {
+      const senderSt = store.getListenerStatus(sender.agentId);
       const hasLiveWait =
         senderSt.mode === 'listening' && Number.isInteger(senderSt.pid) && isAgentRelayProcess(senderSt.pid);
       if (!hasLiveWait) {
         console.log(
-          `hint: sender=${fromAgent} has no active wait listener (mode=${senderSt.mode}); run 'agent-relay wait ${fromAgent}' to receive replies`
+          `hint: sender=${fromAgent} has no active wait listener (mode=${senderSt.mode}); run 'agent-relay wait ${sender.agentId}' to receive replies`
         );
       }
     }

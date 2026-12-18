@@ -18,20 +18,49 @@ export function authorizeHumanSender(config, userId, targetAgentId, channelCfg =
   return { ok: true, user };
 }
 
-export function authorizePeerSend(config, { fromAgent, toAgent, kind, hop, maxHops }) {
-  const fromCfg = config.agents && config.agents[fromAgent];
-  const toCfg = config.agents && config.agents[toAgent];
-  if (!fromCfg) return { ok: false, reason: `unknown_source_agent:${fromAgent}` };
-  if (!toCfg) return { ok: false, reason: `unknown_target_agent:${toAgent}` };
-  if (fromAgent === toAgent) return { ok: false, reason: 'self_send_blocked' };
+function peerPolicy(config, descriptor, fallback) {
+  const { actor, agentId, clone } = descriptor || { actor: fallback, agentId: fallback };
+  const agent = id => Object.hasOwn(config.agents || {}, id) ? config.agents[id] : null;
+  const runtime = agent(agentId);
+  const owner = clone ? agent(clone.owner) : runtime;
+  if (!runtime || !owner) return null;
+  const layers = clone ? [clone, owner, runtime] : [runtime];
+  const domain = layers.map(cfg => cfg.trust_domain?.trim()).find(Boolean) || 'default';
+  const ids = [actor, clone?.owner, agentId].filter(Boolean);
+  return { actor, runtime, layers, ids, domain };
+}
 
-  const meshEnabled = config.defaults?.peer_mesh !== false;
-  const allowList = toCfg.allow_peer_from;
-  if (Array.isArray(allowList)) {
-    if (!allowList.includes('*') && !allowList.includes(fromAgent)) {
-      return { ok: false, reason: `peer_denied:${fromAgent}->${toAgent}` };
+function matches(rule, peer) {
+  return rule === '*' || peer.ids.includes(rule) || rule === 'domain:' + peer.domain;
+}
+
+export function authorizePeerSend(config, { from, to, fromAgent, toAgent, kind, hop, maxHops }) {
+  const source = peerPolicy(config, from, fromAgent);
+  const target = peerPolicy(config, to, toAgent);
+  if (!source) return { ok: false, reason: `unknown_source_agent:${from?.actor || fromAgent}` };
+  if (!target) return { ok: false, reason: `unknown_target_agent:${to?.actor || toAgent}` };
+  if (source.actor === target.actor) return { ok: false, reason: 'self_send_blocked' };
+  const route = source.actor + '->' + target.actor;
+  // Evaluate each allowlist separately so equivalent domain and actor rules intersect.
+  for (const layer of source.layers) {
+    const denied = layer.deny_peer_to?.find(rule => matches(rule, target));
+    if (denied) {
+      const reason = denied.startsWith('domain:') ? 'trust_domain_denied' : 'peer_denied_outbound';
+      return { ok: false, reason: reason + ':' + route + ':' + denied };
     }
-  } else if (!meshEnabled) {
+  }
+  for (const layer of source.layers) {
+    if (layer.allow_peer_to?.length && !layer.allow_peer_to.some(rule => matches(rule, target))) {
+      return { ok: false, reason: 'peer_denied_outbound:' + route };
+    }
+  }
+  const fromCfg = source.runtime;
+  const toCfg = target.runtime;
+  const inbound = target.layers.map(layer => layer.allow_peer_from).filter(Array.isArray);
+  if (inbound.some(list => !list.some(rule => matches(rule, source)))) {
+    return { ok: false, reason: 'peer_denied:' + route };
+  }
+  if (!inbound.length && config.defaults?.peer_mesh === false) {
     return { ok: false, reason: 'peer_mesh_disabled' };
   }
 

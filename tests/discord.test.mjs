@@ -735,11 +735,20 @@ test('Discord Thread lifecycle and hot dynamic bindings route replies without da
       '555',
       '--bind',
       'sub2',
+      '--slug', 'review',
+      '--owner', 'parent',
+      '--cwd', tmp,
+      '--trust-domain', 'lab',
       '--api-base',
       apiBase,
     ]);
     assert.match(outFromMsg, /created_thread thread_id=9002/);
     assert.equal(store.readDynamicBindings().length, 2);
+
+    const clone = store.findCloneByThread('discord:thread:9002', { runtimeAgent: 'sub2' });
+    assert.equal(clone.clone_id, 'parent/review');
+    assert.equal(clone.cwd, tmp);
+    assert.equal(clone.trust_domain, 'lab');
 
     // Unregister sub2 automatically cleans up its dangling dynamic binding
     await runCli(['unregister', '--config', cfgPath, '--id', 'sub2']);

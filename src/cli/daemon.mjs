@@ -105,21 +105,30 @@ export async function cmdDaemon(flags) {
         triggerOutbox();
       }
 
+      await replyToPeers(agentId, items, replyText, 'PUSH_PEER_AUTOREPLY');
+    };
+
+    const onError = ({ agentId, items, error, diagnostics }) =>
+      replyToPeers(agentId, items, formatPushErrorBody(agentId, error, diagnostics), 'PUSH_PEER_AUTOERROR');
+
+    const replyToPeers = async (agentId, items, body, event) => {
       const seenPeers = new Set();
       for (const it of [...(items || [])].reverse()) {
+        const sender = it?.meta?.from_actor || it?.sender?.id;
+        const recipient = it?.meta?.to_actor || agentId;
+        const replyThread = it?.meta?.reply_thread_id || it?.thread_id || '';
         if (
           !it ||
           it.source_type !== 'agent' ||
           it.kind !== 'request' ||
-          !it.sender?.id ||
-          it.sender.id === agentId
+          !sender || sender === recipient
         ) {
           continue;
         }
         const hop = Number(it.hop || 0);
         const maxHops = Number(it.max_hops || 3);
         if (hop >= maxHops) continue;
-        const peerKey = `${it.sender.id}\0${it.thread_id || ''}`;
+        const peerKey = `${recipient}\0${sender}\0${replyThread}`;
         if (seenPeers.has(peerKey)) continue;
         seenPeers.add(peerKey);
 
@@ -128,59 +137,22 @@ export async function cmdDaemon(flags) {
         const sent = await sendPeerMessage({
           config: latestCfg,
           store,
-          fromAgent: agentId,
-          toAgent: it.sender.id,
+          // Never wait for a worker that may still hold this batch’s run lock.
+          queuePush: true,
+          fromAgent: recipient,
+          toAgent: sender,
           kind: 'reply',
-          body: replyText,
-          threadId: it.thread_id || '',
+          body,
+          threadId: replyThread,
+          maxHops,
           hop: hop + 1,
         });
         if (sent.ok) {
           store.log(
-            `PUSH_PEER_AUTOREPLY from=${agentId} to=${it.sender.id} thread=${sent.thread_id} hop=${sent.hop}/${sent.max_hops}`
+            `${event} from=${recipient} to=${sender} thread=${sent.thread_id} hop=${sent.hop}/${sent.max_hops}`
           );
         } else {
-          store.log(`PUSH_PEER_AUTOREPLY_ERR from=${agentId} to=${it.sender.id} ${sent.error}`);
-        }
-      }
-    };
-
-    const onError = async ({ agentId, items, error, diagnostics }) => {
-      const seenPeers = new Set();
-      for (const it of [...(items || [])].reverse()) {
-        if (
-          !it ||
-          it.source_type !== 'agent' ||
-          it.kind !== 'request' ||
-          !it.sender?.id ||
-          it.sender.id === agentId
-        ) {
-          continue;
-        }
-        const hop = Number(it.hop || 0);
-        const maxHops = Number(it.max_hops || 3);
-        if (hop >= maxHops) continue;
-        const peerKey = `${it.sender.id}\0${it.thread_id || ''}`;
-        if (seenPeers.has(peerKey)) continue;
-        seenPeers.add(peerKey);
-
-        let latestCfg = liveCfgFallback;
-        try { latestCfg = loadConfig(config.configPath); } catch {}
-        const errBody = formatPushErrorBody(agentId, error, diagnostics);
-        const sent = await sendPeerMessage({
-          config: latestCfg,
-          store,
-          fromAgent: agentId,
-          toAgent: it.sender.id,
-          kind: 'reply',
-          body: errBody,
-          threadId: it.thread_id || '',
-          hop: hop + 1,
-        });
-        if (sent.ok) {
-          store.log(`PUSH_PEER_AUTOERROR from=${agentId} to=${it.sender.id} thread=${sent.thread_id}`);
-        } else {
-          store.log(`PUSH_PEER_AUTOERROR_ERR from=${agentId} to=${it.sender.id} ${sent.error}`);
+          store.log(`${event}_ERR from=${recipient} to=${sender} ${sent.error}`);
         }
       }
     };

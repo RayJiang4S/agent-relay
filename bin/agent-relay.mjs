@@ -16,6 +16,7 @@ import {
   cmdUnregister,
   cmdWait,
 } from '../src/cli/commands.mjs';
+import { cmdClones } from '../src/cli/clones.mjs';
 import { cmdDaemon } from '../src/cli/daemon.mjs';
 import { cmdDiscord } from '../src/cli/discord.mjs';
 import { FlagParseError, parseFlags, usage } from '../src/cli/flags.mjs';
@@ -99,6 +100,7 @@ async function main() {
   if (sub === 'unregister') return cmdUnregister(flags);
   if (sub === 'daemon') return cmdDaemon(flags);
   if (sub === 'wait') return cmdWait(positionals, flags);
+  if (sub === 'clones') return cmdClones(positionals, flags);
   if (sub === 'send') return cmdSend(flags);
   if (sub === 'reply') return cmdReply(flags);
   if (sub === 'test-push') return cmdTestPush(positionals, flags);

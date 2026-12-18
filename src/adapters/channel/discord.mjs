@@ -1,3 +1,4 @@
+import { normalizeSlug } from '../../core/clones.mjs';
 import fs from 'node:fs';
 import { loadConfig } from '../../core/config.mjs';
 import { createEnvelope } from '../../core/envelope.mjs';
@@ -304,7 +305,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
               const targetAgent = String(liveBinding.agent);
               const baseLabel = liveBinding.label || `discord:#${targetAgent}`;
               const isThreadMsg =
-                Boolean(liveBinding.parent_channel_id) ||
+                Boolean(liveBinding.clone_id || liveBinding.parent_channel_id) ||
                 inheritedFromParent ||
                 threadParentCache.has(channelId) ||
                 Boolean(liveBinding.is_thread);
@@ -344,13 +345,14 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                 },
                 target: targetAgent,
                 kind: 'message',
-                ...(isThreadMsg ? { thread_id: `discord:thread:${channelId}` } : {}),
+                ...(isThreadMsg ? { thread_id: liveBinding.thread_id || `discord:thread:${channelId}` } : {}),
                 msg_id: String(msg.id),
                 reply_to: replyTo,
                 content: String(msg.content || '').trim(),
                 attachments: savedAttachments,
                 meta: {
                   discord_channel_id: channelId,
+                  ...(liveBinding.cwd ? { runtime_overrides: { cwd: liveBinding.cwd } } : {}),
                   ...(parentChannelId ? { discord_parent_channel_id: parentChannelId } : {}),
                   ...(inheritedFromParent ? { inherited_from_parent: true } : {}),
                   input_mode: voiceInput ? 'voice' : 'text',
@@ -850,6 +852,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     channelId = '',
     name,
     bindAgent = '',
+    slug, owner, cwd, trustDomain,
     isPrivate = false,
     autoArchiveMinutes = 1440,
     starter = '',
@@ -873,6 +876,24 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     if (!parentChannelId) {
       throw new Error('createThread requires a parent channel (pass --agent <parent_agent> or --channel-id <id>)');
     }
+    const parentAgent = String(parentBinding?.agent || agent || '').trim();
+    const targetAgent = String(bindAgent || '').trim();
+    if (targetAgent) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(targetAgent) || targetAgent.includes('..')) {
+        throw new Error(`unsafe bind target agent_id: ${targetAgent}`);
+      }
+      if (!store) {
+        throw new Error('createThread with --bind requires an initialized state store');
+      }
+      if (owner && !Object.hasOwn(config.agents || {}, owner)) throw new Error('unknown_owner:' + owner);
+      if (slug) {
+        const id = (owner || parentAgent || targetAgent) + '/' + normalizeSlug(slug);
+        if (store.readClones({ includeArchived: true }).some(c => c.clone_id === id)) {
+          throw new Error('clone_exists:' + id);
+        }
+      }
+    }
+
     const effectiveTokenRef =
       tokenRef || parentBinding?.bot_token_ref || config?.channels?.discord?.bot_token_ref || '';
     const token = resolveBotToken(config, { tokenRef: effectiveTokenRef, agent });
@@ -902,16 +923,9 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     }
 
     let dynamicBinding = null;
-    const targetAgent = String(bindAgent || '').trim();
     if (targetAgent && threadId) {
-      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(targetAgent) || targetAgent.includes('..')) {
-        throw new Error(`unsafe bind target agent_id: ${targetAgent}`);
-      }
-      if (!store) {
-        throw new Error('createThread with --bind requires an initialized state store');
-      }
-      const parentAgent = String(parentBinding?.agent || agent || '').trim();
       dynamicBinding = await store.upsertDynamicBinding({
+        owner: owner || parentAgent || targetAgent, slug, cwd, trust_domain: trustDomain,
         channel_id: threadId,
         parent_channel_id: parentChannelId,
         parent_agent: parentAgent,

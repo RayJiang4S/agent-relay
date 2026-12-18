@@ -1,3 +1,4 @@
+import { normalizeBindings, normalizeClone } from './clones.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -341,9 +342,22 @@ export class RelayStateStore {
 
   /**
    * Read dynamic Discord Thread bindings from `stateDir/discord-dynamic-bindings.json`
-   * using an (mtimeMs, size) cache so running daemons hot-reload changes immediately.
+   * using an (inode, mtimeMs, size) cache so running daemons hot-reload changes immediately.
    */
   readDynamicBindings() {
+    return this.readClones().filter(b => b.channel_id);
+  }
+
+  readClones({ includeArchived = false } = {}) {
+    return this._readBindings().filter(c => includeArchived || c.status !== 'archived');
+  }
+
+  findCloneByThread(threadId, { runtimeAgent = '' } = {}) {
+    return this.readClones().find(c => (!runtimeAgent || c.runtime_agent === runtimeAgent) &&
+      (c.thread_id === threadId || (c.channel_id && c.channel_id === threadId))) || null;
+  }
+
+  _readBindings() {
     let stat;
     try {
       stat = fs.statSync(this.dynamicBindingsFile);
@@ -352,15 +366,15 @@ export class RelayStateStore {
       return [];
     }
     const c = this._dynamicBindingsCache;
-    if (c && c.mtimeMs === stat.mtimeMs && c.size === stat.size) {
+    if (c && c.ino === stat.ino && c.mtimeMs === stat.mtimeMs && c.size === stat.size) {
       return c.bindings;
     }
     try {
       const parsed = JSON.parse(fs.readFileSync(this.dynamicBindingsFile, 'utf8'));
       const list = Array.isArray(parsed?.bindings)
-        ? parsed.bindings.filter((b) => b && typeof b === 'object' && b.channel_id && b.agent)
+        ? normalizeBindings(parsed.bindings)
         : [];
-      this._dynamicBindingsCache = { mtimeMs: stat.mtimeMs, size: stat.size, bindings: list };
+      this._dynamicBindingsCache = { ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size, bindings: list };
       return list;
     } catch {
       return c ? c.bindings : [];
@@ -409,14 +423,16 @@ export class RelayStateStore {
     try {
       let cur = { version: 1, bindings: [] };
       if (fs.existsSync(this.dynamicBindingsFile)) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(this.dynamicBindingsFile, 'utf8'));
-          if (parsed && typeof parsed === 'object' && Array.isArray(parsed.bindings)) {
-            cur = { version: 1, bindings: parsed.bindings };
-          }
-        } catch {}
+        const parsed = JSON.parse(fs.readFileSync(this.dynamicBindingsFile, 'utf8'));
+        if (!Array.isArray(parsed?.bindings)) throw new Error('invalid_dynamic_bindings');
+        cur.bindings = normalizeBindings(parsed.bindings);
       }
       const result = await mutator(cur);
+      const archived = cur.bindings.filter(c => c.status === 'archived');
+      if (archived.length > 200) {
+        const expired = new Set(archived.sort((a, b) => b.updated_at - a.updated_at).slice(200));
+        cur.bindings = cur.bindings.filter(c => !expired.has(c));
+      }
       const tmp = `${this.dynamicBindingsFile}.tmp.${process.pid}.${crypto.randomBytes(2).toString('hex')}`;
       fs.writeFileSync(tmp, JSON.stringify(cur, null, 2) + '\n', { mode: 0o600 });
       fs.renameSync(tmp, this.dynamicBindingsFile);
@@ -431,36 +447,66 @@ export class RelayStateStore {
     if (!entry || !entry.channel_id || !entry.agent) {
       throw new Error('dynamic binding requires channel_id and agent');
     }
-    const clean = {
-      enabled: entry.enabled !== false,
-      ...entry,
-      channel_id: String(entry.channel_id).trim(),
-      agent: String(entry.agent).trim(),
-      updated_at: Date.now(),
-    };
-    return this._updateDynamicBindings((doc) => {
-      const idx = doc.bindings.findIndex((b) => String(b.channel_id) === clean.channel_id);
-      if (idx >= 0) doc.bindings[idx] = clean;
-      else doc.bindings.push(clean);
-      return clean;
+    return this.upsertClone({ enabled: true, ...entry }, { byChannel: true });
+  }
+
+  async upsertClone(record, { byChannel = false, createOnly = false, updateId = '' } = {}) {
+    return this._updateDynamicBindings(({ bindings }) => {
+      const draft = updateId ? null : normalizeClone(record, bindings);
+      const old = bindings.find(c => byChannel
+        ? c.channel_id === draft.channel_id && c.status !== 'archived'
+        : c.clone_id === (updateId || draft.clone_id));
+      if (updateId && !old) throw new Error('unknown_clone:' + updateId);
+      if (old && createOnly) throw new Error('clone_exists:' + old.clone_id);
+      const next = old ? normalizeClone({
+        ...old, ...record,
+        runtime_agent: record.runtime_agent || record.agent || old?.runtime_agent,
+        updated_at: Date.now(),
+      }, bindings) : draft;
+      if (updateId && next.clone_id !== updateId) throw new Error('immutable_clone_id');
+      const conflict = bindings.some(c => {
+        if (c === old) return false;
+        if (c.clone_id === next.clone_id) return true;
+        if (c.status === 'archived' || next.status === 'archived') return false;
+        return (next.channel_id && c.channel_id === next.channel_id) ||
+          (c.agent === next.agent && c.thread_id === next.thread_id);
+      });
+      if (conflict) {
+        throw new Error('clone_binding_conflict:' + next.clone_id);
+      }
+      if (old && (next.status === 'archived' || old.agent !== next.agent || old.thread_id !== next.thread_id)) {
+        this._pruneClone(old);
+      }
+      if (old) bindings[bindings.indexOf(old)] = next;
+      else bindings.push(next);
+      return next;
     });
+  }
+
+  updateClone(cloneId, patch) {
+    if (!cloneId) throw new Error('missing_clone_id');
+    return this.upsertClone(patch, { updateId: cloneId });
+  }
+
+  archiveClone(cloneId) {
+    return this.updateClone(cloneId, { status: 'archived' });
+  }
+
+  _pruneClone(c) {
+    return [c.thread_id, c.channel_id].filter(Boolean).flatMap(threadId =>
+      this.pruneThreadSessions({ threadId, agentIds: [c.agent] }));
   }
 
   async removeDynamicBindings({ channelId = '', agent = '' } = {}) {
     const cid = String(channelId || '').trim();
     const aid = String(agent || '').trim();
     if (!cid && !aid) return { removed: [], remaining: this.readDynamicBindings() };
-    return this._updateDynamicBindings((doc) => {
-      const removed = [];
-      const kept = [];
-      for (const b of doc.bindings) {
-        const matchCid = cid && String(b?.channel_id || '') === cid;
-        const matchAid = aid && String(b?.agent || '') === aid;
-        if (matchCid || matchAid) removed.push(b);
-        else kept.push(b);
-      }
-      doc.bindings = kept;
-      return { removed, remaining: kept };
+    return this._updateDynamicBindings(({ bindings }) => {
+      const live = bindings.filter(c => c.channel_id && c.status !== 'archived');
+      const removed = live.filter(c => c.channel_id === cid || c.agent === aid);
+      const prunedSessions = [...new Set(removed.flatMap(c => this._pruneClone(c)))];
+      for (const c of removed) Object.assign(c, { status: 'archived', updated_at: Date.now() });
+      return { removed, remaining: live.filter(c => c.status !== 'archived'), prunedSessions };
     });
   }
 

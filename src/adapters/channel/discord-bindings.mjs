@@ -8,10 +8,11 @@ export async function cleanupThreadState({ store, threadId, reason = 'thread_clo
       ? await store.removeDynamicBindings({ channelId: tid })
       : { removed: [] };
   const unboundAgents = unbound.removed.map((r) => r.agent);
-  const prunedSessions =
+  const orphaned =
     typeof store.pruneThreadSessions === 'function'
       ? store.pruneThreadSessions({ threadId: tid })
       : [];
+  const prunedSessions = [...new Set([...(unbound.prunedSessions || []), ...orphaned])];
   if (unboundAgents.length > 0 || prunedSessions.length > 0) {
     store.log?.(
       `DISCORD_THREAD_CLEANUP reason=${reason} thread_id=${tid} unbound=[${unboundAgents.join(',')}] pruned_sessions=[${prunedSessions.join(',')}]`

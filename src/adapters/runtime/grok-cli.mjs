@@ -146,7 +146,7 @@ export class GrokCliRuntimeAdapter extends PushRuntimeAdapter {
     super('grok-cli');
   }
 
-  async buildCommand({ agentCfg, prompt, items = [], prevState = {} }) {
+  async buildCommand({ agentCfg, prompt, memoryOnly = false, items = [], prevState = {} }) {
     const opts = agentCfg?.runtime_options || {};
     const effective = resolveGrokCliOverrides(agentCfg, items);
     const bin = opts.command ? expandPath(String(opts.command)) : 'grok';
@@ -177,14 +177,14 @@ export class GrokCliRuntimeAdapter extends PushRuntimeAdapter {
       }
     }
 
-    const promptFile = path.join(
+    const promptFile = memoryOnly ? '' : path.join(
       os.tmpdir(),
       `agent-relay-grok-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.txt`
     );
-    fs.writeFileSync(promptFile, prompt, { mode: 0o600 });
+    if (promptFile) fs.writeFileSync(promptFile, prompt, { mode: 0o600 });
 
     const outputFormat = String(opts.output_format || 'json');
-    const args = ['--prompt-file', promptFile];
+    const args = memoryOnly ? [`--single=${prompt}`] : ['--prompt-file', promptFile];
 
     if (resumeSessionId) {
       args.push('-r', resumeSessionId);
@@ -257,7 +257,7 @@ export class GrokCliRuntimeAdapter extends PushRuntimeAdapter {
       timeoutMs: effective.timeout_ms,
       ephemeral: effective.ephemeral,
       sessionMeta: sessionMetadata(effective),
-      cleanup: () => {
+      cleanup: memoryOnly ? undefined : () => {
         try { fs.unlinkSync(promptFile); } catch {}
       },
     };

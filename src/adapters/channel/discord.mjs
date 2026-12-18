@@ -14,7 +14,7 @@ import {
   resolveBotToken,
   resolveDiscordBinding,
 } from './discord-bindings.mjs';
-import { handleDiscordInteraction, syncGuildCommands } from './discord-interactions.mjs';
+import { handleDiscordInteraction, isOwnerInteraction, syncGuildCommands } from './discord-interactions.mjs';
 import {
   buildPrivateChannelOverwrites,
   computeChannelPermissions,
@@ -42,7 +42,7 @@ import {
 } from './discord-rest.mjs';
 
 const GATEWAY_URL = 'wss://gateway.discord.gg/?v=10&encoding=json';
-const INTENTS = (1 << 0) | (1 << 9) | (1 << 15); // GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT
+export const INTENTS = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 15); // GUILDS | GUILD_MESSAGES | GUILD_MESSAGE_REACTIONS | MESSAGE_CONTENT
 const THREAD_CHANNEL_TYPES = new Set([10, 11, 12]);
 
 export {
@@ -68,10 +68,48 @@ export {
   splitPlainChunks,
 };
 
+function reactionPath(channelId, msgId, emoji = '🟥') {
+  return `/channels/${channelId}/messages/${msgId}/reactions/${encodeURIComponent(emoji)}`;
+}
+
+export async function handleDiscordReactionAdd({
+  payload, botUserId, tokenRefs, initConfig, store, activePushRuns, rest = discordRest, apiBase,
+}) {
+  if (String(payload?.emoji?.name || '') !== '🟥') return;
+  const userId = String(payload.user_id || '');
+  if (!userId || userId === String(botUserId)) return;
+  let liveCfg = initConfig;
+  if (initConfig?.configPath) {
+    try { liveCfg = loadConfig(initConfig.configPath); } catch { liveCfg = {}; }
+  }
+  if (!isOwnerInteraction(liveCfg, userId)) return;
+  const channelId = String(payload.channel_id || '');
+  const msgId = String(payload.message_id || '');
+  const key = `${channelId}:${msgId}`;
+  const entry = activePushRuns.get(key);
+  if (!entry || !tokenRefs?.has(entry.tokenRef) || !entry.run.abort()) return;
+  activePushRuns.delete(key);
+
+  // A fast click can overtake the bot's initial PUT.
+  await entry.ready;
+  const request = (method, path, body) =>
+    trackedRest(store, rest, method, path, entry.token, body, 1, apiBase).catch(() => null);
+  const red = reactionPath(channelId, msgId);
+  const removed = await request('DELETE', red);
+  if (removed?.status === 403) await request('DELETE', red + '/@me');
+  await request('PUT', reactionPath(channelId, msgId, '⏹️') + '/@me');
+  await request('POST', `/channels/${channelId}/messages`, {
+    content: '⏹️ 已停止，前面那段话已替你留着，直接说怎么改就行。',
+    message_reference: { message_id: msgId, fail_if_not_exists: false },
+    allowed_mentions: { parse: [], replied_user: false },
+  });
+}
+
 export class DiscordChannelAdapter extends ChannelAdapter {
   constructor() {
     super('discord');
     this._stopFns = [];
+    this._activePushRuns = new Map();
   }
 
   async start({ config, store, deliver }) {
@@ -84,7 +122,35 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     }
   }
 
+  async registerPushRun({ config, store, run, apiBase, rest = discordRest }) {
+    const { channelId, msgId } = run;
+    const binding = resolveDiscordBinding(config, run.agentId, channelId, store);
+    if (!binding?.bot_token_ref || binding.enabled === false) return;
+    const tokenRef = binding.bot_token_ref;
+    const token = resolveSecret(tokenRef);
+    if (!token) return;
+    const entry = { run, token, tokenRef, channelId, msgId };
+    this._activePushRuns.set(`${channelId}:${msgId}`, entry);
+    entry.ready = trackedRest(store, rest, 'PUT', reactionPath(channelId, msgId) + '/@me',
+      token, undefined, 1, apiBase).catch(() => {});
+    await entry.ready;
+  }
+
+  async finishPushRun({ store, run, aborted, apiBase, rest = discordRest }) {
+    const { channelId, msgId } = run;
+    const key = `${channelId}:${msgId}`;
+    const entry = this._activePushRuns.get(key);
+    if (entry?.run !== run) return;
+    this._activePushRuns.delete(key);
+    if (aborted) return;
+    await entry.ready;
+    if (this._activePushRuns.has(key)) return;
+    await trackedRest(store, rest, 'DELETE', reactionPath(channelId, msgId) + '/@me',
+      entry.token, undefined, 1, apiBase).catch(() => {});
+  }
+
   stop() {
+    this._activePushRuns.clear();
     for (const fn of this._stopFns) {
       try { fn(); } catch {}
     }
@@ -243,6 +309,10 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                 await cleanupThreadState({ store, threadId: tid, reason: 'THREAD_UPDATE(archived)' });
               }
             }
+          } else if (payload.op === 0 && payload.t === 'MESSAGE_REACTION_ADD') {
+            await handleDiscordReactionAdd({
+              payload: payload.d, botUserId, tokenRefs, initConfig, store, activePushRuns: this._activePushRuns,
+            });
           } else if (payload.op === 0 && payload.t === 'MESSAGE_CREATE') {
             const msg = payload.d;
             if (!msg || !msg.author || msg.author.bot) return;

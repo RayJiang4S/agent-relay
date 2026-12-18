@@ -281,7 +281,12 @@ export async function cmdDaemon(positionals = [], flags = {}) {
       }
     };
 
-    return { onReply, onError };
+    const onRunStart = run => activeChannels.get('discord')?.registerPushRun({ config: liveCfgFallback, store, run });
+    const onRunFinish = (run, { aborted }) => {
+      // Remove the registration synchronously, without holding the worker lock on Discord I/O.
+      activeChannels.get('discord')?.finishPushRun({ store, run, aborted }).catch(() => {});
+    };
+    return { onReply, onError, onRunStart, onRunFinish };
   };
 
   const deliver = async (envelope, liveCfg = config) => {

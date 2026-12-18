@@ -114,6 +114,8 @@ Primary leads run as interactive `wait-queue` sessions inside their main project
 2. Enable `sandbox: true`, set `system_prompt_file`, and scope `add_dirs` strictly to the channel's own attachment directory (e.g. `/tmp/agent-relay-attachments/<channel_id>`) when multimodal voice/image reading is needed.
 3. Enable `auto_reply: true` so the daemon delivers outbound Discord text and custom TTS voice replies (`input_mode=voice`) without giving the sandboxed worker host write access (`agent-relay` injects `[RELAY_AUTO_REPLY]` so the worker outputs its reply directly rather than calling `agent-relay reply`).
 
+During a headless Discord `push` run, the bot adds 🟥 to the latest request. An owner can tap 🟥 to stop the worker. The bot marks the message ⏹️ and confirms in a reply. The next request to the same agent in that thread or channel receives the interrupted text once. This in-memory context expires after 30 minutes or on daemon restart. Desktop `wait-queue` sessions are unaffected.
+
 Verify any headless push agent offline without posting to Discord using `agent-relay test-push <agent_id> [--json]`. Push runtimes serialize deliveries per agent via an exclusive lockfile, skip offline-drop checks, alert via Watchdog when consecutive failures reach `watchdog.push_failure_threshold` (default `1`) and clear automatically on recovery, and report `runs_total`, `consecutive_failures`, `last_run_at`, `last_duration_ms`, and `last_error` in `agent-relay status --json`.
 
 ## 7. Cross-Engine Quota Check (`agent-relay quota [--json]`)

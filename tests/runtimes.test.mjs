@@ -14,6 +14,7 @@ import {
   DISCORD_PERM_SEND_VOICE,
   DISCORD_PERM_VIEW_CHANNEL,
   DiscordChannelAdapter,
+  handleDiscordReactionAdd,
   extractReplyContext,
   groupBindingsByToken,
   missingChannelPermissions,
@@ -2280,3 +2281,78 @@ console.log(JSON.stringify({ session_id: 'saved-session', result: 'ok' }));
     await fresh(saved, {}, { add_dirs: [sub] });
   });
 }
+
+test('Discord owner stops a live worker without errors, preserves handoff and injects only the next correction', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-stop-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const store = new RelayStateStore({ stateDir: tmp, attachmentDir: path.join(tmp, 'att') });
+  const clone = { clone_id: 'task', pending_handoff: true, handoff_path: 'resume.md' };
+  store.transitionCloneStatus = async (_, patch) => Object.assign(clone, patch(clone));
+  const prompts = [], events = [], metrics = [], finishes = [];
+  store.recordMetric = name => metrics.push(name);
+  const runtime = new PushRuntimeAdapter('test');
+  runtime.buildCommand = async ({ prompt }) => {
+    prompts.push(prompt);
+    return { bin: process.execPath, args: ['-e', prompts.length === 1
+      ? 'console.log("partial"); setInterval(() => {}, 1000)' : ''], timeoutMs: 8000 };
+  };
+  const deliver = (content, thread_id = 'topic', opts = {}) => runtime.deliver('worker',
+    { runtime_options: { auto_reply: true } },
+    createEnvelope({ channel: 'discord:room', target: 'worker', thread_id, msg_id: 'msg' + prompts.length,
+      content, meta: { discord_channel_id: 'room' }, attachments: content ? [] : ['a', 'b'] }),
+    store, { awaitCompletion: true, ...opts });
+  let run;
+  const running = deliver('original request', 'topic', {
+    onRunStart: value => { run = value; },
+    onRunFinish: (_, result) => finishes.push(result.aborted),
+    onError: () => events.push('error'), onReply: () => events.push('reply'),
+  });
+  await pollUntil(() => run?.child?.pid);
+  const child = run.child;
+  const calls = [];
+  await handleDiscordReactionAdd({
+    payload: { user_id: 'owner', channel_id: 'room', message_id: 'msg0', emoji: { name: '🟥' } },
+    initConfig: { users: { owner: { role: 'owner' } } }, tokenRefs: new Set(['ref']),
+    activePushRuns: new Map([['room:msg0', { run, tokenRef: 'ref' }]]),
+    rest: async method => { calls.push(method); return { status: 204 }; },
+  });
+  assert.equal(run.abort(), false);
+  await running;
+  assert.deepEqual(calls, ['DELETE', 'PUT', 'POST']);
+  if (process.platform !== 'win32') assert.equal(child.signalCode, 'SIGTERM');
+  assert.equal(run.killTimer, null);
+  assert.deepEqual(events, []);
+  assert.deepEqual(finishes, [true]);
+  assert.ok(!metrics.includes('push_err'));
+  assert.equal(clone.status, 'waiting');
+  assert.equal(clone.last_error, '');
+  assert.equal(clone.pending_handoff, true);
+  const state = store.readListenerState('worker');
+  assert.equal(state.running_pid, 0);
+  assert.equal(state.consecutive_failures || 0, 0);
+  assert.equal(state.last_error, '');
+  assert.equal(runtime._abortedContext.get('worker::topic').text, 'original request');
+  await deliver('unrelated', 'other');
+  await deliver('correction');
+  await deliver('later');
+  assert.doesNotMatch(prompts[1], /original request/);
+  assert.match(prompts[2], /上一条被用户中途叫停.*\noriginal request\n\n\[用户现在的更正\/补充\]：\n.*\ncorrection/);
+  assert.doesNotMatch(prompts[3], /original request/);
+  assert.equal(runtime._abortedContext.size, 0);
+  for (const file of fs.readdirSync(tmp, { recursive: true })) {
+    const full = path.join(tmp, file);
+    if (fs.statSync(full).isFile()) assert.doesNotMatch(fs.readFileSync(full, 'utf8'), /original request/);
+  }
+  await deliver('', '', { onRunStart: value => { run = value; value.abort(); } });
+  assert.equal(run.child, null);
+  assert.equal(runtime._abortedContext.get('worker::discord:room').text, '[附件 2 个]');
+  await deliver('caption', '', { onRunStart: () => {} });
+  assert.match(prompts.at(-1), /附件 2 个/);
+  runtime._abortedContext.set('worker::topic', { text: 'expired', at: Date.now() - 30 * 60 * 1000 });
+  await deliver('new');
+  assert.doesNotMatch(prompts.at(-1), /expired/);
+  assert.equal(runtime._abortedContext.size, 0);
+  const spec = await getRuntimeAdapter('grok-cli').buildCommand({ agentCfg: {}, prompt: 'correction', memoryOnly: true });
+  assert.ok(spec.args.includes('--single=correction'));
+  assert.ok(!spec.args.includes('--prompt-file'));
+});

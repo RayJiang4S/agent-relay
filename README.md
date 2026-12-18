@@ -22,6 +22,8 @@ Most existing bridges either:
 
 ## Request deadlines and Discord actions
 
+During a headless Discord `push` run, the bot adds 🟥 to the latest request. An owner can tap 🟥 to stop the worker. The bot marks the message ⏹️ and confirms in a reply. The next request to the same agent in that thread or channel receives the interrupted text once. This in-memory context expires after 30 minutes or on daemon restart. Desktop `wait-queue` sessions are unaffected.
+
 With the daemon watchdog enabled, `agent-relay send --from <caller> --to <worker> --kind request --sla 120 --body "Check the build"` alerts once after 120 seconds without a reply. The default is 900 seconds. Use `--no-sla` to opt out. Only pull queues receive timeout notices.
 
 Run `agent-relay discord sync-commands --agent <agent> --guild <guild>` to install `/quota`, `/status`, `/task` and `/switch`. Only the coordinator bot (`--agent` matching `watchdog.notify_agent`) also registers the owner-only `/flow` by default. It privately shows five entries per page, newest first. All five commands open private Chinese cards with no arguments. Tap a member to filter either endpoint, or page and refresh without waking an agent. **`--clear-global` deletes all global commands for the application.** See [setup](skills/agent-relay/references/setup.md) for scope and permissions.

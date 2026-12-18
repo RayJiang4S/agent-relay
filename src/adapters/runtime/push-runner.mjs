@@ -8,6 +8,49 @@ import { formatInboundBatch } from '../../core/envelope.mjs';
 import { isPidAlive } from '../../core/proc.mjs';
 import { RuntimeAdapter } from '../interfaces.mjs';
 
+const ABORT_CONTEXT_TTL = 30 * 60 * 1000;
+
+function signalWorker(child, signal, detached = true) {
+  if (!child?.pid) return;
+  if (detached && process.platform !== 'win32') {
+    try { process.kill(-child.pid, signal); return; } catch {}
+  }
+  try { child.kill(signal); } catch {}
+}
+
+function createDiscordRun(agentId, items, lastThreadId, memory) {
+  const item = items.findLast(it => it.source_type === 'human' && it.meta?.discord_channel_id && (it.msg_id || it.id));
+  if (!item) return {};
+  const channelId = item.meta.discord_channel_id;
+  // createEnvelope stores msg_id as id and defaults thread_id to that same id.
+  const msgId = item.msg_id || item.id;
+  const threadKey = lastThreadId && lastThreadId !== msgId ? lastThreadId : 'discord:' + channelId;
+  const memKey = agentId + '::' + threadKey;
+  const originalText = String(item.content || '').trim() ||
+    (item.attachments?.length ? `[附件 ${item.attachments.length} 个]` : '');
+  const prev = memory.get(memKey);
+  memory.delete(memKey);
+  const now = Date.now();
+  for (const [key, value] of memory) {
+    if (now - value.at >= ABORT_CONTEXT_TTL) memory.delete(key);
+  }
+  const run = {
+    agentId, channelId, msgId, threadKey, originalText,
+    aborted: false, finished: false, child: null, killTimer: null,
+    abort() {
+      if (run.aborted || run.finished) return false;
+      run.aborted = true;
+      if (originalText) memory.set(memKey, { text: originalText, at: Date.now() });
+      if (run.child?.pid) {
+        signalWorker(run.child, 'SIGTERM');
+        run.killTimer = setTimeout(() => signalWorker(run.child, 'SIGKILL'), 3000);
+      }
+      return true;
+    },
+  };
+  return { run, previousText: prev && now - prev.at < ABORT_CONTEXT_TTL ? prev.text : '' };
+}
+
 const execFileAsync = promisify(execFile);
 
 function sleep(ms) {
@@ -612,6 +655,14 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     this._debouncing = new Set();
     this._onReplyByAgent = new Map();
     this._onErrorByAgent = new Map();
+    this._onRunStartByAgent = new Map();
+    this._onRunFinishByAgent = new Map();
+    this._abortedContext = new Map();
+  }
+
+  _cacheRunCallbacks(agentId, { onRunStart, onRunFinish }) {
+    if (typeof onRunStart === 'function') this._onRunStartByAgent.set(agentId, onRunStart);
+    if (typeof onRunFinish === 'function') this._onRunFinishByAgent.set(agentId, onRunFinish);
   }
 
   pauseDispatch() { this._draining = true; }
@@ -673,6 +724,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
   }
 
   async deliver(agentId, agentCfg, envelope, store, opts = {}) {
+    this._cacheRunCallbacks(agentId, opts);
     await store.queueClone?.(envelope.thread_id, agentId);
     store.enqueue(agentId, envelope);
     if (this._draining) return { delivered: 'queued', status: this.getStatus(agentId, agentCfg, store) };
@@ -705,7 +757,9 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     return { delivered, status: this.getStatus(agentId, agentCfg, store) };
   }
 
-  triggerDrain(agentId, agentCfg, store, { onReply, onError } = {}) {
+  triggerDrain(agentId, agentCfg, store, opts = {}) {
+    this._cacheRunCallbacks(agentId, opts);
+    const { onReply, onError } = opts;
     if (this._draining) return false;
     if (typeof onReply === 'function') this._onReplyByAgent.set(agentId, onReply);
     if (typeof onError === 'function') this._onErrorByAgent.set(agentId, onError);
@@ -839,17 +893,20 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
       const clone = await store.transitionCloneStatus?.({ threadId: lastThreadId, runtimeAgent: agentId },
         () => ({ status: 'running', last_run_at: startedAt, last_error: '' }));
       const handoffInjected = Boolean(clone?.pending_handoff && clone.handoff_path);
-      const finishClone = async (ok, error) => {
+      const finishClone = async (ok, error, aborted = false) => {
         if (!clone) return;
         await store.transitionCloneStatus({ cloneId: clone.clone_id, runtimeAgent: agentId }, cur => {
           if (!ok) return cur.status === 'done' ? null : { status: 'failed', last_error: error.slice(0, 200) };
           const patch = { last_error: '' };
           if (cur.status === 'running' || cur.status === 'queued') patch.status = 'waiting';
-          if (handoffInjected && cur.handoff_path === clone.handoff_path) patch.pending_handoff = false;
+          if (!aborted && handoffInjected && cur.handoff_path === clone.handoff_path) patch.pending_handoff = false;
           return patch;
         });
       };
       const effectiveOnError = typeof onError === 'function' ? onError : this._onErrorByAgent.get(agentId);
+      const { run, previousText } = createDiscordRun(agentId, items, lastThreadId, this._abortedContext);
+      const onRunStart = this._onRunStartByAgent.get(agentId);
+      const onRunFinish = this._onRunFinishByAgent.get(agentId);
       let spec = null;
       let recordedResult = false;
 
@@ -858,12 +915,15 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
         const inboundMaxHops = items.findLast(it => it.max_hops)?.max_hops || 3;
         let header = clone ? `[CLONE_CTX] self=${clone.clone_id} owner=${clone.owner || '-'} hop=${inboundHop}/${inboundMaxHops}\n` : '';
         if (handoffInjected) header += `[HANDOFF_CTX] Read ${clone.handoff_path} first to resume handoff context.\n`;
+        if (previousText) {
+          header += `[上一条被用户中途叫停的原始需求（如你的会话记忆里已包含则直接以新更正为准）]：\n${previousText}\n\n[用户现在的更正/补充]：\n`;
+        }
         const batchText = header + formatInboundBatch(items);
         const sysPrefix = buildSystemPromptPrefix(agentCfg);
         const autoReplyPrefix = agentCfg?.runtime_options?.auto_reply === true ? AUTO_REPLY_DIRECTIVE : '';
         const prompt = [sysPrefix, autoReplyPrefix, batchText].filter(Boolean).join('\n\n');
         const prev = store.readListenerState(agentId) || {};
-        spec = await this.buildCommand({ agentId, agentCfg, prompt, items, store, prevState: prev });
+        spec = await this.buildCommand({ agentId, agentCfg, prompt, items, store, prevState: prev, memoryOnly: Boolean(previousText) });
         spec.env = {
           ...spec.env,
           AGENT_RELAY_INBOUND_HOP: String(inboundHop),
@@ -875,7 +935,11 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
           AGENT_RELAY_AUTO_REPLY: autoReplyPrefix ? '1' : '0',
         };
         const timeoutMs = Number(spec.timeoutMs ?? agentCfg?.runtime_options?.timeout_ms ?? 300_000);
+        if (run) {
+          try { Promise.resolve(onRunStart?.(run)).catch(() => {}); } catch {}
+        }
         const res = await this._execCommand(spec, {
+          run,
           timeoutMs,
           onSpawn: (pid) => {
             workerPid = pid;
@@ -892,6 +956,16 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
 
         const finishedAt = Date.now();
         const durationMs = finishedAt - startedAt;
+        if (run) run.finished = true;
+        if (res.aborted) {
+          recordedResult = true;
+          store.updateListenerState(agentId, cur => ({
+            ...cur, ...workerPids(cur, null, workerPid), last_error: '', updated_at: finishedAt,
+          }));
+          await finishClone(true, '', true);
+          store.log(`PUSH_ABORTED agent=${agentId} runtime=${this.name} dur=${durationMs}ms`);
+          return;
+        }
         const outputFormat = spec.outputFormat || agentCfg?.runtime_options?.output_format;
         const parsed = extractPushResult(res.stdout, outputFormat, spec.outputFile);
         const ok = res.code === 0 && !res.timedOut && !parsed.error;
@@ -997,6 +1071,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
           }
         }
       } catch (err) {
+        if (run) run.finished = true;
         if (!recordedResult) {
           const finishedAt = Date.now();
           const durationMs = finishedAt - startedAt;
@@ -1038,6 +1113,9 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
         }
         if (throwOnError) throw err;
       } finally {
+        if (run) {
+          try { await onRunFinish?.(run, { aborted: Boolean(run.aborted) }); } catch {}
+        }
         if (spec && typeof spec.cleanup === 'function') {
           try { spec.cleanup(); } catch {}
         }
@@ -1047,13 +1125,20 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     }
   }
 
-  _execCommand(spec, { timeoutMs = 300_000, onSpawn } = {}) {
+  _execCommand(spec, { timeoutMs = 300_000, onSpawn, run } = {}) {
     return new Promise((resolve, reject) => {
+      const abortedResult = { code: 143, stdout: '', stderr: '', timedOut: false, aborted: true };
+      if (run?.aborted) return resolve(abortedResult);
       const child = spawn(spec.bin, spec.args, {
         cwd: spec.cwd || process.cwd(),
         env: spec.env ? { ...process.env, ...spec.env } : process.env,
+        detached: Boolean(run) && process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
       });
+      if (run) {
+        run.child = child;
+        if (run.aborted) signalWorker(child, 'SIGKILL');
+      }
       if (child.pid && typeof onSpawn === 'function') {
         try { onSpawn(child.pid); } catch {}
       }
@@ -1063,26 +1148,35 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
       let timedOut = false;
       let killTimer = null;
       const timer = setTimeout(() => {
+        if (run?.aborted) return;
         timedOut = true;
-        try { child.kill('SIGTERM'); } catch {}
+        signalWorker(child, 'SIGTERM', Boolean(run));
         killTimer = setTimeout(() => {
-          try { child.kill('SIGKILL'); } catch {}
+          signalWorker(child, 'SIGKILL', Boolean(run));
         }, 2000);
       }, timeoutMs);
 
       child.stdout?.on('data', (chunk) => { stdout = appendTail(stdout, chunk, 65536); });
       child.stderr?.on('data', (chunk) => { stderr = appendTail(stderr, chunk, 8192); });
 
-      child.on('error', (err) => {
+      const cleanup = () => {
+        if (run) {
+          run.finished = true;
+          clearTimeout(run.killTimer);
+          run.killTimer = null;
+        }
         clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
+      };
+      child.on('error', (err) => {
+        cleanup();
+        if (run?.aborted) return resolve(abortedResult);
         reject(err);
       });
 
       child.on('close', (code) => {
-        clearTimeout(timer);
-        if (killTimer) clearTimeout(killTimer);
-        resolve({ code: code ?? 1, stdout, stderr, timedOut });
+        cleanup();
+        resolve({ code: code ?? 1, stdout, stderr, timedOut, aborted: Boolean(run?.aborted) });
       });
 
       child.stdin?.on('error', () => {});

@@ -14,6 +14,8 @@ import {
   DISCORD_PERM_SEND_VOICE,
   DISCORD_PERM_VIEW_CHANNEL,
   DiscordChannelAdapter,
+  handleDiscordReactionAdd,
+  INTENTS,
   extractReplyContext,
   groupBindingsByToken,
   missingChannelPermissions,
@@ -1663,4 +1665,69 @@ test('team and engine menus page safely, preserve long targets and reject expire
       assert.equal((await invoke(findId(back, '确认切换'))).data.flags, 64);
     }
   }
+});
+
+test('Discord push registers 🟥 and removes only its own reaction after completion', async t => {
+  assert.ok(INTENTS & (1 << 10));
+  const adapter = new DiscordChannelAdapter();
+  process.env.RELAY_TEST_PUSH_TOKEN = 'demo';
+  t.after(() => { delete process.env.RELAY_TEST_PUSH_TOKEN; });
+  const run = { agentId: 'worker', channelId: 'room', msgId: 'msg' };
+  const binding = { agent: 'worker', channel_id: 'room', bot_token_ref: 'env:RELAY_TEST_PUSH_TOKEN' };
+  const config = { channels: { discord: { bindings: [binding] } } };
+  const calls = [];
+  const rest = async (method, path) => calls.push([method, path]);
+  const path = '/channels/room/messages/msg/reactions/' + encodeURIComponent('🟥') + '/@me';
+  const starting = adapter.registerPushRun({ config, run, rest });
+  await adapter.finishPushRun({ run: { ...run }, rest });
+  assert.equal(adapter._activePushRuns.get('room:msg').run, run);
+  await adapter.finishPushRun({ run, rest, aborted: false });
+  await starting;
+  assert.deepEqual(calls, [['PUT', path], ['DELETE', path]]);
+  assert.equal(adapter._activePushRuns.size, 0);
+  await adapter.registerPushRun({ config, run, rest });
+  adapter.stop();
+  assert.equal(adapter._activePushRuns.size, 0);
+});
+
+test('Discord stop checks live owner and bot scope, deduplicates clicks and falls back on 403', async () => {
+  const calls = [];
+  let attempts = 0;
+  const run = { abort: () => ++attempts === 1 };
+  const entry = { run, tokenRef: 'ref', token: 'demo' };
+  const activePushRuns = new Map([['room:msg', entry]]);
+  const payload = { emoji: { name: '🟥' }, user_id: 'owner', channel_id: 'room', message_id: 'msg' };
+  const initConfig = { users: { owner: { role: 'owner' }, bot: { role: 'owner' }, guest: { role: 'user' } } };
+  const click = (change = {}, opts = {}) => handleDiscordReactionAdd({
+    payload: { ...payload, ...change }, initConfig, botUserId: 'bot', tokenRefs: new Set(['ref']), activePushRuns,
+    rest: async (method, path, token, body) => {
+      calls.push([method, path, body]);
+      return { status: calls.length === 1 ? 403 : 204 };
+    }, ...opts,
+  });
+  for (const user_id of ['guest', 'bot', '']) await click({ user_id });
+  for (const name of ['⏹️', '✅', '']) await click({ emoji: { name }, content: '🟥' });
+  await click({ message_id: 'stale' });
+  await click({}, { tokenRefs: new Set(['other']) });
+  await click({}, { initConfig: { ...initConfig, configPath: '/missing/test-config.json' } });
+  assert.equal(attempts, 0);
+  assert.equal(calls.length, 0);
+  await Promise.all(Array.from({ length: 30 }, () => click()));
+  assert.equal(attempts, 1);
+  assert.equal(activePushRuns.size, 0);
+  const base = '/channels/room/messages/msg/reactions/';
+  const red = base + encodeURIComponent('🟥');
+  assert.deepEqual(calls, [
+    ['DELETE', red, undefined], ['DELETE', red + '/@me', undefined],
+    ['PUT', base + encodeURIComponent('⏹️') + '/@me', undefined],
+    ['POST', '/channels/room/messages', {
+      content: '⏹️ 已停止，前面那段话已替你留着，直接说怎么改就行。',
+      message_reference: { message_id: 'msg', fail_if_not_exists: false },
+      allowed_mentions: { parse: [], replied_user: false },
+    }],
+  ]);
+  activePushRuns.set('room:msg', entry);
+  await click();
+  assert.equal(calls.length, 4);
+  assert.equal(activePushRuns.get('room:msg'), entry);
 });

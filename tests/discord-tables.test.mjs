@@ -250,3 +250,74 @@ test('scripts/discord-format-stdin.mjs streams pure vertical text with zero PNG 
   assert.match(rTable.stdout, /・\*\*列3\*\*：0/);
   assert.doesNotMatch(rTable.stdout, /表格预览图已附/);
 });
+
+test('formatDiscordOutbound enforces per-message total budget, maxRenderAttempts, and fast unavailable short-circuit', async t => {
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-tbl-cap-'));
+  t.after(() => fs.rmSync(binDir, { recursive: true, force: true }));
+
+  const failCountFile = path.join(binDir, 'fail-count.txt');
+  const failMagick = path.join(binDir, 'fail-magick');
+  fs.writeFileSync(failMagick, `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(failCountFile)}, '1\\n');
+process.exit(1);
+`, { mode: 0o755 });
+
+  const slowCountFile = path.join(binDir, 'slow-count.txt');
+  const slowMagick = path.join(binDir, 'slow-magick');
+  fs.writeFileSync(slowMagick, `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(slowCountFile)}, '1\\n');
+setTimeout(() => process.exit(1), 500);
+`, { mode: 0o755 });
+
+  const multiComplex = Array.from({ length: 4 }, (_, i) => [
+    `段落 ${i + 1}`,
+    `| 模块${i + 1} | 列2 | 列3 | 列4 |`,
+    '| --- | --- | --- | --- |',
+    `| 条目${i + 1} | A | B | C |`,
+  ].join('\n')).join('\n\n');
+
+  // 1. maxRenderAttempts=2 limits spawns to 2 across 4 failing complex tables
+  const failRes = await formatDiscordOutbound(multiComplex, {
+    renderImages: true,
+    maxImages: 4,
+    maxRenderAttempts: 2,
+    magickBin: failMagick,
+  });
+  failRes.cleanup();
+  assert.equal(failRes.complexCount, 4);
+  assert.equal(failRes.renderAttempts, 2);
+  assert.equal(fs.readFileSync(failCountFile, 'utf8').trim().split('\n').length, 2);
+  assert.equal(failRes.imagePaths.length, 0);
+  assert.ok(failRes.fallbackReasons.includes('max_attempts_exceeded'));
+  for (let i = 1; i <= 4; i++) assert.match(failRes.text, new RegExp(`条目${i}`));
+
+  // 2. totalTimeoutMs=140 stops further attempts cleanly once cumulative budget runs out
+  const t0 = performance.now();
+  const slowRes = await formatDiscordOutbound(multiComplex, {
+    renderImages: true,
+    maxImages: 4,
+    maxRenderAttempts: 4,
+    timeoutMs: 120,
+    totalTimeoutMs: 140,
+    magickBin: slowMagick,
+  });
+  const elapsedMs = performance.now() - t0;
+  slowRes.cleanup();
+  assert.ok(slowRes.renderAttempts <= 2);
+  assert.ok(elapsedMs < 350, `expected bounded fallback under 350ms, got ${elapsedMs}ms`);
+  assert.ok(slowRes.fallbackReasons.includes('total_budget_exceeded'));
+  for (let i = 1; i <= 4; i++) assert.match(slowRes.text, new RegExp(`条目${i}`));
+
+  // 3. Unavailable renderer short-circuits remaining tables without repeated probes
+  const unavailRes = await formatDiscordOutbound(multiComplex, {
+    renderImages: true,
+    maxImages: 4,
+    maxRenderAttempts: 4,
+    magickBin: null,
+  });
+  unavailRes.cleanup();
+  assert.equal(unavailRes.renderAttempts, 1);
+  assert.deepEqual(unavailRes.fallbackReasons, Array(4).fill('renderer_unavailable'));
+});

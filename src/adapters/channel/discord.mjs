@@ -646,6 +646,8 @@ export class DiscordChannelAdapter extends ChannelAdapter {
           renderImages: tableCfg.render_images !== false && attachList.length < 10,
           maxImages: Math.min(Math.max(0, Number(tableCfg.max_images ?? 2)), Math.max(0, 10 - attachList.length)),
           timeoutMs: Number(tableCfg.timeout_ms ?? 2500),
+          ...(tableCfg.total_timeout_ms !== undefined ? { totalTimeoutMs: Number(tableCfg.total_timeout_ms) } : {}),
+          ...(tableCfg.max_render_attempts !== undefined ? { maxRenderAttempts: Number(tableCfg.max_render_attempts) } : {}),
           ...(tableCfg.magick_bin !== undefined ? { magickBin: tableCfg.magick_bin } : {}),
           ...(tableCfg.font_path !== undefined ? { fontPath: tableCfg.font_path } : {}),
         });

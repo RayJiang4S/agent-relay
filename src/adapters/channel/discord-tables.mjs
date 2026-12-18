@@ -12,6 +12,7 @@ const DEFAULT_MAX_COLS = 10;
 const DEFAULT_MAX_ROWS = 35;
 const DEFAULT_MAX_IMAGES = 2;
 const DEFAULT_TIMEOUT_MS = 2500;
+const DEFAULT_TOTAL_TIMEOUT_MS = 3000;
 const MAX_CANVAS_WIDTH = 1400;
 const MAX_CANVAS_HEIGHT = 2600;
 
@@ -510,6 +511,8 @@ export async function formatDiscordOutbound(text, {
   maxRows = DEFAULT_MAX_ROWS,
   maxPngBytes = DEFAULT_MAX_PNG_BYTES,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  totalTimeoutMs,
+  maxRenderAttempts,
   magickBin = '',
   fontPath = '',
 } = {}) {
@@ -519,6 +522,7 @@ export async function formatDiscordOutbound(text, {
     changed: false,
     tableCount: 0,
     complexCount: 0,
+    renderAttempts: 0,
     imagePaths: [],
     fallbackReasons: [],
     cleanup: () => {},
@@ -529,10 +533,20 @@ export async function formatDiscordOutbound(text, {
   const tables = segments.filter((s) => s.type === 'table');
   if (!tables.length) return noop;
 
+  const effectiveTotalBudgetMs = totalTimeoutMs !== undefined
+    ? Math.max(1, Number(totalTimeoutMs) || 1)
+    : Math.max(DEFAULT_TOTAL_TIMEOUT_MS, Number(timeoutMs) || DEFAULT_TIMEOUT_MS);
+  const effectiveMaxAttempts = maxRenderAttempts !== undefined
+    ? Math.max(0, Number(maxRenderAttempts) || 0)
+    : Math.max(0, Number(maxImages) || 0);
+
   let workDir = '';
   const imagePaths = [];
   const fallbackReasons = [];
   let complexCount = 0;
+  let renderAttempts = 0;
+  let renderStartMs = 0;
+  let rendererUnavailable = false;
 
   const cleanup = () => {
     for (const p of imagePaths) {
@@ -556,22 +570,38 @@ export async function formatDiscordOutbound(text, {
       if (complex) complexCount += 1;
       let withPreviewCaption = false;
       if (complex && renderImages && imagePaths.length < maxImages) {
-        if (!workDir) workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-tbl-'));
-        const imgRes = await renderTablePng(seg.table, {
-          outDir: workDir,
-          index: tableIdx,
-          magickBin,
-          fontPath,
-          timeoutMs,
-          maxCols,
-          maxRows,
-          maxPngBytes,
-        });
-        if (imgRes.ok && imgRes.pngPath) {
-          imagePaths.push(imgRes.pngPath);
-          withPreviewCaption = true;
-        } else if (imgRes.reason) {
-          fallbackReasons.push(imgRes.reason);
+        if (rendererUnavailable) {
+          fallbackReasons.push('renderer_unavailable');
+        } else if (renderAttempts >= effectiveMaxAttempts) {
+          fallbackReasons.push('max_attempts_exceeded');
+        } else {
+          if (renderStartMs === 0) renderStartMs = Date.now();
+          const remainingBudget = effectiveTotalBudgetMs - (Date.now() - renderStartMs);
+          if (remainingBudget < 50) {
+            fallbackReasons.push('total_budget_exceeded');
+          } else {
+            renderAttempts += 1;
+            if (!workDir) workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-tbl-'));
+            const imgRes = await renderTablePng(seg.table, {
+              outDir: workDir,
+              index: tableIdx,
+              magickBin,
+              fontPath,
+              timeoutMs: Math.min(timeoutMs, remainingBudget),
+              maxCols,
+              maxRows,
+              maxPngBytes,
+            });
+            if (imgRes.ok && imgRes.pngPath) {
+              imagePaths.push(imgRes.pngPath);
+              withPreviewCaption = true;
+            } else if (imgRes.reason) {
+              fallbackReasons.push(imgRes.reason);
+              if (imgRes.reason === 'renderer_unavailable' || imgRes.reason === 'font_unavailable') {
+                rendererUnavailable = true;
+              }
+            }
+          }
         }
       }
       renderedChunks.push(formatTableAsVerticalList(seg.table, { withPreviewCaption }));
@@ -582,6 +612,7 @@ export async function formatDiscordOutbound(text, {
       changed: true,
       tableCount: tables.length,
       complexCount,
+      renderAttempts,
       imagePaths,
       fallbackReasons,
       cleanup,
@@ -593,6 +624,7 @@ export async function formatDiscordOutbound(text, {
       changed: true,
       tableCount: tables.length,
       complexCount,
+      renderAttempts,
       imagePaths: [],
       fallbackReasons: ['unexpected_error'],
       cleanup: () => {},

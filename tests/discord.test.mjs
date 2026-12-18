@@ -1271,18 +1271,84 @@ function interactionFixture(t) {
     });
     return { ...calls[0].body, calls };
   };
-  return { store, delivered, invoke };
+  return { store, delivered, invoke, initConfig };
 }
+
+test('task command exposes Chinese options with stable Discord values', async () => {
+  const { buildGuildSlashCommands } = await import('../src/adapters/channel/discord-interactions.mjs');
+  const [task] = buildGuildSlashCommands(['task']);
+  assert.equal(task.description, '查看任务清单或归档任务（0-Token）');
+  assert.deepEqual(task.options.map(o => [o.name, o.type, o.description]), [
+    ['action', 3, '操作类型（默认查看清单）'],
+    ['owner', 3, '按本尊筛选（留空默认当前范围，* 表示全队）'],
+    ['clone', 3, '要归档的任务 ID（留空默认当前线程）'],
+    ['all', 5, '是否包含已归档任务（默认否）'],
+    ['public', 5, '是否在频道公开展示（默认仅自己可见）'],
+  ]);
+  assert.deepEqual(task.options[0].choices, [
+    { name: '查看清单', value: 'list' }, { name: '归档任务', value: 'archive' },
+  ]);
+});
+
+test('task mobile card groups owners, sorts work and omits invalid activity times', async t => {
+  const { store, invoke, initConfig } = interactionFixture(t);
+  Object.assign(initConfig.agents, {
+    hub: { name: '📡 协调员' }, local: { name: '🧰 开发' }, empty: { name: '空组' },
+    third: { name: 'grok-worker' },
+  });
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  store.readClones = () => [
+    { owner: 'local', status: 'waiting', runtime_agent: 'next', updated_at: now + 60001 },
+    { owner: 'local', status: 'failed', runtime_agent: 'third', name: '检查', updated_at: now - 3600000 },
+    { owner: 'local', status: 'queued', runtime_agent: 'next', channel_id: '12', last_run_at: now - 86400000 },
+    { owner: 'local', status: 'running', runtime_agent: 'worker', channel_id: '11',
+      updated_at: now - 120000, last_run_at: now - 60000 },
+    { owner: 'local', status: 'running', runtime_agent: 'worker', channel_id: '10', updated_at: now },
+    { owner: 'beta', status: 'done', runtime_agent: 'grok-cli', name: '隐藏', slug: '隐藏' },
+    { owner: 'alpha', status: 'done', runtime_agent: 'next', name: '整理', updated_at: Infinity },
+    { owner: 'hub', status: 'archived', runtime_agent: 'worker', channel_id: '13', clone_id: 'hub/hidden' },
+  ];
+  const { data } = await invoke('task', { all: true }, 'reader', 'hub');
+  assert.equal(data.flags, 64);
+  assert.deepEqual(data.allowed_mentions, { parse: [] });
+  assert.equal(data.components, undefined);
+  assert.equal(data.embeds[0].title, '📋 全部任务 · 8');
+  assert.equal(data.embeds[0].description, [
+    '🟢 执行中 2 · ⏳ 排队中 1 · 💤 待命中 1 · ✅ 已完成 2 · 🔴 执行失败 1 · 📦 已归档 1',
+    '**📡 协调员**', '📦 <#13>', '　Codex · 已归档',
+    '**🧰 开发**', '🟢 <#10>', '　Codex · 执行中 · 刚刚', '🟢 <#11>', '　Codex · 执行中 · 1分钟前',
+    '⏳ <#12>', '　AGY · 排队中 · 1天前', '🔴 检查', '　Grok · 执行失败 · 1小时前',
+    '💤 未命名任务', '　AGY · 待命中', '**alpha**', '✅ 整理', '　AGY · 已完成',
+    '**beta**', '✅ 未命名任务', '　Grok · 已完成',
+  ].join('\n'));
+  const single = await invoke('task', { owner: 'alpha', public: true }, 'reader');
+  assert.equal(single.data.flags, undefined);
+  assert.equal(single.data.embeds[0].description, '**alpha**\n✅ 整理\n　AGY · 已完成');
+});
+
+test('task truncation preserves whole links, rows, headings and omitted count', async t => {
+  const { store, invoke } = interactionFixture(t);
+  store.readClones = () => Array.from({ length: 300 }, (_, i) => ({
+    owner: 'group' + Math.floor(i / 10), channel_id: String(i + 1), status: 'queued', runtime_agent: 'worker',
+  }));
+  const { description } = (await invoke('task', { owner: '*' }, 'reader')).data.embeds[0];
+  assert.ok(description.length <= 3800 && description.length > 3700);
+  const shown = [...description.matchAll(/⏳ <#\d+>\n　Codex · 排队中/g)].length;
+  assert.match(description, /^⏳ 排队中 300\n(?:\*\*group\d+\*\*\n(?:⏳ <#\d+>\n　Codex · 排队中\n)+)+… 其余 \d+ 条已省略$/);
+  assert.ok(description.endsWith(`… 其余 ${300 - shown} 条已省略`));
+});
 
 test('task scope, coordinator, owner archive, thread switch and busy rejection', async t => {
   const { store, invoke } = interactionFixture(t);
   await store.upsertClone({ clone_id: 'local/one', runtime_agent: 'worker', channel_id: 'room', status: 'running' });
   await store.upsertClone({ clone_id: 'remote/two', runtime_agent: 'worker', channel_id: 'other' });
   const list = async (agent, options) => (await invoke('task', options, 'reader', agent)).data.embeds[0].description;
-  assert.match(await list('local'), /🔄 running.*local\/one.*worker.*<#room>/);
-  assert.doesNotMatch(await list('local'), /remote/);
-  assert.match(await list('hub'), /remote/);
-  assert.match(await list('local', { owner: '*' }), /remote/);
+  assert.equal(await list('local'), '**local**\n🟢 <#room>\n　Codex · 执行中 · 刚刚');
+  assert.equal((await invoke('task', {}, 'reader')).data.embeds[0].title, '📋 local 任务 · 1');
+  assert.match(await list('hub'), /^🟢 执行中 1 · 💤 待命中 1\n/);
+  assert.match(await list('local', { owner: '*' }), /<#other>/);
+  assert.equal(await list('empty', { all: true }), '暂无任务。');
   const opts = { runtime: 'next' };
   assert.match((await invoke('switch', opts, 'reader')).data.content, /Owner role/);
   assert.match((await invoke('switch', opts, 'admin', 'local', 'missing')).data.content, /未绑定/);
@@ -1296,7 +1362,8 @@ test('task scope, coordinator, owner archive, thread switch and busy rejection',
   assert.ok(store.findCloneByThread('room'));
   await invoke('task', { action: 'archive' }, 'delegate');
   assert.equal(store.findCloneByThread('room'), null);
-  assert.match(await list('local', { all: true }), /📦 archived/);
+  assert.equal(await list('local'), '暂无未归档任务。');
+  assert.match(await list('local', { all: true }), /📦 <#room>\n　AGY · 已归档/);
 });
 
 test('alert cards update inline, reject non-owners and dispatch only inspect', async t => {

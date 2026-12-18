@@ -76,13 +76,15 @@ const COMMAND_DEFS = {
     ],
   },
   task: {
-    name: 'task', description: 'List tasks or archive a clone',
+    name: 'task', description: '查看任务清单或归档任务（0-Token）',
     options: [
-      option('action', 'Defaults to list', ['list', 'archive']),
-      option('owner', 'Owner agent or * for all'),
-      option('clone', 'Clone ID to archive (defaults to current thread)'),
-      option('all', 'Include archived tasks', null, 5),
-      option('public', 'Show publicly (default false)', null, 5),
+      { ...option('action', '操作类型（默认查看清单）'), choices: [
+        { name: '查看清单', value: 'list' }, { name: '归档任务', value: 'archive' },
+      ] },
+      option('owner', '按本尊筛选（留空默认当前范围，* 表示全队）'),
+      option('clone', '要归档的任务 ID（留空默认当前线程）'),
+      option('all', '是否包含已归档任务（默认否）', null, 5),
+      option('public', '是否在频道公开展示（默认仅自己可见）', null, 5),
     ],
   },
   switch: {
@@ -201,6 +203,80 @@ export function authorizeSlashInteraction(config, userId) {
     return { ok: true, user };
   }
   return { ok: false, reason: 'slash_requires_wildcard_or_slash_role' };
+}
+
+const TASK_STATES = {
+  running: ['🟢', '执行中'], queued: ['⏳', '排队中'], waiting: ['💤', '待命中'],
+  done: ['✅', '已完成'], failed: ['🔴', '执行失败'], archived: ['📦', '已归档'],
+};
+const TASK_PRIORITY = ['running', 'queued', 'failed', 'waiting', 'done', 'archived'];
+
+function formatRelativeZh(ts, now) {
+  if (!Number.isFinite(ts) || ts <= 0 || ts > now + 60_000) return '';
+  const age = now - ts;
+  if (age < 60_000) return '刚刚';
+  if (age < 3_600_000) return `${Math.floor(age / 60_000)}分钟前`;
+  if (age < 86_400_000) return `${Math.floor(age / 3_600_000)}小时前`;
+  return `${Math.floor(age / 86_400_000)}天前`;
+}
+
+function taskEngine(agent, id) {
+  const runtime = agent?.runtime || agent?.name || id || '';
+  if (runtime.startsWith('codex')) return 'Codex';
+  if (runtime.startsWith('agy')) return 'AGY';
+  if (runtime.startsWith('grok')) return 'Grok';
+  return runtime;
+}
+
+function buildTaskEmbed(clones, scope, liveCfg, includeArchived) {
+  const ownerName = id => liveCfg.agents?.[id]?.name || id;
+  const title = `📋 ${scope === '*' ? '全部' : ownerName(scope) + ' '}任务 · ${clones.length}`;
+  if (!clones.length) return { title, description: includeArchived ? '暂无任务。' : '暂无未归档任务。' };
+
+  const now = Date.now();
+  const counts = new Map();
+  const groups = new Map();
+  for (const c of clones) {
+    counts.set(c.status, (counts.get(c.status) || 0) + 1);
+    const ts = Math.max(Number(c.last_run_at) || 0, Number(c.updated_at) || 0);
+    const time = formatRelativeZh(ts, now);
+    const active = time ? ts : 0;
+    const group = groups.get(c.owner) || { owner: c.owner, latest: 0, rows: [] };
+    group.latest = Math.max(group.latest, active);
+    group.rows.push({ c, time, active, priority: TASK_PRIORITY.indexOf(c.status) });
+    groups.set(c.owner, group);
+  }
+  const coordinator = liveCfg.watchdog?.notify_agent;
+  const ordered = [...groups.values()].sort((a, b) =>
+    Number(b.owner === coordinator) - Number(a.owner === coordinator) ||
+    b.latest - a.latest || a.owner.localeCompare(b.owner));
+  const summary = clones.length > 1 ? Object.entries(TASK_STATES)
+    .filter(([key]) => counts.has(key))
+    .map(([key, [icon, label]]) => `${icon} ${label} ${counts.get(key)}`).join(' · ') : '';
+
+  // Keep each heading with its first task and reserve space for the exact remainder.
+  let description = summary;
+  let remaining = clones.length;
+  for (const { owner, rows } of ordered) {
+    rows.sort((a, b) => a.priority - b.priority || b.active - a.active);
+    for (const [i, { c, time }] of rows.entries()) {
+      const [icon, label] = TASK_STATES[c.status] || ['•', '未知状态'];
+      const engine = taskEngine(liveCfg.agents?.[c.runtime_agent], c.runtime_agent);
+      // The clone store defaults missing names to the internal slug.
+      const name = c.name && c.name !== c.slug && c.name !== c.clone_id ? c.name : '未命名任务';
+      const link = c.channel_id ? `<#${c.channel_id}>` : name;
+      const heading = i === 0 ? `**${ownerName(owner)}**\n` : '';
+      const row = `${heading}${icon} ${link}\n　${engine} · ${label}${time ? ' · ' + time : ''}`;
+      const next = description ? description + '\n' + row : row;
+      const suffix = remaining > 1 ? `\n… 其余 ${remaining - 1} 条已省略` : '';
+      if (next.length + suffix.length > 3800) {
+        return { title, description: [description, `… 其余 ${remaining} 条已省略`].filter(Boolean).join('\n') };
+      }
+      description = next;
+      remaining--;
+    }
+  }
+  return { title, description };
 }
 
 function buildFlowEmbed(rows) {
@@ -494,11 +570,9 @@ export async function handleDiscordInteraction({
       } else {
         const owners = [...new Set(botBindings.map(b => b.parent_agent || b.agent).filter(Boolean))];
         const scope = opt('owner') || (owners.length === 1 && owners[0] !== liveCfg.watchdog?.notify_agent ? owners[0] : '*');
-        const badges = { queued: '⏳', running: '🔄', waiting: '💤', done: '✅', failed: '❌', archived: '📦' };
-        const lines = store.readClones({ includeArchived: Boolean(opt('all')) })
-          .filter(c => scope === '*' || c.owner === scope)
-          .map(c => `${badges[c.status] || '•'} ${c.status} · ${c.clone_id} · ${c.runtime_agent}${c.channel_id ? ' <#' + c.channel_id + '>' : ''}`);
-        data = { embeds: [{ title: `Tasks (${lines.length})`, description: lines.join('\n').slice(0, 4096) || 'No tasks.' }] };
+        const includeArchived = Boolean(opt('all'));
+        const clones = store.readClones({ includeArchived }).filter(c => scope === '*' || c.owner === scope);
+        data = { embeds: [buildTaskEmbed(clones, scope, liveCfg, includeArchived)] };
       }
     } catch (err) {
       const message = String(err.message || err);

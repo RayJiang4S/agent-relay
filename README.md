@@ -26,6 +26,8 @@ With the daemon watchdog enabled, `agent-relay send --from <caller> --to <worker
 
 Run `agent-relay discord sync-commands --agent <agent> --guild <guild>` to install `/quota`, `/status`, `/task` and `/switch`. Only the coordinator bot (`--agent` matching `watchdog.notify_agent`) also registers the owner-only `/flow` by default. It shows 15 recent peer message excerpts privately. **`--clear-global` deletes all global commands for the application.** See [setup](skills/agent-relay/references/setup.md) for scope and permissions.
 
+`/task` shows a private Chinese mobile card grouped by owner. Tap a thread to open it. Each entry shows the engine, status and last activity when available. Use `owner:*` for the team or `all:true` to include archived tasks.
+
 Both `discord send` and `reply --channel discord` accept one owner-only button preset or custom rows via `--buttons-json <json-array>`. The options are mutually exclusive.
 
 ```sh

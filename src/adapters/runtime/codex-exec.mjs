@@ -6,7 +6,10 @@ import { expandPath } from '../../core/config.mjs';
 import {
   asList,
   canonicalPath,
+  latestThreadId,
   PushRuntimeAdapter,
+  resumeThread,
+  sessionMetadata,
   resolveAddDirs,
   resolveAllowedPath,
 } from './push-runner.mjs';
@@ -20,6 +23,19 @@ const SANDBOX_RANK = {
 const VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 const VALID_SERVICE_TIERS = new Set(['default', 'fast', 'ultrafast', 'flex']);
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.heic', '.heif']);
+
+function resolveSandbox(raw, baseSandbox) {
+  const reqSandbox = String(raw).trim();
+  if (!VALID_SANDBOXES.includes(reqSandbox)) {
+    throw new Error(`codex-exec override rejected: invalid sandbox "${reqSandbox}"`);
+  }
+  if (SANDBOX_RANK[reqSandbox] > SANDBOX_RANK[baseSandbox]) {
+    throw new Error(
+      `codex-exec override rejected: sandbox escalation "${reqSandbox}" exceeds configured limit "${baseSandbox}"`
+    );
+  }
+  return reqSandbox;
+}
 
 /**
  * Resolve effective per-request options for `codex-exec`, enforcing strict non-privilege-escalation
@@ -59,19 +75,7 @@ export function resolveCodexExecOverrides(agentCfg, items = []) {
     );
   const overrides = overrideItem ? overrideItem.meta.runtime_overrides : {};
 
-  let sandbox = baseSandbox;
-  if (overrides.sandbox !== undefined) {
-    const reqSandbox = String(overrides.sandbox).trim();
-    if (!VALID_SANDBOXES.includes(reqSandbox)) {
-      throw new Error(`codex-exec override rejected: invalid sandbox "${reqSandbox}"`);
-    }
-    if (SANDBOX_RANK[reqSandbox] > SANDBOX_RANK[baseSandbox]) {
-      throw new Error(
-        `codex-exec override rejected: sandbox escalation "${reqSandbox}" exceeds configured limit "${baseSandbox}"`
-      );
-    }
-    sandbox = reqSandbox;
-  }
+  const sandbox = overrides.sandbox === undefined ? baseSandbox : resolveSandbox(overrides.sandbox, baseSandbox);
 
   let cwd = baseCwd;
   if (overrides.cwd !== undefined) {
@@ -162,29 +166,13 @@ export class CodexExecRuntimeAdapter extends PushRuntimeAdapter {
     const bin = opts.command ? expandPath(String(opts.command)) : 'codex';
 
     const sessionMode = String(opts.session_mode || 'thread').trim();
-    const lastThreadId =
-      [...(items || [])]
-        .reverse()
-        .find((it) => it && typeof it.thread_id === 'string' && it.thread_id.trim())
-        ?.thread_id.trim() || '';
+    const lastThreadId = latestThreadId(items);
 
     let resumeSessionId = '';
     if (!effective.ephemeral && opts.resume !== false) {
-      const nextAddDirsCanon = effective.add_dirs.map(canonicalPath);
       if (sessionMode === 'thread') {
         const entry = lastThreadId ? prevState?.thread_sessions?.[lastThreadId] : null;
-        if (entry && typeof entry.session_id === 'string' && entry.session_id.trim()) {
-          const prevCwdCanon = canonicalPath(entry.cwd || effective.baseCwd || process.cwd());
-          const nextCwdCanon = canonicalPath(effective.cwd || process.cwd());
-          const prevSandbox = entry.sandbox || effective.baseSandbox;
-          const prevAddSet = new Set((Array.isArray(entry.add_dirs) ? entry.add_dirs : asList(opts.add_dirs)).map(canonicalPath));
-          const cwdChanged = effective.overrides.cwd !== undefined && prevCwdCanon !== nextCwdCanon;
-          const sandboxChanged = effective.overrides.sandbox !== undefined && prevSandbox !== effective.sandbox;
-          const addDirsAdded = effective.overrides.add_dirs !== undefined && nextAddDirsCanon.some((d) => !prevAddSet.has(d));
-          if (!cwdChanged && !sandboxChanged && !addDirsAdded) {
-            resumeSessionId = entry.session_id.trim();
-          }
-        }
+        resumeSessionId = resumeThread(entry, effective, opts, 'codex-exec', resolveSandbox);
       } else if (sessionMode === 'single') {
         const candidate = opts.session_id
           ? String(opts.session_id).trim()
@@ -197,7 +185,7 @@ export class CodexExecRuntimeAdapter extends PushRuntimeAdapter {
           const baseAddSet = new Set(asList(opts.add_dirs).map(canonicalPath));
           const cwdChanged = effective.overrides.cwd !== undefined && baseCwdCanon !== nextCwdCanon;
           const sandboxChanged = effective.overrides.sandbox !== undefined && effective.baseSandbox !== effective.sandbox;
-          const addDirsAdded = effective.overrides.add_dirs !== undefined && nextAddDirsCanon.some((d) => !baseAddSet.has(d));
+          const addDirsAdded = effective.overrides.add_dirs !== undefined && effective.add_dirs.map(canonicalPath).some((d) => !baseAddSet.has(d));
           if (!cwdChanged && !sandboxChanged && !addDirsAdded) {
             resumeSessionId = candidate;
           }
@@ -309,11 +297,7 @@ export class CodexExecRuntimeAdapter extends PushRuntimeAdapter {
       outputFile,
       timeoutMs: effective.timeout_ms,
       ephemeral: effective.ephemeral,
-      sessionMeta: {
-        cwd: canonicalPath(effective.cwd || process.cwd()),
-        sandbox: effective.sandbox,
-        add_dirs: effective.add_dirs.map(canonicalPath),
-      },
+      sessionMeta: sessionMetadata(effective),
       cleanup: () => {
         try { fs.unlinkSync(outputFile); } catch {}
       },

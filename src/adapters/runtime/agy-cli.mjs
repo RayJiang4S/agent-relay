@@ -1,7 +1,10 @@
 import { expandPath } from '../../core/config.mjs';
 import {
   canonicalPath,
+  latestThreadId,
   PushRuntimeAdapter,
+  resumeThread,
+  sessionMetadata,
   resolveAddDirs,
   resolveAllowedPath,
 } from './push-runner.mjs';
@@ -16,6 +19,16 @@ function parseAgySandboxOverride(raw) {
   if (SANDBOX_TRUE_TOKENS.has(s)) return true;
   if (SANDBOX_FALSE_TOKENS.has(s)) return false;
   throw new Error(`agy-cli override rejected: invalid sandbox "${String(raw)}"`);
+}
+
+function resolveSandbox(raw, baseSandbox) {
+  const reqSandbox = parseAgySandboxOverride(raw);
+  if (baseSandbox && !reqSandbox) {
+    throw new Error(
+      `agy-cli override rejected: sandbox escalation "${String(raw)}" exceeds configured limit "true"`
+    );
+  }
+  return reqSandbox;
 }
 
 /**
@@ -49,16 +62,7 @@ export function resolveAgyCliOverrides(agentCfg, items = []) {
     );
   const overrides = overrideItem ? overrideItem.meta.runtime_overrides : {};
 
-  let sandbox = baseSandbox;
-  if (overrides.sandbox !== undefined) {
-    const reqSandbox = parseAgySandboxOverride(overrides.sandbox);
-    if (baseSandbox && !reqSandbox) {
-      throw new Error(
-        `agy-cli override rejected: sandbox escalation "${String(overrides.sandbox)}" exceeds configured limit "true"`
-      );
-    }
-    sandbox = reqSandbox;
-  }
+  const sandbox = overrides.sandbox === undefined ? baseSandbox : resolveSandbox(overrides.sandbox, baseSandbox);
 
   let cwd = baseCwd;
   if (overrides.cwd !== undefined) {
@@ -127,16 +131,12 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
     const bin = opts.command ? expandPath(String(opts.command)) : 'agy';
     const args = [];
 
-    const lastThreadId =
-      [...(items || [])]
-        .reverse()
-        .find((it) => it && typeof it.thread_id === 'string' && it.thread_id.trim())
-        ?.thread_id.trim() || '';
+    const lastThreadId = latestThreadId(items);
     const sessionMode = String(
       opts.session_mode || (lastThreadId.startsWith('discord:thread:') ? 'thread' : 'single')
     ).trim();
 
-    let nextCwdCanon = canonicalPath(effective.cwd || process.cwd());
+    const nextCwdCanon = canonicalPath(effective.cwd || process.cwd());
     if (!effective.ephemeral && sessionMode !== 'none') {
       if (opts.conversation_id) {
         const prevCwdCanon = canonicalPath(prevState?.session_cwd || effective.baseCwd || process.cwd());
@@ -144,11 +144,8 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
         if (!cwdChanged) args.push('-r', String(opts.conversation_id));
       } else if (sessionMode === 'thread') {
         const entry = lastThreadId ? prevState?.thread_sessions?.[lastThreadId] : null;
-        if (entry && typeof entry.session_id === 'string' && entry.session_id.trim()) {
-          const prevCwdCanon = canonicalPath(entry.cwd || effective.baseCwd || process.cwd());
-          const cwdChanged = effective.overrides.cwd !== undefined && prevCwdCanon !== nextCwdCanon;
-          if (!cwdChanged) args.push('-r', entry.session_id.trim());
-        }
+        const resumeSessionId = resumeThread(entry, effective, opts, 'agy-cli', resolveSandbox);
+        if (resumeSessionId) args.push('-r', resumeSessionId);
       } else if (opts.continue !== false) {
         const prevCwdCanon = canonicalPath(prevState?.session_cwd || effective.baseCwd || process.cwd());
         const cwdChanged = effective.overrides.cwd !== undefined && prevCwdCanon !== nextCwdCanon;
@@ -209,9 +206,7 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
       env: opts.env && typeof opts.env === 'object' ? opts.env : undefined,
       timeoutMs: effective.timeout_ms,
       ephemeral: effective.ephemeral,
-      sessionMeta: {
-        cwd: nextCwdCanon,
-      },
+      sessionMeta: sessionMetadata(effective),
     };
   }
 }

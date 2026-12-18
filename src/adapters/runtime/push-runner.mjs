@@ -189,6 +189,63 @@ export function resolveAddDirs(opts, overrides, baseCwd, { runtimeName }) {
   return merged;
 }
 
+export function latestThreadId(items) {
+  return items.findLast((it) => typeof it?.thread_id === 'string' && it.thread_id.trim())?.thread_id.trim() || '';
+}
+
+export function sessionMetadata(effective) {
+  return {
+    cwd: canonicalPath(effective.cwd || process.cwd()),
+    sandbox: effective.sandbox,
+    add_dirs: effective.add_dirs.map(canonicalPath),
+  };
+}
+
+// Apply the saved context atomically. A rejected field must leave fresh-start options intact.
+export function resumeThread(entry, effective, opts, runtimeName, resolveSandbox) {
+  if (effective.ephemeral || opts.resume === false || typeof entry?.session_id !== 'string' || !entry.session_id.trim()) {
+    return '';
+  }
+  const { overrides, baseCwd, baseSandbox } = effective;
+  let { cwd, sandbox, add_dirs: addDirs } = effective;
+  try {
+    if (overrides.cwd !== undefined) {
+      if (canonicalPath(entry.cwd || baseCwd || process.cwd()) !== canonicalPath(cwd)) return '';
+    } else if (entry.cwd) {
+      // Without a configured cwd the runner itself supplies the default directory.
+      if (baseCwd || entry.cwd !== canonicalPath(process.cwd())) {
+        cwd = resolveAllowedPath(entry.cwd, opts, baseCwd, { runtimeName, fieldName: 'cwd' });
+        if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return '';
+      }
+    }
+
+    if (overrides.sandbox !== undefined) {
+      if ((entry.sandbox ?? baseSandbox) !== sandbox) return '';
+    } else if (entry.sandbox !== undefined) {
+      sandbox = resolveSandbox(entry.sandbox, baseSandbox);
+    }
+
+    const saved = Array.isArray(entry.add_dirs) ? entry.add_dirs : undefined;
+    if (overrides.add_dirs !== undefined) {
+      // Legacy Grok and Agy records did not track additional directories.
+      if (saved || runtimeName === 'codex-exec') {
+        const previous = new Set((saved ?? asList(opts.add_dirs)).map(canonicalPath));
+        if (addDirs.some((dir) => !previous.has(canonicalPath(dir)))) return '';
+      }
+    } else if (saved?.length) {
+      // Static directories remain explicitly authorized even outside allowed_cwds.
+      const configured = new Set(addDirs.map(canonicalPath));
+      addDirs = saved.map((dir) => configured.has(dir)
+        ? dir
+        : resolveAllowedPath(dir, opts, baseCwd, { runtimeName, fieldName: 'add_dir' }));
+    }
+  } catch {
+    return '';
+  }
+  Object.assign(effective, { cwd, sandbox, add_dirs: addDirs });
+  return entry.session_id.trim();
+}
+
 function compactClip(text, maxChars) {
   const s = String(text || '').replace(/\s+/g, ' ').trim();
   if (!maxChars || maxChars <= 0) return '';
@@ -707,11 +764,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
         const prompt = [sysPrefix, autoReplyPrefix, batchText].filter(Boolean).join('\n\n');
         const startedAt = Date.now();
         const prev = store.readListenerState(agentId) || {};
-        const lastThreadId =
-          [...items]
-            .reverse()
-            .find((it) => it && typeof it.thread_id === 'string' && it.thread_id.trim())
-            ?.thread_id.trim() || '';
+        const lastThreadId = latestThreadId(items);
         const effectiveOnError = typeof onError === 'function' ? onError : this._onErrorByAgent.get(agentId);
         let spec = null;
         let recordedResult = false;

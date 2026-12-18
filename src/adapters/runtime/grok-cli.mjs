@@ -6,12 +6,33 @@ import { expandPath } from '../../core/config.mjs';
 import {
   asList,
   canonicalPath,
+  latestThreadId,
   PushRuntimeAdapter,
+  resumeThread,
+  sessionMetadata,
   resolveAddDirs,
   resolveAllowedPath,
 } from './push-runner.mjs';
 
 const REASONING_EFFORT_RE = /^[a-zA-Z0-9_-]+$/;
+
+function resolveSandbox(raw, baseSandbox) {
+  const reqSandbox = String(raw).trim();
+  if (!reqSandbox) {
+    throw new Error('grok-cli override rejected: empty sandbox');
+  }
+  if (reqSandbox === 'disabled' && baseSandbox !== 'disabled') {
+    throw new Error(
+      `grok-cli override rejected: sandbox escalation "disabled" exceeds configured limit "${baseSandbox}"`
+    );
+  }
+  if (reqSandbox !== baseSandbox && !(baseSandbox === 'disabled' && reqSandbox === 'enabled')) {
+    throw new Error(
+      `grok-cli override rejected: sandbox "${reqSandbox}" is not permitted under configured limit "${baseSandbox}"`
+    );
+  }
+  return reqSandbox;
+}
 
 /**
  * Resolve effective per-request options for `grok-cli`, enforcing strict non-privilege-escalation
@@ -47,24 +68,7 @@ export function resolveGrokCliOverrides(agentCfg, items = []) {
     );
   const overrides = overrideItem ? overrideItem.meta.runtime_overrides : {};
 
-  let sandbox = baseSandbox;
-  if (overrides.sandbox !== undefined) {
-    const reqSandbox = String(overrides.sandbox).trim();
-    if (!reqSandbox) {
-      throw new Error('grok-cli override rejected: empty sandbox');
-    }
-    if (reqSandbox === 'disabled' && baseSandbox !== 'disabled') {
-      throw new Error(
-        `grok-cli override rejected: sandbox escalation "disabled" exceeds configured limit "${baseSandbox}"`
-      );
-    }
-    if (reqSandbox !== baseSandbox && !(baseSandbox === 'disabled' && reqSandbox === 'enabled')) {
-      throw new Error(
-        `grok-cli override rejected: sandbox "${reqSandbox}" is not permitted under configured limit "${baseSandbox}"`
-      );
-    }
-    sandbox = reqSandbox;
-  }
+  const sandbox = overrides.sandbox === undefined ? baseSandbox : resolveSandbox(overrides.sandbox, baseSandbox);
 
   let cwd = baseCwd;
   if (overrides.cwd !== undefined) {
@@ -148,26 +152,13 @@ export class GrokCliRuntimeAdapter extends PushRuntimeAdapter {
     const bin = opts.command ? expandPath(String(opts.command)) : 'grok';
 
     const sessionMode = String(opts.session_mode || (opts.session_id ? 'single' : 'thread')).trim();
-    const lastThreadId =
-      [...(items || [])]
-        .reverse()
-        .find((it) => it && typeof it.thread_id === 'string' && it.thread_id.trim())
-        ?.thread_id.trim() || '';
+    const lastThreadId = latestThreadId(items);
 
     let resumeSessionId = '';
     if (!effective.ephemeral && opts.resume !== false) {
       if (sessionMode === 'thread') {
         const entry = lastThreadId ? prevState?.thread_sessions?.[lastThreadId] : null;
-        if (entry && typeof entry.session_id === 'string' && entry.session_id.trim()) {
-          const prevCwdCanon = canonicalPath(entry.cwd || effective.baseCwd || process.cwd());
-          const nextCwdCanon = canonicalPath(effective.cwd || process.cwd());
-          const prevSandbox = entry.sandbox || effective.baseSandbox;
-          const cwdChanged = effective.overrides.cwd !== undefined && prevCwdCanon !== nextCwdCanon;
-          const sandboxChanged = effective.overrides.sandbox !== undefined && prevSandbox !== effective.sandbox;
-          if (!cwdChanged && !sandboxChanged) {
-            resumeSessionId = entry.session_id.trim();
-          }
-        }
+        resumeSessionId = resumeThread(entry, effective, opts, 'grok-cli', resolveSandbox);
       } else if (sessionMode === 'single') {
         const candidate = opts.session_id
           ? String(opts.session_id).trim()
@@ -197,7 +188,7 @@ export class GrokCliRuntimeAdapter extends PushRuntimeAdapter {
 
     if (resumeSessionId) {
       args.push('-r', resumeSessionId);
-    } else if (opts.continue === true && !effective.ephemeral) {
+    } else if (opts.continue === true && !effective.ephemeral && !(sessionMode === 'thread' && prevState?.thread_sessions?.[lastThreadId])) {
       args.push('-c');
     }
 
@@ -265,10 +256,7 @@ export class GrokCliRuntimeAdapter extends PushRuntimeAdapter {
       outputFormat,
       timeoutMs: effective.timeout_ms,
       ephemeral: effective.ephemeral,
-      sessionMeta: {
-        cwd: canonicalPath(effective.cwd || process.cwd()),
-        sandbox: effective.sandbox,
-      },
+      sessionMeta: sessionMetadata(effective),
       cleanup: () => {
         try { fs.unlinkSync(promptFile); } catch {}
       },

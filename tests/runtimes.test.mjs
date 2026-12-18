@@ -2064,3 +2064,97 @@ console.log(JSON.stringify({ session_id: 'agy-sess-new', result: 'agy review com
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+for (const [runtime, base, restricted] of [
+  ['codex-exec', 'workspace-write', 'read-only'],
+  ['agy-cli', false, true],
+  ['grok-cli', 'disabled', 'enabled'],
+]) {
+  test(`${runtime} inherits Discord thread context across unscoped follow-ups`, async (t) => {
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-thread-')));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const cwd = path.join(tmp, 'project');
+    const sub = path.join(cwd, 'sub');
+    const extra = path.join(tmp, 'extra');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.mkdirSync(extra);
+    const capture = path.join(tmp, 'capture.json');
+    const command = path.join(tmp, 'mock.mjs');
+    fs.writeFileSync(command, `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }));
+console.log(JSON.stringify({ session_id: 'saved-session', result: 'ok' }));
+`, { mode: 0o755 });
+    const store = new RelayStateStore({ stateDir: path.join(tmp, 'state'), attachmentDir: path.join(tmp, 'att') });
+    const adapter = getRuntimeAdapter(runtime);
+    const opts = { command, cwd, sandbox: base, allowed_cwds: [extra] };
+    const agent = { runtime, runtime_options: opts };
+    const thread_id = 'discord:thread:1234';
+    const context = { cwd: sub, sandbox: restricted, add_dirs: [extra] };
+    for (let turn = 1; turn <= 3; turn++) {
+      const message = createEnvelope({
+        channel: 'discord:test', source_type: 'human', sender: { id: 'u1' },
+        target: 'worker', thread_id, content: 'turn ' + turn,
+        meta: turn === 1 ? { runtime_overrides: context } : {},
+      });
+      await adapter.deliver('worker', agent, message, store, { awaitCompletion: true });
+      const run = JSON.parse(fs.readFileSync(capture, 'utf8'));
+      fs.unlinkSync(capture);
+      assert.equal(run.cwd, sub);
+      const { args } = run;
+      const codex = runtime === 'codex-exec';
+      assert.equal(codex ? args[1] === 'resume' : args.includes('-r'), turn > 1);
+      if (turn > 1) assert.ok(args.includes('saved-session'));
+      if (runtime === 'grok-cli') assert.equal(args[args.indexOf('--cwd') + 1], sub);
+      if (codex && turn > 1) {
+        assert.ok(!args.includes('--add-dir'));
+      } else {
+        assert.equal(args[args.indexOf('--add-dir') + 1], extra);
+        if (runtime === 'agy-cli') assert.ok(args.includes('--sandbox'));
+        else assert.equal(args[args.indexOf(codex ? '-s' : '--sandbox') + 1], restricted);
+      }
+      const entry = store.readListenerState('worker').thread_sessions[thread_id];
+      assert.equal(entry.session_id, 'saved-session');
+      assert.equal(entry.cwd, sub);
+      assert.equal(entry.sandbox, restricted);
+      assert.deepEqual(entry.add_dirs, [extra]);
+    }
+  });
+
+  test(`${runtime} rejects stale thread context atomically and respects explicit changes`, async (t) => {
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'relay-guard-')));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const [cwd, sub, outside, extra] = ['base', 'base/sub', 'outside', 'extra'].map((d) => path.join(tmp, d));
+    for (const dir of [cwd, sub, outside, extra]) fs.mkdirSync(dir);
+    const thread_id = 'discord:thread:5678';
+    const saved = { session_id: 'old', cwd: sub, sandbox: restricted, add_dirs: [extra] };
+    async function fresh(entry, options = {}, overrides) {
+      const runtime_options = { cwd, sandbox: base, allowed_cwds: [extra], continue: true, ...options };
+      const spec = await getRuntimeAdapter(runtime).buildCommand({
+        agentCfg: { runtime_options }, prompt: 'follow up',
+        items: [{ thread_id, meta: { runtime_overrides: overrides } }],
+        prevState: { thread_sessions: { [thread_id]: entry } },
+      });
+      try {
+        assert.ok(!spec.args.includes('old'));
+        assert.ok(!spec.args.includes(runtime === 'codex-exec' ? 'resume' : '-r'));
+        if (runtime === 'grok-cli') assert.ok(!spec.args.includes('-c'));
+        assert.equal(spec.cwd, overrides?.cwd ?? cwd);
+        assert.deepEqual(spec.sessionMeta, {
+          cwd: overrides?.cwd ?? cwd, sandbox: overrides?.sandbox ?? runtime_options.sandbox,
+          add_dirs: overrides?.add_dirs ?? runtime_options.add_dirs ?? [],
+        });
+      } finally {
+        spec.cleanup?.();
+      }
+    }
+    await fresh({ ...saved, cwd: outside });
+    await fresh({ ...saved, cwd: path.join(cwd, 'deleted') });
+    await fresh({ ...saved, sandbox: base }, { sandbox: restricted });
+    await fresh(saved, { allowed_cwds: [], add_dirs: [sub] });
+    await fresh(saved, { resume: false });
+    await fresh(saved, {}, { cwd: extra });
+    await fresh(saved, {}, { sandbox: base });
+    await fresh(saved, {}, { add_dirs: [sub] });
+  });
+}

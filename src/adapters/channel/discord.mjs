@@ -15,6 +15,7 @@ import {
   resolveDiscordBinding,
 } from './discord-bindings.mjs';
 import { handleDiscordInteraction, isOwnerInteraction, syncGuildCommands } from './discord-interactions.mjs';
+import { formatDiscordMarkdownText, formatDiscordOutbound } from './discord-tables.mjs';
 import {
   buildPrivateChannelOverwrites,
   computeChannelPermissions,
@@ -636,48 +637,92 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       return trackedRest(store, discordRest, 'POST', `/channels/${resolvedChannelId}/messages`, token, payload, 3, apiBase);
     };
 
+    const tableCfg = config?.channels?.discord?.table_format || {};
+    const tableEnabled = tableCfg.enabled !== false;
+    let formatted = { text: String(body || ''), imagePaths: [], cleanup: () => {} };
+    if (tableEnabled && body) {
+      try {
+        formatted = await formatDiscordOutbound(String(body), {
+          renderImages: tableCfg.render_images !== false && attachList.length < 10,
+          maxImages: Math.min(Math.max(0, Number(tableCfg.max_images ?? 2)), Math.max(0, 10 - attachList.length)),
+          timeoutMs: Number(tableCfg.timeout_ms ?? 2500),
+          ...(tableCfg.magick_bin !== undefined ? { magickBin: tableCfg.magick_bin } : {}),
+          ...(tableCfg.font_path !== undefined ? { fontPath: tableCfg.font_path } : {}),
+        });
+      } catch (err) {
+        store?.log?.(`DISCORD_TABLE_FORMAT_ERR agent=${agent} ${err?.message || err}`);
+        formatted = { text: String(body || ''), imagePaths: [], cleanup: () => {} };
+      }
+    }
+    const allAttachList = [...attachList, ...(formatted.imagePaths || [])];
+
     const sentIds = [];
-    if (plain) {
-      const fullText = title ? (body ? `**${title}**\n${body}` : `**${title}**`) : String(body || '');
-      const textWithMentions = prependMentions(fullText, effectiveMentions);
-      const chunks = textWithMentions ? splitPlainChunks(textWithMentions, 1900) : [''];
-      for (let i = 0; i < chunks.length; i++) {
-        const payload = chunks[i] ? { content: chunks[i] } : {};
-        if (i === 0) {
-          if (replyTo) {
-            payload.message_reference = { message_id: String(replyTo), fail_if_not_exists: false };
-            payload.allowed_mentions = { parse: ['users'], replied_user: pingOnReply };
-          } else if (effectiveMentions.length > 0) {
-            payload.allowed_mentions = { parse: ['users'] };
+    try {
+      if (plain) {
+        const fullText = title ? (formatted.text ? `**${title}**\n${formatted.text}` : `**${title}**`) : formatted.text;
+        const textWithMentions = prependMentions(fullText, effectiveMentions);
+        const chunks = textWithMentions ? splitPlainChunks(textWithMentions, 1900) : [''];
+        for (let i = 0; i < chunks.length; i++) {
+          const payload = chunks[i] ? { content: chunks[i] } : {};
+          if (i === 0) {
+            if (replyTo) {
+              payload.message_reference = { message_id: String(replyTo), fail_if_not_exists: false };
+              payload.allowed_mentions = { parse: ['users'], replied_user: pingOnReply };
+            } else if (effectiveMentions.length > 0) {
+              payload.allowed_mentions = { parse: ['users'] };
+            }
           }
+          if (components.length && i === chunks.length - 1) payload.components = components;
+          const res = await postMsg(payload, i === 0 ? allAttachList : []);
+          if (!res.ok) throw new Error(`Discord API HTTP ${res.status}: ${res.raw.slice(0, 180)}`);
+          sentIds.push(String(res.data.id || ''));
         }
-        if (components.length && i === chunks.length - 1) payload.components = components;
-        const res = await postMsg(payload, i === 0 ? attachList : []);
+      } else {
+        const bodyText = formatted.text;
+        let head = bodyText;
+        let tail = '';
+        if (bodyText.length > 3900) {
+          let cut = bodyText.lastIndexOf('\n\n', 3900);
+          if (cut < 1800) cut = bodyText.lastIndexOf('\n', 3900);
+          if (cut < 1800) cut = 3900;
+          head = bodyText.slice(0, cut).trimEnd();
+          tail = bodyText.slice(cut).replace(/^\n+/, '');
+        }
+        const payload = {
+          embeds: [{
+            title: (title || 'Notification').slice(0, 250),
+            description: head,
+            color: 0x2ecc71,
+            timestamp: new Date().toISOString(),
+          }],
+        };
+        if (effectiveMentions.length > 0) {
+          payload.content = effectiveMentions.map((id) => `<@${id}>`).join(' ');
+        }
+        if (replyTo) {
+          payload.message_reference = { message_id: String(replyTo), fail_if_not_exists: false };
+          payload.allowed_mentions = { parse: ['users'], replied_user: pingOnReply };
+        } else if (effectiveMentions.length > 0) {
+          payload.allowed_mentions = { parse: ['users'] };
+        }
+        if (components.length && !tail) payload.components = components;
+        const res = await postMsg(payload, allAttachList);
         if (!res.ok) throw new Error(`Discord API HTTP ${res.status}: ${res.raw.slice(0, 180)}`);
         sentIds.push(String(res.data.id || ''));
+
+        if (tail) {
+          const tailChunks = splitPlainChunks(tail, 1900);
+          for (let i = 0; i < tailChunks.length; i++) {
+            const extraPayload = { content: tailChunks[i] };
+            if (components.length && i === tailChunks.length - 1) extraPayload.components = components;
+            const extraRes = await postMsg(extraPayload, []);
+            if (!extraRes.ok) throw new Error(`Discord API HTTP ${extraRes.status}: ${extraRes.raw.slice(0, 180)}`);
+            sentIds.push(String(extraRes.data.id || ''));
+          }
+        }
       }
-    } else {
-      const payload = {
-        embeds: [{
-          title: (title || 'Notification').slice(0, 250),
-          description: String(body || '').slice(0, 3900),
-          color: 0x2ecc71,
-          timestamp: new Date().toISOString(),
-        }],
-      };
-      if (effectiveMentions.length > 0) {
-        payload.content = effectiveMentions.map((id) => `<@${id}>`).join(' ');
-      }
-      if (replyTo) {
-        payload.message_reference = { message_id: String(replyTo), fail_if_not_exists: false };
-        payload.allowed_mentions = { parse: ['users'], replied_user: pingOnReply };
-      } else if (effectiveMentions.length > 0) {
-        payload.allowed_mentions = { parse: ['users'] };
-      }
-      if (components.length) payload.components = components;
-      const res = await postMsg(payload, attachList);
-      if (!res.ok) throw new Error(`Discord API HTTP ${res.status}: ${res.raw.slice(0, 180)}`);
-      sentIds.push(String(res.data.id || ''));
+    } finally {
+      try { formatted.cleanup?.(); } catch {}
     }
 
     let reacted = '';
@@ -1097,7 +1142,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
     const threadId = String(thread?.id || '').trim();
     const starterMsgIds = [];
-    const cleanStarter = String(starter || '').trim();
+    const cleanStarter = formatDiscordMarkdownText(String(starter || '').trim());
     if (cleanStarter && threadId) {
       for (const chunk of splitPlainChunks(cleanStarter, 1900)) {
         const posted = await trackedRest(store, discordRestJson, 'POST', `/channels/${threadId}/messages`, token, { content: chunk }, apiBase);
@@ -1166,7 +1211,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     });
 
     const summaryMsgIds = [];
-    const cleanSummary = String(summary || '').trim();
+    const cleanSummary = formatDiscordMarkdownText(String(summary || '').trim());
     if (cleanSummary) {
       for (const chunk of splitPlainChunks(cleanSummary, 1900)) {
         const posted = await trackedRest(store, discordRestJson, 'POST', `/channels/${tid}/messages`, token, { content: chunk }, apiBase);

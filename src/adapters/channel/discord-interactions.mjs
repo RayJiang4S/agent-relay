@@ -68,12 +68,8 @@ export function buildConfirmButtons(agentId, { action } = {}) {
 
 const COMMAND_DEFS = {
   flow: {
-    name: 'flow', description: 'Show recent peer collaboration flow (0-token)',
-    options: [
-      option('agent', 'Filter by sender or recipient ID or keyword'),
-      { ...option('limit', 'Number of entries (default 15)', null, 4), min_value: 1, max_value: 25 },
-      option('public', 'Show publicly (default false)', null, 5),
-    ],
+    name: 'flow', description: '查看全队后台协作流水（仅自己可见）',
+    options: [option('agent', '按角色筛选（选填，不填看全队）')],
   },
   task: {
     name: 'task', description: '查看任务清单或归档任务（0-Token）',
@@ -279,20 +275,64 @@ function buildTaskEmbed(clones, scope, liveCfg, includeArchived) {
   return { title, description };
 }
 
-function buildFlowEmbed(rows) {
+function cleanFlowText(value) {
+  return String(value ?? '').replace(/[`*~|]/g, '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function flowFilter(value) {
+  // Reserve room for the longest button prefix and avoid splitting surrogate pairs.
+  const budget = 100 - 'relay:flow:refresh:1:'.length;
+  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, budget).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+}
+
+function buildFlowButtons(page, totalPages, filter) {
+  const safeFilter = flowFilter(filter);
+  const button = (label, action, target, disabled) => ({
+    type: 2, style: 2, label, disabled, custom_id: `relay:flow:${action}:${target}:${safeFilter}`,
+  });
+  return [{ type: 1, components: [
+    button('◀️ 上一页', 'prev', Math.max(1, page - 1), page <= 1),
+    button('下一页 ▶️', 'next', Math.min(totalPages, page + 1), page >= totalPages),
+    button('🔄 刷新', 'refresh', 1, false),
+  ] }];
+}
+
+function buildFlowPage(store, liveCfg, filter, requestedPage) {
+  const filterText = flowFilter(filter);
+  const keyword = filterText.toLowerCase();
+  const clones = store?.readClones?.({ includeArchived: true }) ?? [];
+  const names = new Map(clones.filter(c => c.name && c.name !== c.slug && c.name !== c.clone_id)
+    .map(c => [c.clone_id, c.name]));
+  const name = id => liveCfg.agents?.[id]?.name || names.get(id) || id;
+  const matches = id => id.toLowerCase().includes(keyword) || name(id).toLowerCase().includes(keyword);
+  const rows = (store?.readPeerFlow?.({ all: true }) ?? [])
+    .filter(row => !keyword || matches(row.from) || matches(row.to)).reverse();
+  const total = rows.length;
+  const pageSize = 5;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(totalPages, Math.max(1, requestedPage));
+  const scope = filterText ? ` · 筛选「${filterText}」` : '';
+  const title = `📡 协作流水${scope}（第 ${page}/${totalPages} 页 · 共 ${total} 条）`;
+  const kinds = { request: '请求', reply: '回复', notify: '通知' };
   let description = '';
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const { ts, from, to, delivered, kind, summary, thread_id } = rows[i];
-    const time = new Date(ts).toTimeString().slice(0, 5);
-    const icon = /^(rejected|error):/.test(delivered) ? '🚫' : '📤';
-    const thread = /^discord:thread:(\d+)$/.exec(thread_id);
-    const line = (`${time} ${icon} ${from} → ${to} | ${kind} | ${summary}` +
-      (thread ? ` <#${thread[1]}>` : '')).replace(/[\r\n]+/g, ' ');
-    const next = description ? line + '\n' + description : line;
+  for (const row of rows.slice((page - 1) * pageSize, page * pageSize)) {
+    const time = new Date(row.ts).toTimeString().slice(0, 5);
+    const failed = /^(rejected|error):/.test(row.delivered);
+    const kind = Object.hasOwn(kinds, row.kind) ? kinds[row.kind] : cleanFlowText(row.kind) || '消息';
+    const from = cleanFlowText(name(row.from));
+    const to = cleanFlowText(name(row.to));
+    const heading = `**${failed ? '🚫 ' : ''}${time} · ${from} → ${to}（${kind}）**`;
+    const chars = Array.from(cleanFlowText(row.summary) || '（无内容）');
+    const summary = chars.length > 70 ? chars.slice(0, 69).join('') + '…' : chars.join('');
+    const thread = /^discord:thread:(\d+)$/.exec(row.thread_id);
+    const entry = `${heading}\n↳ ${summary}${thread ? ` <#${thread[1]}>` : ''}`;
+    const next = description ? description + '\n\n' + entry : entry;
     if (next.length > 3800) break;
     description = next;
   }
-  return { title: 'Peer collaboration flow', description: description || 'No matching peer activity.' };
+  description ||= filterText ? '暂无匹配的协作流水。' : '暂无协作流水。';
+  return { embeds: [{ title, description }], components: buildFlowButtons(page, totalPages, filterText),
+    allowed_mentions: { parse: [] } };
 }
 
 function getOptionValue(interaction, name) {
@@ -438,8 +478,10 @@ export async function handleDiscordInteraction({
   const userId = String(interaction?.member?.user?.id || interaction?.user?.id || '').trim();
   const channelId = String(interaction.channel_id || interaction.message?.channel_id || '');
   const opt = key => getOptionValue(interaction, key);
-  const cmdName = String(interaction.data?.name || '').trim().toLowerCase();
   const customId = String(interaction.data?.custom_id || '');
+  const flowButton = interaction.type === INTERACTION_TYPE_MESSAGE_COMPONENT &&
+    /^relay:flow:(prev|next|refresh):(\d+):(.*)$/.exec(customId);
+  const cmdName = flowButton ? 'flow' : String(interaction.data?.name || '').trim().toLowerCase();
   const preset = interaction.type === INTERACTION_TYPE_MESSAGE_COMPONENT &&
     /^relay:(alert|confirm):/.exec(customId)?.[1];
   const privileged = preset || cmdName === 'flow' || cmdName === 'switch' || (cmdName === 'task' && opt('action') === 'archive');
@@ -454,10 +496,10 @@ export async function handleDiscordInteraction({
   };
   if (cmdName === 'flow' && botBindings.length && liveCfg.watchdog?.notify_agent &&
       !botBindings.some(binding => binding.agent === liveCfg.watchdog.notify_agent)) {
-    return problem('⛔ Use the coordinator bot for /flow.', true);
+    return problem('⛔ 请使用协调员 Bot 查看协作流水。', true);
   }
   if (privileged && !owner) {
-    if (cmdName === 'flow') return problem('⛔ Owner role required to view peer flow.', true);
+    if (cmdName === 'flow') return problem('⛔ 仅 Owner 可查看协作流水。', true);
     return problem(preset ? '⛔ 仅 Owner 可操作此按钮。' : cmdName === 'switch'
       ? '⛔ Owner role required to switch clone engines.' : '⛔ Owner role required to archive tasks.', true);
   }
@@ -477,6 +519,17 @@ export async function handleDiscordInteraction({
     store?.recordMetric?.('slash_denied', 1);
     store?.log(`DISCORD_INTERACTION_DENIED user=${userId || '-'} reason=${auth.reason}`);
     return { handled: true, authorized: false, reason: auth.reason };
+  }
+
+  if (flowButton || (interaction.type === INTERACTION_TYPE_APPLICATION_COMMAND && cmdName === 'flow')) {
+    const page = flowButton && flowButton[1] !== 'refresh' ? Number(flowButton[2]) : 1;
+    const data = buildFlowPage(store, liveCfg, flowButton ? flowButton[3] : opt('agent'), page);
+    if (!flowButton) data.flags = EPHEMERAL_FLAG;
+    await respondCallback({
+      type: flowButton ? INTERACTION_CALLBACK_UPDATE_MESSAGE : INTERACTION_CALLBACK_CHANNEL_MESSAGE, data,
+    });
+    store?.recordMetric?.('slash_ok', 1);
+    return { handled: true, type: flowButton ? 'component' : 'command', name: cmdName, public: false };
   }
 
   if (interaction.type === INTERACTION_TYPE_MESSAGE_COMPONENT) {
@@ -536,16 +589,6 @@ export async function handleDiscordInteraction({
 
   const isPublic = opt('public') ?? (cmdName === 'switch');
   const flags = isPublic ? 0 : EPHEMERAL_FLAG;
-
-  if (cmdName === 'flow') {
-    const limit = Math.min(25, Math.max(1, Math.trunc(opt('limit') ?? 15)));
-    const rows = store?.readPeerFlow?.({ agent: opt('agent'), limit }) ?? [];
-    await respondCallback({ type: INTERACTION_CALLBACK_CHANNEL_MESSAGE, data: {
-      embeds: [buildFlowEmbed(rows)], flags, allowed_mentions: { parse: [] },
-    } });
-    store?.recordMetric?.('slash_ok', 1);
-    return { handled: true, type: 'command', name: cmdName, public: isPublic };
-  }
 
   if (cmdName === 'task' || cmdName === 'switch') {
     let data;

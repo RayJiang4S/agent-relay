@@ -86,11 +86,12 @@ export class RelayStateStore {
     });
   }
 
-  readPeerFlow({ agent, limit = 15 } = {}) {
+  readPeerFlow({ agent, limit = 15, all = false } = {}) {
     const filter = String(agent ?? '').trim().toLowerCase();
     const count = Number.isFinite(Number(limit)) ? Math.max(1, Math.min(25, Math.trunc(limit))) : 15;
-    return this._peerFlowRows().filter(row => !filter ||
-      row.from.toLowerCase().includes(filter) || row.to.toLowerCase().includes(filter)).slice(-count);
+    const rows = this._peerFlowRows().filter(row => !filter ||
+      row.from.toLowerCase().includes(filter) || row.to.toLowerCase().includes(filter));
+    return all ? rows.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts)) : rows.slice(-count);
   }
 
   writeDaemonState(stateObj) {

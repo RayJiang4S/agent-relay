@@ -1462,39 +1462,87 @@ test('only coordinator defaults include flow and explicit selections override de
   assert.deepEqual(names('worker', 'flow'), ['flow']);
   assert.deepEqual(names('hub', 'quota'), ['quota']);
   const [flow] = buildGuildSlashCommands(['flow']);
-  assert.deepEqual(flow.options.map(o => o.type), [3, 4, 5]);
-  assert.equal(flow.options[1].min_value, 1);
-  assert.equal(flow.options[1].max_value, 25);
+  assert.equal(flow.description, '查看全队后台协作流水（仅自己可见）');
+  assert.deepEqual(flow.options, [
+    { name: 'agent', description: '按角色筛选（选填，不填看全队）', type: 3, required: false },
+  ]);
 });
 
-test('flow enforces owner and coordinator, filters both endpoints and keeps newest whole lines', async t => {
+test('flow checks owner and coordinator on both commands and buttons', async t => {
   const { store, invoke } = interactionFixture(t);
   const metrics = [];
   store.recordMetric = key => metrics.push(key);
-  const flow = async (options, user = 'admin', agent = 'hub') => (await invoke('flow', options, user, agent)).data;
-  for (const denied of [await flow({ public: true }, 'reader'), await flow({}, 'admin', 'local')]) {
-    assert.equal(denied.flags, 64);
-    assert.match(denied.content, /⛔/);
+  for (const name of ['flow', 'relay:flow:next:2:']) {
+    for (const [user, agent] of [['reader', 'hub'], ['admin', 'local']]) {
+      const { type, data } = await invoke(name, {}, user, agent);
+      assert.equal(type, 4);
+      assert.equal(data.flags, 64);
+      assert.match(data.content, /⛔/);
+    }
   }
-  assert.deepEqual(metrics, ['slash_denied', 'slash_denied']);
-  const add = (from, to, delivered, summary, id) => store.recordPeerFlow({
-    from, to, delivered, kind: 'notify', summary, thread_id: 'discord:thread:' + id,
-  });
-  add('alpha', 'beta', 'awake', 'first', 101);
-  add('beta', 'alpha', 'rejected:blocked', 'second', 102);
-  add('gamma', 'beta', 'error:offline', 'third', 103);
-  const data = await flow({ agent: 'LPH' });
+  assert.deepEqual(metrics, Array(4).fill('slash_denied'));
+});
+
+test('flow privately pages and refreshes current records without delivery', async t => {
+  const { store, invoke, delivered } = interactionFixture(t);
+  const metrics = [];
+  store.recordMetric = key => metrics.push(key);
+  const run = (name, options) => invoke(name, options, 'admin', 'hub');
+  const add = i => store.recordPeerFlow({ from: 'alpha', to: 'beta', summary: String(i) });
+  assert.equal((await run('flow')).data.embeds[0].description, '暂无协作流水。');
+  for (let i = 1; i <= 6; i++) add(i);
+  const { data } = await run('flow', { agent: 'LPH', public: true, limit: 1 });
   assert.equal(data.flags, 64);
   assert.deepEqual(data.allowed_mentions, { parse: [] });
-  assert.match(data.embeds[0].description, /^\d\d:\d\d 📤 alpha → beta \| notify \| first <#101>\n\d\d:\d\d 🚫 beta → alpha \| notify \| second <#102>$/);
-  const visible = await flow({ public: true, limit: 0 });
-  assert.equal(visible.flags, 0);
-  assert.match(visible.embeds[0].description, /^\d\d:\d\d 🚫 .*third <#103>$/);
-  for (let i = 0; i < 25; i++) add('alpha', 'beta', 'awake', 'x'.repeat(120), 200 + i);
-  const description = (await flow({ limit: 99 })).embeds[0].description;
-  assert.ok(description.length <= 3800);
-  const lines = description.split('\n');
-  assert.ok(lines.length > 15 && lines.length < 25);
-  lines.forEach((line, i) => assert.equal(line.slice(5),
-    ' 📤 alpha → beta | notify | ' + 'x'.repeat(120) + ' <#' + (225 - lines.length + i) + '>'));
+  assert.equal(data.embeds[0].title, '📡 协作流水 · 筛选「LPH」（第 1/2 页 · 共 6 条）');
+  assert.deepEqual(data.embeds[0].description.match(/↳ \d/g), ['↳ 6', '↳ 5', '↳ 4', '↳ 3', '↳ 2']);
+  const buttons = data.components[0].components;
+  assert.deepEqual(buttons.map(b => b.disabled), [true, false, false]);
+  assert.deepEqual(buttons.map(b => b.label), ['◀️ 上一页', '下一页 ▶️', '🔄 刷新']);
+  assert.ok(buttons.every(b => b.style === 2 && b.custom_id.endsWith(':LPH')));
+  const last = await run(buttons[1].custom_id);
+  assert.equal(last.type, 7);
+  assert.match(last.data.embeds[0].description, /↳ 1$/);
+  const controls = last.data.components[0].components;
+  assert.deepEqual(controls.map(b => b.disabled), [false, true, false]);
+  assert.deepEqual((await run(controls[0].custom_id)).data.embeds, data.embeds);
+  add(7);
+  const refreshed = await run(controls[2].custom_id);
+  assert.equal(refreshed.type, 7);
+  assert.match(refreshed.data.embeds[0].title, /第 1\/2 页 · 共 7 条/);
+  assert.match(refreshed.data.embeds[0].description, /↳ 7/);
+  assert.deepEqual(refreshed.data.allowed_mentions, { parse: [] });
+  const empty = await run('flow', { agent: '\n' + '🔍'.repeat(120) });
+  assert.equal(empty.data.embeds[0].description, '暂无匹配的协作流水。');
+  const ids = empty.data.components[0].components.map(b => b.custom_id);
+  assert.equal(new Set(ids).size, 3);
+  assert.ok(ids.every(id => id.length <= 100 && !/[\r\n]/.test(id)));
+  assert.deepEqual(metrics, Array(6).fill('slash_ok'));
+  assert.deepEqual(delivered, []);
+});
+
+test('flow resolves names, sanitizes mobile entries and preserves whole Unicode characters', async t => {
+  const { store, invoke, initConfig } = interactionFixture(t);
+  initConfig.agents.worker.name = '*协_调`';
+  store.readClones = opts => {
+    assert.deepEqual(opts, { includeArchived: true });
+    return [{ clone_id: 'worker', name: '备用' }, { clone_id: 'task1', name: '~助|手' }];
+  };
+  const run = async agent => (await invoke('flow', { agent }, 'admin', 'hub')).data.embeds[0];
+  store.recordPeerFlow({ from: 'worker', to: 'task1', kind: 'request', summary: '`*|~_' });
+  store.recordPeerFlow({ from: 'task1', to: 'worker', kind: 'reply', summary: '🔍'.repeat(71), delivered: 'error:offline' });
+  store.recordPeerFlow({ from: 'worker', to: 'task1', kind: 'notify', summary: '`未*闭_合~|',
+    delivered: 'rejected:blocked', thread_id: 'discord:thread:101' });
+  const embed = await run('');
+  assert.equal(embed.title, '📡 协作流水（第 1/1 页 · 共 3 条）');
+  assert.equal(embed.description.replace(/\d\d:\d\d/g, 'HH:MM'), [
+    '**🚫 HH:MM · 协 调 → 助手（通知）**\n↳ 未闭 合 <#101>',
+    '**🚫 HH:MM · 助手 → 协 调（回复）**\n↳ ' + '🔍'.repeat(69) + '…',
+    '**HH:MM · 协 调 → 助手（请求）**\n↳ （无内容）',
+  ].join('\n\n'));
+  for (const keyword of ['助', '协', 'ASK1']) assert.equal((await run(keyword)).description, embed.description);
+  initConfig.agents.worker.name = '长'.repeat(1600);
+  const bounded = (await run('')).description;
+  assert.ok(bounded.length <= 3800);
+  assert.match(bounded, /…$/);
 });

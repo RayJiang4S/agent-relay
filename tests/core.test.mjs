@@ -820,6 +820,10 @@ test('peer flow skips corrupt lines and rotates only after 300 valid entries', t
   for (let i = 2; i <= 300; i++) record(String(i));
   assert.equal(store.readPeerFlow().length, 15);
   assert.equal(store.readPeerFlow({ limit: 100 }).length, 25);
+  const all = store.readPeerFlow({ agent: 'LPH', limit: 1, all: true });
+  assert.equal(all.length, 300);
+  assert.equal(all[1].summary, '2');
+  assert.equal(all.at(-1).summary, '300');
   const before = fs.statSync(file);
   assert.equal(fs.readFileSync(file, 'utf8').split('\n').length, 305);
   record('301');

@@ -1307,11 +1307,14 @@ test('alert cards update inline, reject non-owners and dispatch only inspect', a
     assert.equal(denied.calls.length, 1);
   }
   assert.equal((await invoke('relay:alert:inspect:missing')).data.flags, 64);
-  for (const [action, emoji] of [['defer', '⏸️'], ['resolve', '✅'], ['inspect', '🔍']]) {
+  for (const [action, emoji] of [['defer', '⏸️'], ['resolve', '✅'], ['inspect', '🔧']]) {
     const res = await invoke('relay:alert:' + action + ':worker');
     assert.equal(res.type, 7);
     const buttons = res.data.components[0].components;
-    assert.deepEqual(buttons.map(b => b.disabled), action === 'defer' ? [false, false, true] : [true, true, true]);
+    assert.deepEqual(buttons.map(b => b.disabled), action === 'inspect' ? [true]
+      : action === 'defer' ? [false, false, true] : [true, true, true]);
+    assert.equal(buttons.find(b => b.custom_id === 'relay:alert:' + action + ':worker').label,
+      { inspect: '🔧 已派发去查并修复', resolve: '✅ 已解决', defer: '⏸️ 稍后再看' }[action]);
     assert.equal(res.calls[1].method, 'PUT');
     assert.equal(decodeURIComponent(res.calls[1].route), '/channels/room/messages/card/reactions/' + emoji + '/@me');
     assert.equal(delivered.length, action === 'inspect' ? 1 : 0);
@@ -1320,6 +1323,35 @@ test('alert cards update inline, reject non-owners and dispatch only inspect', a
   assert.deepEqual([e.target, e.id, e.channel, e.sender.role, e.meta.interaction_action],
     ['worker', 'card', 'discord:room', 'owner', 'alert_inspect']);
   assert.match(e.content, /details/);
+});
+
+test('confirm cards deny non-owners and only dispatch approval', async t => {
+  const { invoke, delivered, store } = interactionFixture(t);
+  const metrics = [];
+  store.recordMetric = (...args) => metrics.push(args);
+  for (const action of ['approve', 'reject']) {
+    const denied = await invoke('relay:confirm:' + action + ':worker', {}, 'reader');
+    assert.equal(denied.data.flags, 64);
+    assert.equal(denied.calls.length, 1);
+  }
+  assert.deepEqual(metrics, [['slash_denied', 1], ['slash_denied', 1]]);
+  assert.equal(delivered.length, 0);
+  for (const [action, emoji, labels] of [
+    ['reject', '❌', ['✅ 同意执行', '❌ 已取消']],
+    ['approve', '✅', ['✅ 已同意执行', '❌ 先不做']],
+  ]) {
+    const res = await invoke('relay:confirm:' + action + ':worker', {}, 'delegate');
+    assert.equal(res.type, 7);
+    const buttons = res.data.components[0].components;
+    assert.deepEqual(buttons.map(b => b.label), labels);
+    assert.deepEqual(buttons.map(b => b.disabled), [true, true]);
+    assert.equal(res.calls[1].method, 'PUT');
+    assert.equal(decodeURIComponent(res.calls[1].route), '/channels/room/messages/card/reactions/' + emoji + '/@me');
+    assert.equal(delivered.length, action === 'approve' ? 1 : 0);
+  }
+  const [e] = delivered;
+  assert.deepEqual([e.target, e.id, e.meta.interaction_action], ['worker', 'card', 'confirm_approve']);
+  assert.match(e.content, /Owner 已同意.*msg_id=card.*Alert.*details/s);
 });
 
 test('discord send posts buttons on the final text chunk and the only embed', async t => {
@@ -1347,7 +1379,7 @@ test('discord send posts buttons on the final text chunk and the only embed', as
   await send('reply', '--channel', 'discord', '--embed', '--title', 'Issue', '--body', 'details');
   assert.equal(posts.length, 3);
   assert.equal(posts[0].components, undefined);
-  assert.equal(posts[1].components[0].components.length, 3);
+  assert.equal(posts[1].components[0].components.length, 1);
   assert.deepEqual(posts[1].components, posts[2].components);
   assert.equal(posts[2].embeds[0].title, 'Issue');
 });

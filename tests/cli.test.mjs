@@ -1226,7 +1226,17 @@ test('CLI request SLA validation, defaults, opt-out and Discord button outbox al
     return JSON.parse(fs.readFileSync(path.join(store.outboxDir, job + '.json')));
   };
   const card = queue('reply', '--channel', 'discord', '--buttons', 'alert');
-  assert.equal(card.components[0].components[0].custom_id, 'relay:alert:inspect:a');
+  assert.deepEqual(card.components, [{ type: 1, components: [
+    { type: 2, style: 1, label: '🔧 去查并修复', custom_id: 'relay:alert:inspect:a', disabled: false },
+  ] }]);
+  const confirm = queue('reply', '--channel', 'discord', '--buttons', 'confirm');
+  assert.deepEqual(confirm.components, [{ type: 1, components: [
+    { type: 2, style: 3, label: '✅ 同意执行', custom_id: 'relay:confirm:approve:a', disabled: false },
+    { type: 2, style: 2, label: '❌ 先不做', custom_id: 'relay:confirm:reject:a', disabled: false },
+  ] }]);
+  assert.deepEqual(queue('discord', 'send', '--buttons', 'confirm').components, confirm.components);
+  assert.throws(() => queue('discord', 'send', '--buttons', 'unknown'), /Use --buttons/);
+  assert.throws(() => queue('reply', '--channel', 'discord', '--buttons', 'confirm', '--buttons-json', '[]'), /Use --buttons/);
   assert.deepEqual(queue('discord', 'send', '--buttons', 'alert').components, card.components);
   assert.deepEqual(queue('discord', 'send', '--buttons-json', JSON.stringify(card.components)).components, card.components);
 });

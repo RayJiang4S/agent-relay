@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildAlertButtons } from '../adapters/channel/discord-interactions.mjs';
+import { buildAlertButtons, buildConfirmButtons } from '../adapters/channel/discord-interactions.mjs';
 import { sendPeerMessage } from '../adapters/channel/local-peer.mjs';
 import { createChannelAdapter, hasChannelAdapter } from '../adapters/channel/registry.mjs';
 import { getRuntimeAdapter, listRuntimeAdapters } from '../adapters/runtime/registry.mjs';
@@ -498,10 +498,10 @@ export async function cmdReply(flags) {
   if (flags.buttons !== undefined || flags['buttons-json'] !== undefined) {
     if (flags.voice || channel !== 'discord') throw new Error('Buttons require Discord text or embed messages');
     if (flags.buttons !== undefined) {
-      if (flags.buttons !== 'alert' || flags['buttons-json'] !== undefined) {
-        throw new Error('Use --buttons alert or --buttons-json <json>');
+      if (!['alert', 'confirm'].includes(flags.buttons) || flags['buttons-json'] !== undefined) {
+        throw new Error('Use --buttons alert|confirm or --buttons-json <json>');
       }
-      components = buildAlertButtons(agent);
+      components = flags.buttons === 'confirm' ? buildConfirmButtons(agent) : buildAlertButtons(agent);
     } else {
       components = JSON.parse(flags['buttons-json']);
       if (!Array.isArray(components) || components.some(row => row?.type !== 1 || !Array.isArray(row.components))) {

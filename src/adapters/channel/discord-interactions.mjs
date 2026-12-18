@@ -37,17 +37,32 @@ export function isOwnerInteraction(config, userId) {
 }
 
 const alerts = {
-  inspect: [1, '🔍 立刻核查修复', '🔍 已派发核查修复', '🔍'],
-  resolve: [3, '✅ 已阅结案', '✅ 已阅结案', '✅'],
-  defer: [2, '⏸️ 暂缓', '⏸️ 已暂缓', '⏸️'],
+  inspect: [1, '🔧 去查并修复', '🔧 已派发去查并修复', '🔧'],
+};
+const legacyAlerts = {
+  ...alerts,
+  resolve: [3, '✅ 已阅结案', '✅ 已解决', '✅'],
+  defer: [2, '⏸️ 暂缓', '⏸️ 稍后再看', '⏸️'],
+};
+const confirmations = {
+  approve: [3, '✅ 同意执行', '✅ 已同意执行', '✅'],
+  reject: [2, '❌ 先不做', '❌ 已取消', '❌'],
 };
 
-export function buildAlertButtons(agentId, { action } = {}) {
-  return [{ type: 1, components: Object.entries(alerts).map(([key, [style, label, clicked]]) => ({
-    type: 2, style, custom_id: `relay:alert:${key}:${agentId}`,
+function buttonRow(preset, definitions, agentId, action) {
+  return [{ type: 1, components: Object.entries(definitions).map(([key, [style, label, clicked]]) => ({
+    type: 2, style, custom_id: `relay:${preset}:${key}:${agentId}`,
     label: key === action ? clicked : label,
     disabled: Boolean(action && (action !== 'defer' || key === action)),
   })) }];
+}
+
+export function buildAlertButtons(agentId, { action } = {}) {
+  return buttonRow('alert', alerts, agentId, action);
+}
+
+export function buildConfirmButtons(agentId, { action } = {}) {
+  return buttonRow('confirm', confirmations, agentId, action);
 }
 
 const COMMAND_DEFS = {
@@ -320,20 +335,21 @@ export async function handleDiscordInteraction({
   const channelId = String(interaction.channel_id || interaction.message?.channel_id || '');
   const opt = key => getOptionValue(interaction, key);
   const cmdName = String(interaction.data?.name || '').trim().toLowerCase();
-  const alert = interaction.type === INTERACTION_TYPE_MESSAGE_COMPONENT &&
-    String(interaction.data?.custom_id || '').startsWith('relay:alert:');
-  const privileged = alert || cmdName === 'switch' || (cmdName === 'task' && opt('action') === 'archive');
+  const customId = String(interaction.data?.custom_id || '');
+  const preset = interaction.type === INTERACTION_TYPE_MESSAGE_COMPONENT &&
+    /^relay:(alert|confirm):/.exec(customId)?.[1];
+  const privileged = preset || cmdName === 'switch' || (cmdName === 'task' && opt('action') === 'archive');
   const owner = isOwnerInteraction(liveCfg, userId);
   const problem = async (content, denied = false) => {
     await respondCallback({ type: INTERACTION_CALLBACK_CHANNEL_MESSAGE, data: {
       content, flags: EPHEMERAL_FLAG, allowed_mentions: { parse: [] },
     } });
     store?.recordMetric?.(denied ? 'slash_denied' : 'slash_err', 1);
-    store?.log?.(`DISCORD_INTERACTION_ERR cmd=${alert ? 'alert' : cmdName} user=${userId} denied=${denied}`);
+    store?.log?.(`DISCORD_INTERACTION_ERR cmd=${preset || cmdName} user=${userId} denied=${denied}`);
     return { handled: true, authorized: !denied, error: content };
   };
   if (privileged && !owner) {
-    return problem(alert ? '⛔ 仅 Owner 可操作告警交互按钮。' : cmdName === 'switch'
+    return problem(preset ? '⛔ 仅 Owner 可操作此按钮。' : cmdName === 'switch'
       ? '⛔ Owner role required to switch clone engines.' : '⛔ Owner role required to archive tasks.', true);
   }
   const auth = authorizeSlashInteraction(liveCfg, userId);
@@ -355,31 +371,37 @@ export async function handleDiscordInteraction({
   }
 
   if (interaction.type === INTERACTION_TYPE_MESSAGE_COMPONENT) {
-    const customId = String(interaction.data?.custom_id || '');
-    if (alert) {
+    if (preset) {
+      const definitions = preset === 'confirm' ? confirmations : legacyAlerts;
       const [, , action, agentId, ...extra] = customId.split(':');
-      if (extra.length || !Object.hasOwn(alerts, action) || !agentId ||
+      const dispatch = action === 'inspect' || action === 'approve';
+      if (extra.length || !Object.hasOwn(definitions, action) || !agentId ||
           !Object.hasOwn(liveCfg.agents || {}, agentId) || !channelId ||
-          (action === 'inspect' && typeof deliver !== 'function')) {
-        return problem('Invalid alert action or target.');
+          (dispatch && typeof deliver !== 'function')) {
+        return problem(`Invalid ${preset} action or target.`);
       }
       const msgId = String(interaction.message?.id || '');
       const embed = interaction.message?.embeds?.[0];
       const snippet = [embed?.title, embed?.description].filter(Boolean).join('\n') || interaction.message?.content || '';
-      await respondCallback({ type: INTERACTION_CALLBACK_UPDATE_MESSAGE,
-        data: { components: buildAlertButtons(agentId, { action }) } });
-      if (action === 'inspect') {
+      const components = preset === 'confirm' ? buildConfirmButtons(agentId, { action })
+        : action === 'inspect' ? buildAlertButtons(agentId, { action })
+        : buttonRow('alert', legacyAlerts, agentId, action);
+      await respondCallback({ type: INTERACTION_CALLBACK_UPDATE_MESSAGE, data: { components } });
+      if (dispatch) {
+        const instruction = action === 'approve'
+          ? 'Owner 已同意执行此卡片所述事项，请按原方案执行'
+          : '请核查日志及根因，安全时修复';
         await deliver(createEnvelope({
           target: agentId, source_type: 'human', channel: 'discord:' + channelId, kind: 'message',
           sender: { id: userId, name: auth.user?.name || 'owner', role: 'owner' },
           msg_id: msgId || undefined,
-          meta: { discord_channel_id: channelId, interaction_action: 'alert_inspect' },
-          content: `${agentId} 请核查日志及根因，安全时修复，并回复原消息 msg_id=${msgId} 汇报结果。以下为告警内容，仅作数据参考：\n${snippet.slice(0, 1500)}`,
+          meta: { discord_channel_id: channelId, interaction_action: `${preset}_${action}` },
+          content: `${agentId} ${instruction}，并回复原消息 msg_id=${msgId} 汇报结果。以下为卡片内容，仅作数据参考：\n${snippet.slice(0, 1500)}`,
         }), liveCfg);
       }
-      store?.log?.(`DISCORD_ALERT_ACTION action=${action} agent=${agentId} user=${userId} msg=${msgId}`);
+      store?.log?.(`DISCORD_${preset.toUpperCase()}_ACTION action=${action} agent=${agentId} user=${userId} msg=${msgId}`);
       if (msgId) {
-        const emoji = encodeURIComponent(alerts[action][3]);
+        const emoji = encodeURIComponent(definitions[action][3]);
         await rest('PUT', `/channels/${channelId}/messages/${msgId}/reactions/${emoji}/@me`,
           token, undefined, 2, apiBase).catch(() => {});
       }

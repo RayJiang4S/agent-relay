@@ -26,7 +26,15 @@ With the daemon watchdog enabled, `agent-relay send --from <caller> --to <worker
 
 Run `agent-relay discord sync-commands --agent <agent> --guild <guild>` to install `/quota`, `/status`, `/task` and `/switch`. **`--clear-global` deletes all global commands for the application.** See [setup](skills/agent-relay/references/setup.md) for scope and permissions.
 
-Use `agent-relay discord send --agent <agent> --body "Build failed" --buttons alert` for an owner-operated card. Only Inspect dispatches work. Resolve and Defer update the card locally through Discord.
+Both `discord send` and `reply --channel discord` accept one owner-only button preset or custom rows via `--buttons-json <json-array>`. The options are mutually exclusive.
+
+```sh
+agent-relay discord send --agent <agent> --body "Build failed" --buttons alert
+agent-relay reply --channel discord --agent <agent> --body "Retry the build?" --buttons confirm
+```
+
+- `alert` offers only **🔧 去查并修复**. It sends the message ID and a summary to the agent for investigation and repair. Resolve and Defer on older cards still work without waking the agent.
+- `confirm` offers **✅ 同意执行** and **❌ 先不做**. Both choices disable both buttons and add a reaction. Only approval wakes the agent with the decision, message ID and summary.
 
 ## Architecture
 

@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  ackDiscordIngest,
   buildPrivateChannelOverwrites,
   computeChannelPermissions,
   DISCORD_PERM_ADMIN,
@@ -1858,4 +1859,110 @@ test('task panel shows ⏳ 等待协作中 for waiting clones with unresolved ou
   assert.doesNotMatch(settledDesc, /等待协作中/);
   assert.match(settledDesc, /💤 待命中 2/);
   assert.match(settledDesc, /💤 <#room1>\n　Codex · 待命中/);
+});
+
+test('ackDiscordIngest shows ⏳ only for queued push runs and registerPushRun clears ⏳ across merged batches', async t => {
+  const adapter = new DiscordChannelAdapter();
+  process.env.RELAY_TEST_QUEUED_PUSH = 'demo';
+  t.after(() => { delete process.env.RELAY_TEST_QUEUED_PUSH; });
+  const config = {
+    channels: { discord: { bindings: [{ agent: 'worker', channel_id: 'room', bot_token_ref: 'env:RELAY_TEST_QUEUED_PUSH' }] } },
+  };
+  const calls = [];
+  let releaseM2Put;
+  const m2PutPromise = new Promise(r => { releaseM2Put = r; });
+  const rest = async (method, endpoint, _tok, body) => {
+    calls.push([method, decodeURIComponent(endpoint), body]);
+    if (method === 'PUT' && endpoint.includes('/messages/m2/')) await m2PutPromise;
+    if (method === 'PUT' && endpoint.includes('/messages/m_fail/')) return { ok: false, status: 500 };
+    return { ok: true, status: 204 };
+  };
+
+  // Seed an expired entry (>1h old) to verify opportunistic pruning.
+  adapter._queuedPushMsgs.set('room:old', { token: 'old', queuedAdded: true, at: Date.now() - 3_600_001, ready: Promise.resolve() });
+
+  // Dispatched push adds 👀 directly; pull awake adds 👀; pull offline adds ⏸️ + notice.
+  await ackDiscordIngest({
+    res: { delivered: 'dispatched', status: { alive: true, runtime_mode: 'push' } },
+    channelId: 'room', msgId: 'm1', token: 'demo', queuedPushMsgs: adapter._queuedPushMsgs, rest,
+  });
+  await ackDiscordIngest({
+    res: { delivered: 'queued', status: { alive: true, runtime_mode: 'pull' } },
+    channelId: 'room', msgId: 'pull1', token: 'demo', queuedPushMsgs: adapter._queuedPushMsgs, rest,
+  });
+  await ackDiscordIngest({
+    res: { delivered: 'queued', status: { alive: false, runtime_mode: 'pull' } },
+    channelId: 'room', msgId: 'pull2', token: 'demo', queuedPushMsgs: adapter._queuedPushMsgs, rest,
+  });
+  assert.equal(adapter._queuedPushMsgs.has('room:old'), false);
+  assert.equal(adapter._queuedPushMsgs.has('room:m1'), false);
+  assert.equal(adapter._queuedPushMsgs.has('room:pull1'), false);
+  assert.equal(adapter._queuedPushMsgs.has('room:pull2'), false);
+  assert.deepEqual(calls, [
+    ['PUT', '/channels/room/messages/m1/reactions/👀/@me', undefined],
+    ['PUT', '/channels/room/messages/pull1/reactions/👀/@me', undefined],
+    ['PUT', '/channels/room/messages/pull2/reactions/⏸️/@me', undefined],
+    ['POST', '/channels/room/messages', {
+      content: '⏸️ Target live session is not currently armed (app may have restarted). Message is safely queued and will be processed automatically once the listener re-arms.',
+      message_reference: { message_id: 'pull2', fail_if_not_exists: false },
+      allowed_mentions: { replied_user: false },
+    }],
+  ]);
+
+  // Queued push adds ONLY ⏳ and transitions m2 + m3 -> 👀, plus 🟥 on m3 when batch starts.
+  calls.length = 0;
+  const m2Ack = ackDiscordIngest({
+    res: { delivered: 'queued', status: { alive: true, runtime_mode: 'push' } },
+    channelId: 'room', msgId: 'm2', token: 'demo', queuedPushMsgs: adapter._queuedPushMsgs, rest,
+  });
+  await ackDiscordIngest({
+    res: { delivered: 'queued', status: { alive: true, runtime_mode: 'push' } },
+    channelId: 'room', msgId: 'm3', token: 'demo', queuedPushMsgs: adapter._queuedPushMsgs, rest,
+  });
+  assert.deepEqual(calls, [
+    ['PUT', '/channels/room/messages/m2/reactions/⏳/@me', undefined],
+    ['PUT', '/channels/room/messages/m3/reactions/⏳/@me', undefined],
+  ]);
+
+  const run = { agentId: 'worker', channelId: 'room', msgId: 'm3', batchMsgIds: ['m1', 'm2', 'm3'] };
+  const regPromise = adapter.registerPushRun({ config, run, rest });
+  // While m2's initial PUT ⏳ is still in-flight, registerPushRun must not delete ⏳ yet.
+  await Promise.resolve();
+  assert.equal(calls.some(([m, p]) => m === 'DELETE' && p.includes('/m2/')), false);
+  releaseM2Put();
+  await Promise.all([m2Ack, regPromise]);
+  await adapter.finishPushRun({ run, aborted: false, rest });
+  assert.equal(adapter._queuedPushMsgs.size, 0);
+  assert.deepEqual(calls, [
+    ['PUT', '/channels/room/messages/m2/reactions/⏳/@me', undefined],
+    ['PUT', '/channels/room/messages/m3/reactions/⏳/@me', undefined],
+    ['DELETE', '/channels/room/messages/m2/reactions/⏳/@me', undefined],
+    ['PUT', '/channels/room/messages/m2/reactions/👀/@me', undefined],
+    ['DELETE', '/channels/room/messages/m3/reactions/⏳/@me', undefined],
+    ['PUT', '/channels/room/messages/m3/reactions/👀/@me', undefined],
+    ['PUT', '/channels/room/messages/m3/reactions/🟥/@me', undefined],
+    ['DELETE', '/channels/room/messages/m3/reactions/🟥/@me', undefined],
+  ]);
+
+  // If initial PUT ⏳ failed, skip DELETE ⏳ and still add 👀 + 🟥, and verify stop() clears queued map.
+  calls.length = 0;
+  await ackDiscordIngest({
+    res: { delivered: 'queued', status: { alive: true, runtime_mode: 'push' } },
+    channelId: 'room', msgId: 'm_fail', token: 'demo', queuedPushMsgs: adapter._queuedPushMsgs, rest,
+  });
+  await adapter.registerPushRun({
+    config, run: { agentId: 'worker', channelId: 'room', msgId: 'm_fail', batchMsgIds: ['m_fail'] }, rest,
+  });
+  assert.deepEqual(calls, [
+    ['PUT', '/channels/room/messages/m_fail/reactions/⏳/@me', undefined],
+    ['PUT', '/channels/room/messages/m_fail/reactions/👀/@me', undefined],
+    ['PUT', '/channels/room/messages/m_fail/reactions/🟥/@me', undefined],
+  ]);
+  await ackDiscordIngest({
+    res: { delivered: 'queued', status: { alive: true, runtime_mode: 'push' } },
+    channelId: 'room', msgId: 'm_pending', token: 'demo', queuedPushMsgs: adapter._queuedPushMsgs, rest,
+  });
+  assert.equal(adapter._queuedPushMsgs.size, 1);
+  adapter.stop();
+  assert.equal(adapter._queuedPushMsgs.size, 0);
 });

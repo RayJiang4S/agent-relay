@@ -24,6 +24,11 @@ function createDiscordRun(agentId, items, lastThreadId, memory) {
   const channelId = item.meta.discord_channel_id;
   // createEnvelope stores msg_id as id and defaults thread_id to that same id.
   const msgId = item.msg_id || item.id;
+  const batchMsgIds = [...new Set(
+    items
+      .filter((it) => it.source_type === 'human' && String(it.meta?.discord_channel_id || '') === String(channelId) && (it.msg_id || it.id))
+      .map((it) => String(it.msg_id || it.id))
+  )];
   const threadKey = lastThreadId && lastThreadId !== msgId ? lastThreadId : 'discord:' + channelId;
   const memKey = agentId + '::' + threadKey;
   const originalText = String(item.content || '').trim() ||
@@ -35,7 +40,7 @@ function createDiscordRun(agentId, items, lastThreadId, memory) {
     if (now - value.at >= ABORT_CONTEXT_TTL) memory.delete(key);
   }
   const run = {
-    agentId, channelId, msgId, threadKey, originalText,
+    agentId, channelId, msgId, batchMsgIds, threadKey, originalText,
     aborted: false, finished: false, child: null, killTimer: null,
     abort() {
       if (run.aborted || run.finished) return false;

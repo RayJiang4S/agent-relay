@@ -2412,3 +2412,46 @@ test('same-channel human delivery covers duplicate callback items', () => {
   surfaceCallbacks({ store, items: [item, item], replyText: 'done', humanChannel: 'room', triggerOutbox: assert.fail });
   assert.deepEqual(cleared, ['r']);
 });
+
+test('push runtime populates batchMsgIds across merged Discord human messages on run start', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-batch-msgs-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const store = new RelayStateStore({ stateDir, quietStdout: true });
+  const runtime = new PushRuntimeAdapter('test');
+  runtime.buildCommand = async () => ({ bin: process.execPath, args: ['-e', 'console.log("ok")'], timeoutMs: 5000 });
+  const startedRuns = [];
+  const agentCfg = { runtime_options: { debounce_ms: 40, max_concurrent: 1, auto_reply: false } };
+  const opts = { onRunStart: (run) => startedRuns.push(run) };
+
+  const r1 = await runtime.deliver('worker', agentCfg, createEnvelope({
+    channel: 'discord:room', target: 'worker', thread_id: 'discord:thread:room', msg_id: 'm1', content: 'first',
+    meta: { discord_channel_id: 'room' },
+  }), store, opts);
+  const r2 = await runtime.deliver('worker', agentCfg, createEnvelope({
+    channel: 'discord:room', target: 'worker', thread_id: 'discord:thread:room', msg_id: 'm2', content: 'second',
+    meta: { discord_channel_id: 'room' },
+  }), store, opts);
+  const rOther = await runtime.deliver('worker', agentCfg, createEnvelope({
+    channel: 'discord:other', target: 'worker', thread_id: 'discord:thread:other', msg_id: 'other1', content: 'other',
+    meta: { discord_channel_id: 'other' },
+  }), store, opts);
+  const r3 = await runtime.deliver('worker', agentCfg, createEnvelope({
+    channel: 'discord:room', target: 'worker', thread_id: 'discord:thread:room', msg_id: 'm3', content: 'third',
+    meta: { discord_channel_id: 'room' },
+  }), store, opts);
+
+  assert.equal(r1.delivered, 'dispatched');
+  assert.equal(r2.delivered, 'queued');
+  assert.equal(r3.delivered, 'queued');
+  assert.equal(rOther.delivered, 'queued');
+
+  await pollUntil(() => startedRuns.length === 2, 3000);
+  await runtime.waitIdle({ timeoutMs: 5000 });
+  const roomRun = startedRuns.find((r) => r.channelId === 'room');
+  const otherRun = startedRuns.find((r) => r.channelId === 'other');
+  assert.ok(roomRun);
+  assert.ok(otherRun);
+  assert.equal(roomRun.msgId, 'm3');
+  assert.deepEqual(roomRun.batchMsgIds, ['m1', 'm2', 'm3']);
+  assert.deepEqual(otherRun.batchMsgIds, ['other1']);
+});

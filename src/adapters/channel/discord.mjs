@@ -90,6 +90,8 @@ export {
   splitPlainChunks,
 };
 
+const QUEUED_PUSH_TTL = 60 * 60 * 1000;
+
 function reactionPath(channelId, msgId, emoji = '🟥') {
   return `/channels/${channelId}/messages/${msgId}/reactions/${encodeURIComponent(emoji)}`;
 }
@@ -104,6 +106,52 @@ async function reactionRest(store, rest, method, endpoint, token, body, apiBase,
   } catch (err) {
     store?.log?.(`DISCORD_PUSH_REACTION_ERR action=${action} channel=${channelId} msg_id=${msgId} status=error err=${err?.message || err}`);
     return null;
+  }
+}
+
+export async function ackDiscordIngest({
+  res, channelId, msgId, token, store, queuedPushMsgs, rest = discordRest, apiBase = DISCORD_API,
+}) {
+  const cid = String(channelId || '');
+  const mid = String(msgId || '');
+  if (queuedPushMsgs) {
+    const cutoff = Date.now() - QUEUED_PUSH_TTL;
+    for (const [k, v] of queuedPushMsgs) {
+      if ((v?.at || 0) < cutoff) queuedPushMsgs.delete(k);
+    }
+  }
+
+  if (res?.delivered === 'queued' && res?.status?.runtime_mode === 'push') {
+    const qEntry = { token, queuedAdded: false, at: Date.now(), ready: null };
+    queuedPushMsgs?.set(`${cid}:${mid}`, qEntry);
+    qEntry.ready = reactionRest(
+      store, rest, 'PUT', reactionPath(cid, mid, '⏳') + '/@me',
+      token, undefined, apiBase, { action: 'add_queued', channelId: cid, msgId: mid }
+    ).then((r) => {
+      if (r?.ok) qEntry.queuedAdded = true;
+      return r;
+    });
+    await qEntry.ready;
+    return { mode: 'queued_push', ok: Boolean(qEntry.queuedAdded) };
+  }
+
+  const awake = Boolean(res?.status?.alive);
+  const emoji = encodeURIComponent(awake ? '👀' : '⏸️');
+  try {
+    await trackedRest(store, rest, 'PUT', `/channels/${cid}/messages/${mid}/reactions/${emoji}/@me`, token, undefined, 3, apiBase);
+
+    if (!awake) {
+      await trackedRest(store, rest, 'POST', `/channels/${cid}/messages`, token, {
+        content:
+          '⏸️ Target live session is not currently armed (app may have restarted). Message is safely queued and will be processed automatically once the listener re-arms.',
+        message_reference: { message_id: mid, fail_if_not_exists: false },
+        allowed_mentions: { replied_user: false },
+      }, 3, apiBase);
+    }
+    return { mode: awake ? 'awake' : 'offline', ok: true };
+  } catch (err) {
+    store?.log?.(`DISCORD_ACK_ERROR channel=${cid} ${err?.message || err}`);
+    return { mode: awake ? 'awake' : 'offline', ok: false };
   }
 }
 
@@ -145,6 +193,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     super('discord');
     this._stopFns = [];
     this._activePushRuns = new Map();
+    this._queuedPushMsgs = new Map();
   }
 
   async start({ config, store, deliver }) {
@@ -166,9 +215,28 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     if (!token) return;
     const entry = { run, token, tokenRef, channelId, msgId, redAdded: false };
     this._activePushRuns.set(`${channelId}:${msgId}`, entry);
-    entry.ready = reactionRest(store, rest, 'PUT', reactionPath(channelId, msgId) + '/@me',
-      token, undefined, apiBase, { action: 'add_red', channelId, msgId })
-      .then((res) => { if (res?.ok) entry.redAdded = true; return res; });
+    const batchIds = Array.isArray(run.batchMsgIds) && run.batchMsgIds.length ? run.batchMsgIds : [msgId];
+    entry.ready = (async () => {
+      for (const id of batchIds) {
+        const mid = String(id);
+        const qKey = `${channelId}:${mid}`;
+        const queued = this._queuedPushMsgs.get(qKey);
+        if (!queued) continue;
+        this._queuedPushMsgs.delete(qKey);
+        try { await queued.ready; } catch {}
+        const qToken = queued.token || token;
+        if (queued.queuedAdded) {
+          await reactionRest(store, rest, 'DELETE', reactionPath(channelId, mid, '⏳') + '/@me',
+            qToken, undefined, apiBase, { action: 'remove_queued', channelId, msgId: mid });
+        }
+        await reactionRest(store, rest, 'PUT', reactionPath(channelId, mid, '👀') + '/@me',
+          qToken, undefined, apiBase, { action: 'add_seen', channelId, msgId: mid });
+      }
+      const res = await reactionRest(store, rest, 'PUT', reactionPath(channelId, msgId) + '/@me',
+        token, undefined, apiBase, { action: 'add_red', channelId, msgId });
+      if (res?.ok) entry.redAdded = true;
+      return res;
+    })();
     await entry.ready;
   }
 
@@ -187,6 +255,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
   stop() {
     this._activePushRuns.clear();
+    this._queuedPushMsgs.clear();
     for (const fn of this._stopFns) {
       try { fn(); } catch {}
     }
@@ -486,23 +555,15 @@ export class DiscordChannelAdapter extends ChannelAdapter {
               store.log(
                 `DISCORD_INGEST agent=${targetAgent} from=${auth.user.name}(${auth.user.role}) mode=${voiceInput ? 'voice' : 'text'} msg_id=${msg.id}${isThreadMsg ? ` thread=${channelId}` : ''} delivered=${res.delivered}`
               );
-              const awake = res.status.alive;
-              const emoji = encodeURIComponent(awake ? '👀' : '⏸️');
-              try {
-                await trackedRest(store, discordRest, 'PUT', `/channels/${channelId}/messages/${msg.id}/reactions/${emoji}/@me`, token);
-
-                if (!awake) {
-                  await trackedRest(store, discordRest, 'POST', `/channels/${channelId}/messages`, token, {
-                    content:
-                      '⏸️ Target live session is not currently armed (app may have restarted). Message is safely queued and will be processed automatically once the listener re-arms.',
-                    message_reference: { message_id: String(msg.id), fail_if_not_exists: false },
-                    allowed_mentions: { replied_user: false },
-                  });
-                }
-              } catch (err) {
-                store.log(`DISCORD_ACK_ERROR channel=${channelId} ${err?.message || err}`);
-                return;
-              }
+              await ackDiscordIngest({
+                res,
+                channelId,
+                msgId: String(msg.id),
+                token,
+                store,
+                queuedPushMsgs: this._queuedPushMsgs,
+                rest: discordRest,
+              });
             }
           } else if (payload.op === 0 && payload.t === 'THREAD_DELETE') {
             const threadId = payload.d?.id ? String(payload.d.id) : '';

@@ -99,9 +99,12 @@ agent-relay clones register --owner coordinator --runtime-agent worker --slug re
 agent-relay clones list --owner coordinator
 agent-relay clones resolve review --from coordinator
 agent-relay send --from coordinator --to review --kind request --body "Check the test plan"
-agent-relay clones update --id coordinator/review --status running
+agent-relay clones update --id coordinator/review --status done
+agent-relay clones switch --id coordinator/review --to-runtime alternate --mode summary
 agent-relay clones archive --id coordinator/review
 ```
+
+Push jobs move through `queued` and `running` to `waiting` or `failed`. Use `done` for completed work and `archived` to retire the clone. For one-off advice use `send --ephemeral`. To move the thread to another configured agent, use `clones switch`. Both agents drop their cached thread sessions. Supply `--handoff <path>` or save notes in `<cwd>/handoff.md` for the next successful turn. Use `--mode fresh` to skip notes.
 
 Use a bare slug within an owner and `owner/slug` across owners. Static agent IDs take precedence over bare slugs. Push subprocesses inherit the sender and advance the hop count automatically. They can send requests and notifications while the daemon handles the inbound reply.
 

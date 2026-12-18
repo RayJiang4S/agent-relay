@@ -1,6 +1,12 @@
-export function normalizeSlug(raw) {
-  return String(raw ?? '').trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^[^a-z0-9]+/, '').slice(0, 48) || 'clone';
+import crypto from 'node:crypto';
+
+export function normalizeSlug(raw, { fallbackSeed = '' } = {}) {
+  const slug = String(raw ?? '').trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '').slice(0, 48).replace(/[^a-z0-9]+$/, '');
+  if (slug) return slug;
+  const seed = String(fallbackSeed || raw || '');
+  return 'task-' + (seed ? crypto.createHash('sha1').update(seed).digest('hex').slice(0, 6)
+    : crypto.randomBytes(3).toString('hex'));
 }
 
 export function generateUniqueSlug(base, owner, existingClones) {
@@ -21,9 +27,11 @@ export function normalizeClone(record, existing = []) {
   const owner = text(record.owner || prefix || record.parent_agent || agent);
   const channel = text(record.channel_id);
   const name = text(record.name || record.thread_name);
-  const slug = record.slug || suffix
-    ? normalizeSlug(record.slug || suffix)
-    : generateUniqueSlug(name || channel, owner, existing);
+  // Persisted IDs predate the stricter trailing separator rule.
+  const slug = suffix && /^[a-z0-9][a-z0-9._-]{0,47}$/.test(suffix)
+    ? suffix
+    : record.slug ? normalizeSlug(record.slug) : generateUniqueSlug(name || channel, owner, existing);
+  const lastRun = Number(record.last_run_at);
   const id = owner + '/' + slug;
   const status = text(record.status || 'waiting');
   if (!owner || owner.includes('/') || !agent || (record.clone_id && record.clone_id !== id)) {
@@ -37,6 +45,9 @@ export function normalizeClone(record, existing = []) {
     channel_id: channel, parent_channel_id: text(record.parent_channel_id), parent_agent: text(record.parent_agent),
     thread_id: text(record.thread_id) || (channel ? 'discord:thread:' + channel : 'clone:' + id),
     cwd: text(record.cwd), worktree_repo: text(record.worktree_repo), worktree_path: text(record.worktree_path),
+    last_run_at: Number.isFinite(lastRun) && lastRun > 0 ? lastRun : 0,
+    last_error: text(record.last_error), handoff_path: text(record.handoff_path),
+    pending_handoff: Boolean(record.pending_handoff),
     status, trust_domain: text(record.trust_domain),
     allow_peer_to: record.allow_peer_to ?? [], deny_peer_to: record.deny_peer_to ?? [],
     created_at: record.created_at ?? Date.now(), updated_at: record.updated_at ?? record.created_at ?? Date.now(),

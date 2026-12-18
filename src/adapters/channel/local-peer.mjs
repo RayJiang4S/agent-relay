@@ -82,6 +82,7 @@ export async function sendPeerMessage({
   const runtimeName = auth.toCfg.runtime || 'wait-queue';
   const runtime = getRuntimeAdapter(runtimeName);
   if (runtime.mode === 'push' && !forceLocal && (queuePush || store.getDaemonStatus().alive)) {
+    await store.queueClone?.(envelope.thread_id, toAgent);
     store.enqueue(toAgent, envelope);
     store.recordMetric?.('peer_sent', 1, { agent: fromAgent });
     store.log(

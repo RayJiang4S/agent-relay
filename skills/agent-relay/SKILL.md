@@ -21,7 +21,7 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
 
 **When a message arrives:**
 1. **Re-arm immediately at the start of the turn** (in parallel with your first action) so follow-up messages from the same user can steer you mid-turn.
-2. **Auto-recover after server/app restart**: If notified that background tasks stopped due to a server/app restart, immediately re-arm `agent-relay wait <my_agent_id>` first; if same-project standing peers still show `offline` in `agent-relay status`, wake them via native `send_message`.
+2. **Auto-recover after server/app restart**: If notified that background tasks stopped due to a server/app restart, immediately re-arm `agent-relay wait <my_agent_id> --replace` and your standing `schedule` tasks **in your very first tool batch** (never spend a preliminary round running `manage_task` or `agent-relay status` first, which can hit Orchestrator plan-review and stall recovery for minutes); only after re-arming, check if same-project standing peers still show `offline` and wake them via native `send_message`.
 3. **Check the envelope header**:
    - `[INBOUND | channel=discord:... | from=<name> (<role>, uid=...) | msg_id=... | reply_to=...]` → human message from IM.
    - `[INBOUND_PEER | channel=peer:... | from=<name> (agent:<id>) | kind=request|reply|notify | thread=... | hop=n/m]` → peer agent message.
@@ -71,3 +71,47 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
   ```bash
   agent-relay status
   ```
+
+## 4. Owners, Logical Clones & Runtime Switching
+
+A clone keeps its address and thread when its engine (`runtime_agent`) changes.
+Use `<owner>` for the standing lead, `<slug>` for a sibling, and `<owner>/<slug>` across owners.
+Static agent IDs take precedence over bare slugs. Resolve ambiguous names before sending.
+
+### Create and inspect
+
+```sh
+agent-relay clones list --owner <owner> --json
+agent-relay clones resolve <slug> --from <owner>
+agent-relay clones register --owner <owner> --slug <slug> --runtime-agent <agent> --cwd <dir>
+agent-relay discord create-thread --agent <owner> --name Review --bind <agent> --slug <slug> --owner <owner> --cwd <dir> --trust-domain <domain>
+```
+
+Use either registration or Discord thread creation for a given address.
+A clone inherits the owner's and runtime's outbound restrictions. Its permissions can only narrow that set.
+Every nonempty `allow_peer_to` must match and any `deny_peer_to` wins. Use `domain:<name>` to match a target's `trust_domain`.
+
+### Work inside a clone
+
+- Read `[CLONE_CTX]` for identity and hop budget. Follow `[HANDOFF_CTX]` first when present.
+- Omit `--from`. The worker supplies `AGENT_RELAY_ACTOR` and `AGENT_RELAY_OWNER`.
+- Requests and notifications automatically advance `AGENT_RELAY_INBOUND_HOP` by one to prevent loops.
+- In auto-reply turns, return only the final answer. Never call `reply` or send a duplicate reply to the caller.
+- Use `send --kind request` or `send --kind notify` within policy to involve the lead or peers.
+
+### Consult or transfer
+
+For one-off advice, keep the current engine and ask another worker in an ephemeral session.
+
+```sh
+agent-relay send --ephemeral --to <agent> --kind request --body "Review this plan"
+agent-relay clones switch --id <clone_id> --to-runtime <agent> [--mode summary|fresh] [--handoff <path>]
+```
+
+Use `switch` for a lasting transfer. Wait for active work to finish. Both engines drop cached thread sessions.
+Default `summary` uses the supplied file or an existing `<cwd>/handoff.md`. The hint stops after one successful turn.
+Use `fresh` to skip handoff. Running and archived clones reject switches.
+
+Push work moves from `queued` to `running`, then `waiting` or `failed`. Inspect errors with `clones list --json`.
+Mark completed work with `agent-relay clones update --id <clone_id> --status done`.
+Retire an address with `agent-relay clones archive --id <clone_id>` to set `archived` and clear its sessions.

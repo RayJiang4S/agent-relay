@@ -28,6 +28,13 @@ export async function cmdClones([action, target], flags) {
   }
   if (action === 'archive') {
     result = await store.archiveClone(id);
+  } else if (action === 'switch') {
+    if (!id) throw new Error('missing_clone_id');
+    const toRuntime = String(flags['to-runtime'] || '').trim();
+    if (!toRuntime || !Object.hasOwn(config.agents, toRuntime)) throw new Error('unknown_runtime_agent:' + toRuntime);
+    result = await store.switchCloneRuntime(id, {
+      toRuntime, mode: flags.mode ?? 'summary', handoffPath: flags.handoff || '',
+    });
   } else if (action === 'register' || action === 'update') {
     const fields = ['name', 'runtime-agent', 'cwd', 'worktree-repo', 'worktree-path', 'status', 'trust-domain'];
     if (action === 'register') {
@@ -48,7 +55,7 @@ export async function cmdClones([action, target], flags) {
       ? await store.upsertClone(patch, { createOnly: true })
       : await store.updateClone(id, patch);
   } else {
-    console.error('usage: agent-relay clones list|resolve|register|update|archive');
+    console.error('usage: agent-relay clones list|resolve|register|update|switch|archive');
     return 2;
   }
   if (flags.json) console.log(JSON.stringify(result, null, 2));

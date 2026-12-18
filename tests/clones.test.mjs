@@ -1,3 +1,6 @@
+import { normalizeSlug } from '../src/core/clones.mjs';
+import { createEnvelope } from '../src/core/envelope.mjs';
+import { PushRuntimeAdapter } from '../src/adapters/runtime/push-runner.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -177,4 +180,105 @@ test('clone delivery respects cwd overrides and blocks raw-thread aliasing', asy
   assert.equal(item.thread_id, c.thread_id);
   assert.equal(item.meta.reply_thread_id, 'caller');
   assert.match((await send({ toAgent: 'worker', threadId: c.thread_id })).error, /clone_requires_owner_prefix/);
+});
+
+test('new slugs trim separators and legacy IDs survive disk rewrites', async t => {
+  assert.equal(normalizeSlug('Discord Server 开发'), 'discord-server');
+  assert.equal(normalizeSlug('a'.repeat(47) + '-xyz'), 'a'.repeat(47));
+  const slug = normalizeSlug('重构方案讨论');
+  assert.match(slug, /^task-[0-9a-f]{6}$/);
+  assert.equal(normalizeSlug('', { fallbackSeed: '重构方案讨论' }), slug);
+  assert.match(normalizeSlug(''), /^task-[0-9a-f]{6}$/);
+  const { store } = fixture(t);
+  store.ensureDirs();
+  const clone_id = 'owner/legacy-slug-';
+  fs.writeFileSync(store.dynamicBindingsFile, JSON.stringify({ bindings: [{ clone_id, agent: 'worker' }] }));
+  assert.equal(store.readClones()[0].slug, 'legacy-slug-');
+  await store.updateClone(clone_id, { status: 'done' });
+  assert.equal(store.readClones()[0].clone_id, clone_id);
+});
+
+function pushTurn(store, clone, build) {
+  const runtime = new PushRuntimeAdapter('test');
+  runtime.buildCommand = build;
+  const envelope = createEnvelope({ channel: 'test', target: clone.agent, thread_id: clone.thread_id, content: 'run' });
+  return runtime.deliver(clone.agent, {}, envelope, store, { awaitCompletion: true });
+}
+
+const success = () => ({ bin: process.execPath, args: ['-e', 'console.log("ok")'] });
+
+test('push queue, worker outcomes and manual completion control clone status', async t => {
+  const { store, config, json } = fixture(t);
+  config.agents.worker.runtime = 'codex-exec';
+  const c = await store.upsertClone({ owner: 'north', agent: 'worker', slug: 'task' });
+  const current = () => store.readClones()[0];
+  assert.equal(current().status, 'waiting');
+  await sendPeerMessage({ config, store, fromAgent: 'north', toAgent: c.clone_id, body: 'run', queuePush: true });
+  assert.equal(current().status, 'queued');
+  store.drain('worker');
+  await pushTurn(store, c, async () => {
+    assert.equal(current().status, 'running');
+    assert.ok(current().last_run_at > 0);
+    const ino = fs.statSync(store.dynamicBindingsFile).ino;
+    await store.queueClone(c.thread_id, c.agent);
+    assert.equal(fs.statSync(store.dynamicBindingsFile).ino, ino);
+    return success();
+  });
+  assert.equal(current().status, 'waiting');
+  await assert.rejects(pushTurn(store, c, () => ({ bin: process.execPath, args: ['-e', 'process.exit(1)'] })));
+  assert.equal(current().status, 'failed');
+  assert.ok(current().last_error);
+  await pushTurn(store, c, () => {
+    json('clones', 'update', '--id', c.clone_id, '--status', 'done');
+    return success();
+  });
+  assert.equal(current().status, 'done');
+  assert.equal(current().last_error, '');
+});
+
+test('switch isolates both engines and retries handoff until one successful turn', async t => {
+  const { root, store, run, json } = fixture(t);
+  const c = await store.upsertClone({ owner: 'north', agent: 'worker', slug: 'task', cwd: root, channel_id: 'topic' });
+  const args = ['clones', 'switch', '--id', c.clone_id, '--to-runtime', 'observer'];
+  assert.match(run(...args, '--mode', 'other').stderr, /invalid_switch_mode/);
+  assert.match(run(...args.slice(0, -1), 'missing').stderr, /unknown_runtime_agent/);
+  await store.updateClone(c.clone_id, { status: 'running' });
+  assert.match(run(...args).stderr, /clone_busy/);
+  await store.updateClone(c.clone_id, { status: 'failed', last_error: 'previous' });
+  for (const agent of ['worker', 'observer']) {
+    store.writeListenerState(agent, { thread_sessions: { [c.thread_id]: {}, topic: {}, other: {} } });
+  }
+  const file = path.join(root, 'handoff.md');
+  fs.writeFileSync(file, 'notes');
+  const next = json(...args);
+  assert.equal(next.previous_runtime, 'worker');
+  assert.equal(next.switch_mode, 'summary');
+  assert.equal(next.agent, 'observer');
+  assert.equal(next.runtime_agent, 'observer');
+  assert.equal(next.status, 'waiting');
+  assert.equal(next.last_error, '');
+  assert.equal(next.handoff_path, file);
+  assert.equal(next.pending_handoff, true);
+  for (const agent of ['worker', 'observer']) {
+    assert.deepEqual(store.readListenerState(agent).thread_sessions, { other: {} });
+  }
+  await assert.rejects(pushTurn(store, next, () => { throw new Error('x'.repeat(220)); }));
+  assert.equal(store.readClones()[0].last_error.length, 200);
+  assert.equal(store.readClones()[0].pending_handoff, true);
+  await pushTurn(store, next, ({ prompt }) => {
+    assert.match(prompt, /^\[CLONE_CTX\].*\n\[HANDOFF_CTX\]/);
+    assert.equal(prompt.split('\n')[1], '[HANDOFF_CTX] Read ' + file + ' first to resume handoff context.');
+    return success();
+  });
+  assert.equal(store.readClones()[0].pending_handoff, false);
+  await pushTurn(store, next, ({ prompt }) => {
+    assert.doesNotMatch(prompt, /HANDOFF_CTX/);
+    return success();
+  });
+  assert.equal(json(...args, '--handoff', 'notes.md').handoff_path, path.resolve('notes.md'));
+  const fresh = json(...args, '--mode', 'fresh', '--handoff', file);
+  assert.equal(fresh.handoff_path, '');
+  assert.equal(fresh.pending_handoff, false);
+  await store.archiveClone(c.clone_id);
+  assert.match(run(...args).stderr, /clone_archived/);
 });

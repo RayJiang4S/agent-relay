@@ -1,3 +1,4 @@
+import { expandPath } from './config.mjs';
 import { normalizeBindings, normalizeClone } from './clones.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -428,6 +429,7 @@ export class RelayStateStore {
         cur.bindings = normalizeBindings(parsed.bindings);
       }
       const result = await mutator(cur);
+      if (result === null) return null;
       const archived = cur.bindings.filter(c => c.status === 'archived');
       if (archived.length > 200) {
         const expired = new Set(archived.sort((a, b) => b.updated_at - a.updated_at).slice(200));
@@ -480,6 +482,60 @@ export class RelayStateStore {
       if (old) bindings[bindings.indexOf(old)] = next;
       else bindings.push(next);
       return next;
+    });
+  }
+
+  async transitionCloneStatus({ cloneId = '', threadId = '', runtimeAgent = '' }, mutatorFn) {
+    const matches = c => c.status !== 'archived' && (!runtimeAgent || runtimeAgent === c.runtime_agent) &&
+      (cloneId ? c.clone_id === cloneId : threadId && (c.thread_id === threadId || c.channel_id === threadId));
+    if (!this.readClones().some(matches)) return null;
+    return this._updateDynamicBindings(({ bindings }) => {
+      const index = bindings.findIndex(matches);
+      if (index < 0) return null;
+      const cur = bindings[index];
+      const patch = mutatorFn(cur);
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return null;
+      const next = normalizeClone({ ...cur, ...patch, updated_at: Date.now() });
+      bindings[index] = next;
+      return next;
+    });
+  }
+
+  queueClone(threadId, runtimeAgent) {
+    return this.transitionCloneStatus({ threadId, runtimeAgent }, cur =>
+      cur.status === 'running' || cur.status === 'queued' ? null : { status: 'queued' });
+  }
+
+  async switchCloneRuntime(cloneId, { toRuntime, mode = 'summary', handoffPath = '' }) {
+    if (!['summary', 'fresh'].includes(mode)) throw new Error('invalid_switch_mode:' + mode);
+    if (!toRuntime?.trim()) throw new Error('missing_runtime_agent');
+    return this._updateDynamicBindings(({ bindings }) => {
+      const old = bindings.find(c => c.clone_id === cloneId);
+      if (!old) throw new Error('unknown_clone:' + cloneId);
+      if (old.status === 'archived') throw new Error('clone_archived:' + cloneId);
+      if (old.status === 'running') throw new Error('clone_busy:' + cloneId);
+      if (bindings.some(c => c !== old && c.status !== 'archived' &&
+          c.agent === toRuntime && c.thread_id === old.thread_id)) {
+        throw new Error('clone_binding_conflict:' + cloneId);
+      }
+      let handoff = '';
+      if (mode === 'summary') {
+        if (handoffPath.trim()) handoff = path.resolve(expandPath(handoffPath.trim()));
+        else if (old.cwd) {
+          const candidate = path.resolve(expandPath(old.cwd), 'handoff.md');
+          if (fs.existsSync(candidate)) handoff = candidate;
+        }
+      }
+      const next = {
+        ...old, runtime_agent: toRuntime, agent: toRuntime,
+        handoff_path: handoff, pending_handoff: Boolean(handoff),
+        last_error: '', status: old.status === 'failed' ? 'waiting' : old.status,
+        updated_at: Date.now(),
+      };
+      this._pruneClone(old);
+      this._pruneClone(next);
+      bindings[bindings.indexOf(old)] = next;
+      return { ...next, previous_runtime: old.runtime_agent, switch_mode: mode };
     });
   }
 

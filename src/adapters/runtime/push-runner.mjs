@@ -642,6 +642,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
   }
 
   async deliver(agentId, agentCfg, envelope, store, opts = {}) {
+    await store.queueClone?.(envelope.thread_id, agentId);
     store.enqueue(agentId, envelope);
     if (typeof opts.onReply === 'function') {
       this._onReplyByAgent.set(agentId, opts.onReply);
@@ -799,21 +800,34 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
       let workerPid;
       const lastThreadId = latestThreadId(items);
       const lastItem = items.at(-1);
-      const clone = store.findCloneByThread?.(lastThreadId, { runtimeAgent: agentId });
-      const inboundHop = items.reduce((max, it) => Number.isFinite(it.hop) ? Math.max(max, it.hop) : max, 0);
-      const inboundMaxHops = items.findLast(it => it.max_hops)?.max_hops || 3;
-      const header = clone ? `[CLONE_CTX] self=${clone.clone_id} owner=${clone.owner || '-'} hop=${inboundHop}/${inboundMaxHops}\n` : '';
-      const batchText = header + formatInboundBatch(items);
-      const sysPrefix = buildSystemPromptPrefix(agentCfg);
-      const autoReplyPrefix = agentCfg?.runtime_options?.auto_reply === true ? AUTO_REPLY_DIRECTIVE : '';
-      const prompt = [sysPrefix, autoReplyPrefix, batchText].filter(Boolean).join('\n\n');
       const startedAt = Date.now();
-      const prev = store.readListenerState(agentId) || {};
+      const clone = await store.transitionCloneStatus?.({ threadId: lastThreadId, runtimeAgent: agentId },
+        () => ({ status: 'running', last_run_at: startedAt, last_error: '' }));
+      const handoffInjected = Boolean(clone?.pending_handoff && clone.handoff_path);
+      const finishClone = async (ok, error) => {
+        if (!clone) return;
+        await store.transitionCloneStatus({ cloneId: clone.clone_id, runtimeAgent: agentId }, cur => {
+          if (!ok) return cur.status === 'done' ? null : { status: 'failed', last_error: error.slice(0, 200) };
+          const patch = { last_error: '' };
+          if (cur.status === 'running' || cur.status === 'queued') patch.status = 'waiting';
+          if (handoffInjected && cur.handoff_path === clone.handoff_path) patch.pending_handoff = false;
+          return patch;
+        });
+      };
       const effectiveOnError = typeof onError === 'function' ? onError : this._onErrorByAgent.get(agentId);
       let spec = null;
       let recordedResult = false;
 
       try {
+        const inboundHop = items.reduce((max, it) => Number.isFinite(it.hop) ? Math.max(max, it.hop) : max, 0);
+        const inboundMaxHops = items.findLast(it => it.max_hops)?.max_hops || 3;
+        let header = clone ? `[CLONE_CTX] self=${clone.clone_id} owner=${clone.owner || '-'} hop=${inboundHop}/${inboundMaxHops}\n` : '';
+        if (handoffInjected) header += `[HANDOFF_CTX] Read ${clone.handoff_path} first to resume handoff context.\n`;
+        const batchText = header + formatInboundBatch(items);
+        const sysPrefix = buildSystemPromptPrefix(agentCfg);
+        const autoReplyPrefix = agentCfg?.runtime_options?.auto_reply === true ? AUTO_REPLY_DIRECTIVE : '';
+        const prompt = [sysPrefix, autoReplyPrefix, batchText].filter(Boolean).join('\n\n');
+        const prev = store.readListenerState(agentId) || {};
         spec = await this.buildCommand({ agentId, agentCfg, prompt, items, store, prevState: prev });
         spec.env = {
           ...spec.env,
@@ -881,6 +895,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
           return state;
         });
         recordedResult = true;
+        await finishClone(ok, errMsg);
 
         if (ok) {
           store.recordMetric?.('push_ok', 1, { agent: agentId });
@@ -951,6 +966,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
           const finishedAt = Date.now();
           const durationMs = finishedAt - startedAt;
           const errMsg = String(err?.message || err).slice(0, 200);
+          await finishClone(false, errMsg);
           store.updateListenerState(agentId, cur => ({
             ...cur,
             mode: 'push',

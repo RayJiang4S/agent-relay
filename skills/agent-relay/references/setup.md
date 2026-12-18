@@ -133,11 +133,22 @@ Register both the owner and runtime agent first. Use thread session mode on shar
 ```sh
 agent-relay clones register --owner coordinator --runtime-agent worker --name "Review" --deny-peer-to domain:work
 agent-relay clones resolve review --from coordinator
-agent-relay clones update --id coordinator/review --cwd /path/to/project --status running
+agent-relay clones update --id coordinator/review --cwd /path/to/project
 agent-relay send --from coordinator/review --to other/check --kind request --body "Check the change"
+agent-relay clones switch --id coordinator/review --to-runtime alternate --mode summary
 agent-relay clones archive --id coordinator/review
 agent-relay clones list --all --json
 ```
+
+Configure `alternate` before switching. Wait for queued work to drain. A switch rejects running or archived clones and conflicting target threads. It preserves the address and clears cached thread sessions on both agents. A failed clone returns to waiting.
+
+```sh
+agent-relay clones switch --id <clone_id> --to-runtime <agent> [--mode summary|fresh] [--handoff <path>] [--json] [--config <path>]
+```
+
+Default `summary` uses an explicit path or looks for `handoff.md` in the clone's working directory. Prepare the file yourself and ensure the target can read it. Without either file reference, the worker starts without a hint. With a reference, `[HANDOFF_CTX]` follows `[CLONE_CTX]` until the first successful turn. Use `fresh` to ignore both sources. For a single consultation use `send --ephemeral`.
+
+Push workers set `queued`, `running`, then `waiting` or `failed`. Use `clones update --id <clone_id> --status <st>` for any of these states, `done` or `archived`. Inspect `last_run_at`, `last_error`, `handoff_path` and `pending_handoff` with `clones list --all --json`.
 
 Omitting `--slug` generates one from the name and adds a numeric suffix on collision. A bare target first matches a static agent, then a sibling under the caller's owner. Without owner context only a globally unique slug resolves. Use the full ID to disambiguate. In a push subprocess, omit `--from` to use the injected actor. Requests and notifications advance the hop count even with `--hop 0`. Leave the inbound reply to the daemon.
 

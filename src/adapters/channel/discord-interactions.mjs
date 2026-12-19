@@ -206,34 +206,38 @@ function serializeSwitchDraft(draft) {
 function computeSwitchConfigVersion(cfg, clone, userId, isOwner) {
   const targets = listSwitchableAgents(cfg, clone, userId, { isOwner });
   const cloneDomain = String(clone?.trust_domain || cfg?.agents?.[clone?.owner]?.trust_domain || '').trim() || 'default';
+  const snapshot = (id) => {
+    const a = cfg?.agents?.[id] || {};
+    const o = a.runtime_options || {};
+    return {
+      id,
+      runtime: a.runtime || '',
+      switchable: a.switchable ?? null,
+      allowed_owners: a.allowed_owners ?? null,
+      allowed_roles: a.allowed_roles ?? null,
+      allow_peer_to: a.allow_peer_to ?? null,
+      sandbox: o.sandbox ?? null,
+      extra_args: o.extra_args ?? null,
+      cwd: o.cwd ?? o.cd ?? a.cwd ?? '',
+      allowed_cwds: o.allowed_cwds ?? a.allowed_cwds ?? null,
+      add_dirs: o.add_dirs ?? null,
+      trust_domain: a.trust_domain || '',
+      deny_peer_to: Array.isArray(a.deny_peer_to) ? a.deny_peer_to : [],
+      model: o.model || '',
+      effort: o.reasoning_effort ?? o.effort ?? '',
+      allowed_models: o.allowed_models ?? null,
+      orchestrator_planner: o.orchestrator_planner ?? '',
+      allowed_efforts: o.allowed_efforts ?? null,
+      supported_efforts: o.supported_efforts ?? null,
+      model_efforts: o.model_efforts ?? null,
+      high_cost_models: o.high_cost_models ?? null,
+    };
+  };
   const payload = {
     cloneDomain,
-    targets: targets.map((id) => {
-      const a = cfg?.agents?.[id] || {};
-      const o = a.runtime_options || {};
-      return {
-        id,
-        runtime: a.runtime || '',
-        switchable: a.switchable ?? null,
-        allowed_owners: a.allowed_owners ?? null,
-        allowed_roles: a.allowed_roles ?? null,
-        allow_peer_to: a.allow_peer_to ?? null,
-        sandbox: o.sandbox ?? null,
-        cwd: o.cwd ?? a.cwd ?? '',
-        allowed_cwds: o.allowed_cwds ?? null,
-        add_dirs: o.add_dirs ?? null,
-        trust_domain: a.trust_domain || '',
-        deny_peer_to: Array.isArray(a.deny_peer_to) ? a.deny_peer_to : [],
-        model: o.model || '',
-        effort: o.reasoning_effort ?? o.effort ?? '',
-        allowed_models: o.allowed_models ?? null,
-        orchestrator_planner: o.orchestrator_planner ?? '',
-        allowed_efforts: o.allowed_efforts ?? null,
-        supported_efforts: o.supported_efforts ?? null,
-        model_efforts: o.model_efforts ?? null,
-        high_cost_models: o.high_cost_models ?? null,
-      };
-    }),
+    owner: snapshot(clone?.owner),
+    current: snapshot(clone?.runtime_agent),
+    targets: targets.map(snapshot),
   };
   return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 12);
 }

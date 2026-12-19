@@ -27,7 +27,7 @@ export function coordinatorConfig() {
       { agent: 'shared-codex', channel_id: 'push-main' },
     ] } },
     agents: {
-      'coord-repo': pool('codex-exec', 'workspace-write', 'gpt-test', true),
+      'coord-repo': pool('codex-exec', 'danger-full-access', 'gpt-test', true),
       'agy-coord-repo': pool('agy-cli', true, 'gemini-test', true),
       'grok-coord-repo': pool('grok-cli', 'enabled', 'grok-test', true),
       queue: { runtime: 'wait-queue', trust_domain: 'personal' },

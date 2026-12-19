@@ -846,7 +846,7 @@ function switchFixture(t) {
   const invoke = async (name = 'switch', value, channel_id = 'task', user = 'admin', active = binding) => {
     const calls = [];
     const component = name !== 'switch';
-    await handleDiscordInteraction({
+    const result = await handleDiscordInteraction({
       initConfig, store, botBindings: [active], switchDrafts: new Map(), getCatalogFn: async () => catalog,
       interaction: {
         id: 'ix', application_id: 'app', token: 'tok', user: { id: user }, channel_id,
@@ -854,7 +854,7 @@ function switchFixture(t) {
       },
       rest: async (method, route, token, body) => { calls.push(body); return { ok: true }; },
     });
-    return calls.at(-1).data || calls.at(-1);
+    return { ...(calls.at(-1).data || calls.at(-1)), authorized: result.authorized };
   };
   return { store, stateDir, invoke, initConfig, catalog, binding };
 }
@@ -1546,6 +1546,64 @@ test('/switch isolates coordinator main and threads and permits returning to the
   delete cfg.agents['coord-repo'].allowed_owners;
   for (const owner of ['queue', 'shared-codex']) {
     for (const id of shared) check(owner, id, 'thread', shared);
+  }
+});
+
+test('only the owner can return from a sandboxed helper, with all other restrictions intact', () => {
+  for (const helper of ['agy-coord-repo', 'grok-coord-repo']) {
+    const cfg = coordinatorConfig();
+    const clone = { owner: 'coord-repo', runtime_agent: helper, cwd: '/tmp/threads/task' };
+    const owner = cfg.agents[clone.owner];
+    cfg.agents.third = structuredClone(owner);
+    cfg.agents.other = { ...cfg.agents[helper], allowed_owners: ['other'] };
+    const options = () => listSwitchableAgents(cfg, clone, 'admin', { isOwner: true });
+    assert.ok(options().includes(clone.owner));
+    assert.ok(!options().includes('third'));
+    assert.ok(!options().includes('other'));
+    for (const role of ['partner', undefined, ' Owner ']) {
+      cfg.users = { reader: { role, allowed_agents: ['*'] } };
+      const ids = listSwitchableAgents(cfg, clone, 'reader', { isOwner: false });
+      if (role === ' Owner ') assert.deepEqual(ids, [helper, helper.startsWith('agy') ? 'grok-coord-repo' : 'agy-coord-repo']);
+      else assert.deepEqual(ids, []);
+    }
+    owner.runtime_options.extra_args = ['--dangerously-skip-permissions'];
+    assert.ok(!options().includes(clone.owner));
+    delete owner.runtime_options.extra_args;
+    cfg.agents[helper].deny_peer_to = ['blocked'];
+    assert.ok(!options().includes(clone.owner));
+  }
+});
+
+test('Discord rejects partners and expires drafts on coordinator, helper or target changes', async t => {
+  const { initConfig, store, invoke, binding } = switchFixture(t);
+  const owner = 'coord-repo';
+  const runtime_agent = 'agy-coord-repo';
+  await store.upsertClone({ ...task, clone_id: owner + '/a', owner, runtime_agent, trust_domain: 'personal' });
+  initConfig.users.reader.role = 'partner';
+  const cfg = coordinatorConfig();
+  initConfig.agents = cfg.agents;
+  Object.assign(binding, cfg.channels.discord.bindings[0]);
+  const denied = await invoke('switch', null, 'task', 'reader');
+  assert.equal(denied.authorized, false);
+
+  // Keep the owner outside the menu so its snapshot alone can invalidate the draft.
+  const coord = cfg.agents[owner];
+  coord.switchable = false;
+  const helper = cfg.agents[runtime_agent].runtime_options;
+  const target = cfg.agents['grok-coord-repo'].runtime_options;
+  for (const [change, options, key, before, after] of [
+    ['owner sandbox', coord.runtime_options, 'sandbox', 'workspace-write', 'danger-full-access'],
+    ['owner runtime', coord, 'runtime', 'wait-queue', 'codex-exec'],
+    ['current sandbox', helper, 'sandbox', 'workspace-write', 'danger-full-access'],
+    ['target sandbox', target, 'sandbox', 'workspace-write', 'danger-full-access'],
+    ['target arguments', target, 'extra_args', [], ['--verbose']],
+  ]) {
+    options[key] = before;
+    const menu = control(await invoke('switch'), 'eng');
+    options[key] = after;
+    const stale = await invoke(menu.custom_id, 'grok-coord-repo');
+    assert.match(stale.content, /配置已在重载后变更/, change);
+    assert.equal(stale.components[0].components[0].custom_id, 'relay:switch:reopen');
   }
 });
 

@@ -603,10 +603,19 @@ test('thread choices isolate scoped helpers from shared personal engines', () =>
       const route = resolveThreadEngineSelection({ ...ctx, explicitEngine });
       assert.equal(route.ok, Boolean(choices[i]), ownerId + '/' + explicitEngine);
       assert.equal(route.runtime_agent, choices[i]);
+      if (ownerId === 'coord-repo' && route.ok) {
+        const opts = config.agents[route.runtime_agent].runtime_options;
+        assert.equal(opts.sandbox, ['danger-full-access', 'danger-full-access', true, 'enabled'][i]);
+        assert.ok(!opts.extra_args?.includes('--dangerously-bypass-approvals-and-sandbox'));
+        assert.ok(!opts.extra_args?.includes('--dangerously-bypass-hook-trust'));
+      }
     }
     assert.deepEqual(listAuthorizedThreadCandidates(ctx).map(c => c.runtime_agent).sort(), [...expected].sort());
   }
   const ctx = { config, ownerId: 'coord-repo', explicitEngine: 'coord-repo' };
+  for (const explicitEngine of shared) {
+    assert.equal(resolveThreadEngineSelection({ ...ctx, explicitEngine }).ok, false);
+  }
   config.agents['coord-repo'].allowed_owners = ['other'];
   assert.equal(resolveThreadEngineSelection(ctx).reason, 'owner_restricted');
   config.agents['coord-repo'].allowed_owners = ['*'];

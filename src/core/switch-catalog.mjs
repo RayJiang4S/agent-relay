@@ -61,7 +61,7 @@ export function withinRoots(dir, roots) {
   });
 }
 
-function inheritsPrivileges(source, candidate, childRoots) {
+function inheritsPrivileges(source, candidate, childRoots, { skipSandboxFloor = false } = {}) {
   const so = source.runtime_options || {};
   const co = candidate.runtime_options || {};
   for (const key of ['system_prompt', 'system_prompt_file']) {
@@ -72,10 +72,12 @@ function inheritsPrivileges(source, candidate, childRoots) {
       !candidate.allow_peer_to.length || !candidate.allow_peer_to.every(rule => peers.includes(rule)))) return false;
   if (source.deny_peer_to?.some(rule => !candidate.deny_peer_to?.includes(rule))) return false;
 
-  const sourceLevel = sandboxLevel(so.sandbox);
-  const candidateLevel = sandboxLevel(co.sandbox);
-  if (sourceLevel !== null ? candidateLevel === null || candidateLevel < sourceLevel :
-      so.sandbox && so.sandbox !== co.sandbox) return false;
+  if (!skipSandboxFloor) {
+    const sourceLevel = sandboxLevel(so.sandbox);
+    const candidateLevel = sandboxLevel(co.sandbox);
+    if (sourceLevel !== null ? candidateLevel === null || candidateLevel < sourceLevel :
+        so.sandbox && so.sandbox !== co.sandbox) return false;
+  }
   if (co.extra_args?.includes('--dangerously-skip-permissions') &&
       !so.extra_args?.includes('--dangerously-skip-permissions')) return false;
 
@@ -106,6 +108,10 @@ export function listSwitchableAgents(cfg, clone, userId, { isOwner = false } = {
     ((clone?.channel_id && String(b.channel_id) === String(clone.channel_id)) || b.agent === clone?.owner));
   const roleLimits = [...sources.map(s => s.allowed_roles), ownerBinding?.allowed_roles]
     .filter(roles => Array.isArray(roles) && roles.length && !roles.includes('*'));
+  if (!isOwner && roleLimits.length) {
+    const callerRole = String(user?.role || '').trim().toLowerCase();
+    if (!callerRole || roleLimits.some(roles => !roles.map(r => String(r).toLowerCase()).includes(callerRole))) return [];
+  }
   const promptLocked = sources.some(s => s.runtime_options?.system_prompt || s.runtime_options?.system_prompt_file);
 
   const isTargetPermitted = (id, agentCfg) => {
@@ -141,7 +147,10 @@ export function listSwitchableAgents(cfg, clone, userId, { isOwner = false } = {
     }
     const childRoots = rootsOfAgent(agentCfg);
     if (clone?.cwd && childRoots.length && !withinRoots(clone.cwd, childRoots)) return false;
-    return sources.every(source => inheritsPrivileges(source, agentCfg, childRoots));
+    const returningToOwner = Boolean(isOwner && clone?.owner && id === clone.owner && agentCfg.switchable !== false);
+    return sources.every(source => inheritsPrivileges(source, agentCfg, childRoots, {
+      skipSandboxFloor: returningToOwner && source !== ownerCfg,
+    }));
   };
 
   const eligible = Object.keys(agents).filter((id) => isTargetPermitted(id, agents[id])).sort();

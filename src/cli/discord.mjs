@@ -19,7 +19,7 @@ export async function cmdDiscord(positionals, flags) {
   if (action === 'send') return cmdReply({ ...flags, channel: 'discord' });
   if (!action) {
     console.error(
-      'discord requires an action: send, guilds, channels, create-channel, grant-channel, create-thread, archive-thread, or sync-commands'
+      'discord requires an action: send, guilds, channels, create-channel, grant-channel, create-thread, prompt-create-thread, archive-thread, or sync-commands'
     );
     return 2;
   }
@@ -168,6 +168,56 @@ export async function cmdDiscord(positionals, flags) {
     return 0;
   }
 
+  if (action === 'prompt-create-thread') {
+    const name = flags.name || rest[0] || '';
+    if (!name) {
+      console.error('discord prompt-create-thread requires --name <thread_title>');
+      return 2;
+    }
+    let rayThread = null;
+    if (flags['ray-thread-stdin']) {
+      const fs = await import('node:fs');
+      const rawStdin = fs.readFileSync(0, 'utf8').trim();
+      if (!rawStdin) {
+        console.error('--ray-thread-stdin requires non-empty JSON on stdin');
+        return 2;
+      }
+      try {
+        rayThread = JSON.parse(rawStdin);
+      } catch {
+        console.error('--ray-thread-stdin must be valid JSON');
+        return 2;
+      }
+    }
+    const res = await adapter.promptCreateThread({
+      ...common,
+      store,
+      channelId: flags['channel-id'] || '',
+      name,
+      engine: flags.engine || flags.bind || '',
+      model: flags.model || '',
+      effort: flags.effort || '',
+      orchestratorPlanner: flags['orchestrator-planner'] || '',
+      slug: flags.slug || '',
+      owner: flags.owner || '',
+      cwd: flags.cwd || '',
+      trustDomain: flags['trust-domain'] || '',
+      isPrivate: Boolean(flags.private),
+      autoArchiveMinutes: flags['auto-archive-minutes'] !== undefined ? Number(flags['auto-archive-minutes']) : 10080,
+      starter: flags.starter || '',
+      reason: flags.reason || '',
+      rayThread,
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return 0;
+    }
+    console.log(
+      `prompted_create_thread draft_id=${res.draft_id} parent=${res.parent_channel_id} message_id=${res.message_id || ''} candidates=${res.candidates.length}`
+    );
+    return 0;
+  }
+
   if (action === 'archive-thread') {
     const threadId = flags['thread-id'] || flags['channel-id'] || rest[0] || '';
     if (!threadId) {
@@ -214,7 +264,7 @@ export async function cmdDiscord(positionals, flags) {
   }
 
   console.error(
-    `unknown discord action: ${action} (expected send, guilds, channels, create-channel, grant-channel, create-thread, archive-thread, or sync-commands)`
+    `unknown discord action: ${action} (expected send, guilds, channels, create-channel, grant-channel, create-thread, prompt-create-thread, archive-thread, or sync-commands)`
   );
   return 2;
 }

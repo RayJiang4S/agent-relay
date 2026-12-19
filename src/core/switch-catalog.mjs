@@ -49,17 +49,33 @@ export function listSwitchableAgents(cfg, clone, userId, { isOwner = false } = {
     ? user.allowed_agents
     : isOwner ? ['*'] : [];
 
+  const currentAgent = agents?.[clone?.runtime_agent];
+  const currentDomain = String(currentAgent?.trust_domain || '').trim();
+  const currentPrompt = String(currentAgent?.runtime_options?.system_prompt || '');
+  const currentPromptFile = String(currentAgent?.runtime_options?.system_prompt_file || '');
+
   const isTargetPermitted = (id, agentCfg) => {
     if (!isPushRuntime(agentCfg)) return false;
     if (!userAllowed.includes('*') && !userAllowed.includes(id)) return false;
     if (id === clone?.runtime_agent) return true;
     if (agentCfg?.switchable === false) return false;
+    const opts = agentCfg?.runtime_options || {};
+    if (currentPrompt || currentPromptFile) {
+      if (String(opts.system_prompt || '') !== currentPrompt ||
+          String(opts.system_prompt_file || '') !== currentPromptFile) {
+        return false;
+      }
+    }
     if (agentCfg?.switchable !== true) {
       if (staticBound.has(id)) return false;
-      const opts = agentCfg?.runtime_options || {};
-      if (opts.system_prompt || opts.system_prompt_file) return false;
+      if (!currentPrompt && !currentPromptFile && (opts.system_prompt || opts.system_prompt_file)) return false;
     }
     const targetDomain = String(agentCfg?.trust_domain || '').trim();
+    if (currentDomain) {
+      if (targetDomain !== currentDomain) return false;
+    } else if (targetDomain && targetDomain !== 'default' && agentCfg?.switchable !== true) {
+      return false;
+    }
     if (targetDomain && targetDomain !== cloneDomain) return false;
     const denyTo = Array.isArray(agentCfg?.deny_peer_to) ? agentCfg.deny_peer_to : [];
     if (denyTo.includes(`domain:${cloneDomain}`) || denyTo.includes(clone?.owner) || denyTo.includes(clone?.clone_id)) {

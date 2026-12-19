@@ -1,5 +1,6 @@
 import { resolveThreadEngineSelection } from '../../core/thread-preselect.mjs';
 import { resolveSecret } from '../../core/secrets.mjs';
+import { detectEmbeddedEffort, isAgyOrchestratorModel } from '../../core/switch-catalog.mjs';
 
 export function threadOverrides(route) {
   return {
@@ -11,21 +12,83 @@ export function threadOverrides(route) {
 }
 
 // Called only after the parent binding has authorized the sender.
-export function claimInheritedThreadRoute({ store, config, ownerId, parentBinding, threadId, firstMessageText, explicitEngine }) {
+export function claimInheritedThreadRoute({
+  store, config, ownerId, parentBinding, threadId, firstMessageText, explicitEngine, allowHighCost = false,
+}) {
   const ctx = { config, ownerId, parentBinding };
   const route = store.claimThreadRoute(threadId, () => ({
-    ownerId, ...resolveThreadEngineSelection({ ...ctx, firstMessageText, explicitEngine }),
+    ownerId,
+    ...(allowHighCost ? { allow_high_cost: true } : {}),
+    ...resolveThreadEngineSelection({ ...ctx, firstMessageText, explicitEngine, allowHighCost }),
   }));
   if (!route.ok) return route;
   // Revalidate the locked target against live policy, without parsing a later message.
   const current = resolveThreadEngineSelection({ ...ctx, explicitEngine: route.runtime_agent,
-    explicitModel: route.model, explicitEffort: route.effort, requestedCwd: route.cwd });
+    explicitModel: route.model, explicitEffort: route.effort, requestedCwd: route.cwd,
+    allowHighCost: Boolean(route.allow_high_cost) });
   if (!current.ok) return current;
   if (route.ownerId !== ownerId || ['runtime_agent', 'engine_family', 'trust_domain', 'cwd', 'model', 'effort', 'orchestrator_planner']
     .some(key => route[key] !== current[key])) {
     return { ok: false, action: 'pause', reason: 'locked_route_changed' };
   }
   return route;
+}
+
+export async function materializeManualThreadClone({
+  store,
+  config = {},
+  ownerId,
+  parentBinding = null,
+  threadId,
+  parentChannelId = '',
+  threadName = '',
+  route = null,
+} = {}) {
+  const tid = String(threadId || '').replace(/^discord:thread:/, '').trim();
+  if (!tid || !store || !route?.runtime_agent) return null;
+  const existing = store.findCloneByThread?.(tid);
+  if (existing) return existing;
+  const effectiveOwner = String(ownerId || parentBinding?.agent || '').trim();
+  const cleanTitle = String(threadName || '').trim() || `manual-${tid.slice(-6)}`;
+  const effectiveTokenRef = parentBinding?.bot_token_ref || config?.channels?.discord?.bot_token_ref || '';
+  const model = String(route.model || '').trim();
+  const effort = route.effort && !detectEmbeddedEffort(model) && !isAgyOrchestratorModel(model)
+    ? String(route.effort).trim() : '';
+  return store.upsertDynamicBinding({
+    owner: effectiveOwner,
+    parent_agent: effectiveOwner,
+    parent_channel_id: String(parentChannelId || parentBinding?.channel_id || '').trim(),
+    channel_id: tid,
+    thread_id: `discord:thread:${tid}`,
+    agent: route.runtime_agent,
+    runtime_agent: route.runtime_agent,
+    thread_name: cleanTitle,
+    name: cleanTitle,
+    label: `discord:#${effectiveOwner}/${cleanTitle}`,
+    cwd: String(route.cwd || '').trim(),
+    trust_domain: String(route.trust_domain || '').trim(),
+    model,
+    reasoning_effort: effort,
+    orchestrator_planner: String(route.orchestrator_planner || '').trim(),
+    bot_token_ref: effectiveTokenRef,
+    source: 'manual_thread',
+    ...(Array.isArray(parentBinding?.allowed_roles) ? { allowed_roles: parentBinding.allowed_roles } : {}),
+    ...(parentBinding?.require_mention !== undefined ? { require_mention: Boolean(parentBinding.require_mention) } : {}),
+    ...(Array.isArray(parentBinding?.bypass_mention_for_users)
+      ? { bypass_mention_for_users: parentBinding.bypass_mention_for_users }
+      : {}),
+    ...(Array.isArray(parentBinding?.bypass_mention_for_roles)
+      ? { bypass_mention_for_roles: parentBinding.bypass_mention_for_roles }
+      : {}),
+    ...(parentBinding?.allow_voice_without_mention !== undefined
+      ? { allow_voice_without_mention: Boolean(parentBinding.allow_voice_without_mention) }
+      : {}),
+    ...(parentBinding?.ping_on_reply !== undefined ? { ping_on_reply: parentBinding.ping_on_reply } : {}),
+    ...(Array.isArray(parentBinding?.default_mention_users)
+      ? { default_mention_users: parentBinding.default_mention_users }
+      : {}),
+    created_at: Date.now(),
+  });
 }
 
 export async function cleanupThreadState({ store, threadId, reason = 'thread_closed' } = {}) {

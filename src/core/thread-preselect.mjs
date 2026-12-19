@@ -163,13 +163,32 @@ export function resolveThreadEngineSelection({
   if (!explicitEngine && !directive.matched && family !== resolveOwnerEngineFamily(parentCfg)) {
     return pause('no_matching_headless_runtime');
   }
+  const isUnscopedLegacyPool = id => {
+    const cfg = agents[id];
+    const opts = options(cfg);
+    return Boolean(cfg) && ['agy-cli', 'codex-exec', 'grok-cli'].includes(cfg.runtime) &&
+      !String(cfg.trust_domain || '').trim() && !staticBound.has(id) &&
+      !opts.system_prompt && !opts.system_prompt_file;
+  };
+  let mappedFrom = '';
+  let matchExactId = byId;
+  if (byId && String(parentCfg.trust_domain || '').trim() && isUnscopedLegacyPool(request)) {
+    const directCheck = checkLeastPrivilegeInheritance({ parentId: ownerId, parentCfg, parentBinding,
+      candidateId: request, candidateCfg: agents[request], requestedCwd });
+    if (!directCheck.ok) {
+      // Unscoped legacy pool cannot cross into a domain-scoped owner directly: map within the same engine family only.
+      matchExactId = false;
+      mappedFrom = request;
+    }
+  }
   let failure;
   for (const id of new Set([ownerId, ...Object.keys(agents)])) {
     if (forbidden(id)) continue;
     const cfg = agents[id], opts = options(cfg);
     if (!['agy-cli', 'codex-exec', 'grok-cli'].includes(cfg.runtime) || cfg.enabled === false ||
-        (byId && id !== request) || resolveOwnerEngineFamily(cfg) !== family ||
-        (!byId && family === 'agy' && isClaudePoolAgent(cfg))) continue;
+        (matchExactId && id !== request) || resolveOwnerEngineFamily(cfg) !== family ||
+        (!byId && family === 'agy' && isClaudePoolAgent(cfg)) ||
+        (mappedFrom && !String(cfg.trust_domain || '').trim())) continue;
     const cwd = requestedCwd || parentBinding?.cwd || options(parentCfg).cwd || options(parentCfg).cd || parentCfg.cwd || opts.cwd || opts.cd || cfg.cwd || '';
     const guard = checkLeastPrivilegeInheritance({ parentId: ownerId, parentCfg, parentBinding,
       candidateId: id, candidateCfg: cfg, requestedCwd: cwd });
@@ -199,11 +218,48 @@ export function resolveThreadEngineSelection({
     const warning = confirm.requiresConfirm ? confirm.reason : '';
     const route = { ...(isAgyOrchestratorModel(model) && opts.orchestrator_planner &&
       { orchestrator_planner: opts.orchestrator_planner }), runtime_agent: id, engine_family: family, model, effort, cwd,
-      trust_domain: cfg.trust_domain || '', directive_matched: directive.matched };
-    if (warning && !allowHighCost) return { ...route, ok: false, action: 'confirm_high_cost', warning };
+      trust_domain: cfg.trust_domain || '', directive_matched: directive.matched,
+      ...(mappedFrom ? { mapped_from: mappedFrom } : {}) };
+    if (warning && !allowHighCost) {
+      return { ...route, ok: false, action: 'confirm_high_cost', warning, is_high_cost: Boolean(confirm.isHighCost) };
+    }
     return { ...route, ok: true, action: 'selected', warning: '' };
   }
   return failure || pause('no_matching_headless_runtime');
+}
+
+export function listAuthorizedThreadCandidates({
+  config, store, ownerId, parentBinding = null, requestedCwd = '',
+} = {}) {
+  const candidates = [];
+  const seenAgents = new Set();
+  const specs = [
+    { choice: 'default', explicitEngine: '' },
+    { choice: 'agy', explicitEngine: 'agy' },
+    { choice: 'codex', explicitEngine: 'codex' },
+    { choice: 'grok', explicitEngine: 'grok' },
+    { choice: 'claude', explicitEngine: 'claude' },
+  ];
+  for (const spec of specs) {
+    const res = resolveThreadEngineSelection({
+      config, store, ownerId, parentBinding, requestedCwd,
+      explicitEngine: spec.explicitEngine, allowHighCost: false,
+    });
+    if (!res.ok || seenAgents.has(res.runtime_agent)) continue;
+    seenAgents.add(res.runtime_agent);
+    const cfg = config?.agents?.[res.runtime_agent] || {};
+    candidates.push({
+      choice: spec.choice,
+      runtime_agent: res.runtime_agent,
+      engine_family: res.engine_family,
+      model: res.model || '',
+      effort: res.effort || '',
+      label: spec.choice === 'default'
+        ? `默认（${cfg.name || res.runtime_agent}）`
+        : (cfg.name || spec.choice.toUpperCase()),
+    });
+  }
+  return candidates;
 }
 
 const pauseGuidance = {
@@ -226,7 +282,11 @@ const pauseGuidance = {
 };
 
 export function formatThreadPauseNotice(route, { ownerId = '', ownerName = '', trustDomain = '' } = {}) {
-  const label = [ownerName || ownerId, trustDomain].filter(Boolean).join(' · ');
+  const safeDomain = trustDomain === 'family_restricted' ? '' : trustDomain;
+  const label = [ownerName || ownerId, safeDomain].filter(Boolean).join(' · ');
+  if (route?.action === 'confirm_high_cost' && route?.is_high_cost === false && route?.warning) {
+    return `🧩 请确认子区编排配置${label ? '（' + label + '）' : ''}，消息未进入主会话。${route.warning}`;
+  }
   const guidance = pauseGuidance[route.reason || route.action] || '请检查父频道的引擎和权限配置。';
   return `⚠️ 子区已暂停${label ? '（' + label + '）' : ''}，消息未进入主会话。${guidance}`;
 }

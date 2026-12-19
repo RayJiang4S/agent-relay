@@ -1477,3 +1477,47 @@ test('Orchestrator distinguishes neutral confirmation from known high-cost acros
   assert.equal(getClone(store, task.clone_id).orchestrator_planner, 'gemini-4-neon-low');
   assert.equal(initConfig.agents.worker.runtime, 'agy-cli');
 });
+
+test('scoped domain pools isolate /switch lists without polluting unscoped legacy clones or prompt-locked owners', () => {
+  const cfg = {
+    users: { owner1: { role: 'Owner', allowed_agents: ['*'] } },
+    channels: {
+      discord: {
+        bindings: [
+          { agent: 'owner-p', channel_id: 'ch-p', enabled: true },
+          { agent: 'doc-spec', channel_id: 'ch-d', enabled: true },
+          { agent: 'fam-spec', channel_id: 'ch-f', enabled: true },
+        ],
+      },
+    },
+    agents: {
+      'owner-p': { runtime: 'wait-queue', trust_domain: 'personal' },
+      'codex-legacy': { runtime: 'codex-exec' },
+      'grok-legacy': { runtime: 'grok-cli' },
+      'claude-legacy': { runtime: 'agy-cli', runtime_options: { model: 'claude-sonnet-5-5-medium' } },
+      'agy-personal': { runtime: 'agy-cli', trust_domain: 'personal', deny_peer_to: ['domain:work'] },
+      'codex-personal': { runtime: 'codex-exec', trust_domain: 'personal', deny_peer_to: ['domain:work'] },
+      'grok-personal': { runtime: 'grok-cli', trust_domain: 'personal', deny_peer_to: ['domain:work'] },
+      'agy-work': { runtime: 'agy-cli', trust_domain: 'work', deny_peer_to: ['domain:personal', 'domain:family_restricted'] },
+      'codex-work': { runtime: 'codex-exec', trust_domain: 'work', deny_peer_to: ['domain:personal', 'domain:family_restricted'] },
+      'grok-work': { runtime: 'grok-cli', trust_domain: 'work', deny_peer_to: ['domain:personal', 'domain:family_restricted'] },
+      'doc-spec': { runtime: 'agy-cli', trust_domain: 'personal', runtime_options: { system_prompt_file: 'doc.md' } },
+      'fam-spec': { runtime: 'agy-cli', trust_domain: 'family_restricted', deny_peer_to: ['domain:work'], runtime_options: { system_prompt_file: 'fam.md' } },
+    },
+  };
+
+  // Unscoped legacy clone keeps only the 3 unscoped pools without seeing personal/work dedicated pools.
+  const legacyClone = { clone_id: 'owner-p/legacy-room', owner: 'owner-p', runtime_agent: 'codex-legacy', trust_domain: '' };
+  assert.deepEqual(listSwitchableAgents(cfg, legacyClone, 'owner1', { isOwner: true }), ['codex-legacy', 'claude-legacy', 'grok-legacy']);
+
+  // Scoped personal clone sees only personal pools; work clone sees only work pools.
+  const personalClone = { clone_id: 'owner-p/t1', owner: 'owner-p', runtime_agent: 'agy-personal', trust_domain: 'personal' };
+  assert.deepEqual(listSwitchableAgents(cfg, personalClone, 'owner1', { isOwner: true }), ['agy-personal', 'codex-personal', 'grok-personal']);
+
+  const workClone = { clone_id: 'owner-w/t2', owner: 'owner-w', runtime_agent: 'codex-work', trust_domain: 'work' };
+  assert.deepEqual(listSwitchableAgents(cfg, workClone, 'owner1', { isOwner: true }), ['codex-work', 'agy-work', 'grok-work']);
+
+  // Prompt-locked clones remain locked to themselves even in personal or family_restricted.
+  assert.deepEqual(listSwitchableAgents(cfg, { clone_id: 'doc-spec/t3', owner: 'doc-spec', runtime_agent: 'doc-spec', trust_domain: 'personal' }, 'owner1', { isOwner: true }), ['doc-spec']);
+  assert.deepEqual(listSwitchableAgents(cfg, { clone_id: 'fam-spec/t4', owner: 'fam-spec', runtime_agent: 'fam-spec', trust_domain: 'family_restricted' }, 'owner1', { isOwner: true }), ['fam-spec']);
+});

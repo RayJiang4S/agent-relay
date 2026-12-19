@@ -1,6 +1,7 @@
 import { checkSameEngineOverrideCompatibility, classifySwitchConfirmation, detectEmbeddedEffort,
   isAgyOrchestratorModel } from '../../core/switch-catalog.mjs';
-import { formatThreadPauseNotice, resolveThreadEngineSelection } from '../../core/thread-preselect.mjs';
+import { formatThreadPauseNotice, listAuthorizedThreadCandidates, resolveThreadEngineSelection } from '../../core/thread-preselect.mjs';
+import crypto from 'node:crypto';
 import { normalizeSlug } from '../../core/clones.mjs';
 import fs from 'node:fs';
 import { loadConfig } from '../../core/config.mjs';
@@ -13,6 +14,7 @@ import { DualTierVoiceRouter } from '../voice/router.mjs';
 import {
   findEnabledParentBinding,
   claimInheritedThreadRoute,
+  materializeManualThreadClone,
   threadOverrides,
   cleanupThreadState,
   groupBindingsByToken,
@@ -196,23 +198,56 @@ export async function handleDiscordReactionAdd({
   }, 'confirm_stop');
 }
 
-function voiceChoiceCard(config, ownerId, parentBinding, threadId) {
-  const select = explicitEngine => resolveThreadEngineSelection({ config, ownerId, parentBinding, explicitEngine });
-  const fallback = select('');
+function buildThreadPickerButtons(candidates, { route = null, customIdPrefix }) {
   const buttons = [];
   const add = (choice, label, style) => buttons.push({
-    type: 2, style, label: label.slice(0, 80), custom_id: 'relay:thread:pick:' + threadId + ':' + choice,
+    type: 2, style, label: label.slice(0, 80), custom_id: `${customIdPrefix}:${choice}`,
   });
-  if (fallback.ok) add('default', '✅ 继承默认（' + (config.agents[ownerId].name || fallback.engine_family) + '）', 3);
-  for (const family of ['codex', 'agy', 'grok', 'claude']) {
-    if (select(family).ok) add(family, family, 1);
+  if (route?.action === 'confirm_high_cost') {
+    const neutral = route.is_high_cost === false;
+    add('approve_high_cost', neutral ? '✅ 确认编排并执行' : '✅ 授权高耗并执行', 3);
   }
-  const body = buttons.length ? '已保留语音，请选择本子区的引擎。' :
-    formatThreadPauseNotice(fallback, { ownerId }) + ' 已保留语音。';
-  add('cancel', '❌ 取消本次语音', 4);
+  for (const c of candidates) {
+    add(c.choice, c.choice === 'default' ? `✅ ${c.label}` : c.label, c.choice === 'default' ? 3 : 1);
+  }
+  return { buttons, add };
+}
+
+function threadChoiceCard(config, ownerId, parentBinding, threadId, {
+  route = null, hasVoice = false, hasText = false, hasAttachments = false, requestedCwd = '',
+} = {}) {
+  const candidates = listAuthorizedThreadCandidates({ config, ownerId, parentBinding, requestedCwd });
+  const { buttons, add } = buildThreadPickerButtons(candidates, {
+    route,
+    customIdPrefix: `relay:thread:pick:${threadId}`,
+  });
+  const savedWhat = hasVoice && !hasText && !hasAttachments
+    ? '语音'
+    : hasVoice && hasAttachments
+      ? '语音与附件'
+      : hasAttachments
+        ? '消息与附件'
+        : '消息';
+  let body;
+  if (route && !route.ok) {
+    const notice = formatThreadPauseNotice(route, {
+      ownerId,
+      ownerName: config?.agents?.[ownerId]?.name,
+      trustDomain: config?.agents?.[ownerId]?.trust_domain,
+    });
+    const extra = buttons.length
+      ? `已保留${savedWhat}，请点选授权执行或取消。`
+      : `已保留${savedWhat}。`;
+    body = `${notice} ${extra}`;
+  } else {
+    body = buttons.length
+      ? `已保留${savedWhat}，请选择本子区的引擎。`
+      : `${formatThreadPauseNotice(resolveThreadEngineSelection({ config, ownerId, parentBinding, requestedCwd }), { ownerId })} 已保留${savedWhat}。`;
+  }
+  add('cancel', `❌ 取消本次${savedWhat}`, 4);
   const components = [];
   while (buttons.length) components.push({ type: 1, components: buttons.splice(0, 5) });
-  return { body, components };
+  return { body, components, candidateCount: candidates.length };
 }
 
 export class DiscordChannelAdapter extends ChannelAdapter {
@@ -425,6 +460,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                   parentId: String(th.parent_id),
                   type: Number(th.type || 11),
                   archived: Boolean(th.thread_metadata?.archived),
+                  ...(th.name ? { name: String(th.name) } : {}),
                 });
               }
             }
@@ -437,6 +473,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                 parentId: String(th.parent_id),
                 type: Number(th.type || 11),
                 archived: Boolean(th.thread_metadata?.archived),
+                ...(th.name ? { name: String(th.name) } : {}),
               });
             }
           } else if (payload.op === 0 && payload.t === 'THREAD_UPDATE') {
@@ -448,6 +485,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                   parentId: String(th.parent_id),
                   type: Number(th.type || 11),
                   archived: Boolean(th.thread_metadata?.archived),
+                  ...(th.name ? { name: String(th.name) } : {}),
                 });
               }
               if (th.thread_metadata && store) {
@@ -512,6 +550,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                       parentId: String(chRes.data.parent_id),
                       type: Number(chRes.data.type || 11),
                       archived: Boolean(chRes.data.thread_metadata?.archived),
+                      ...(chRes.data.name ? { name: String(chRes.data.name) } : {}),
                     });
                     matchedEntries = matchDiscordInboundBindings({
                       channelId,
@@ -547,7 +586,12 @@ export class DiscordChannelAdapter extends ChannelAdapter {
               const parentCfg = liveCfg.agents[targetAgent];
               const opts = parentCfg?.runtime_options || {};
               const shared = liveBinding.thread_isolation === 'shared' || opts.thread_isolation === 'shared';
-              let overrides = liveBinding.cwd ? { cwd: liveBinding.cwd } : {};
+              let overrides = {
+                ...(liveBinding.cwd ? { cwd: liveBinding.cwd } : {}),
+                ...(liveBinding.model ? { model: liveBinding.model } : {}),
+                ...(liveBinding.reasoning_effort ? { reasoning_effort: liveBinding.reasoning_effort } : {}),
+                ...(liveBinding.orchestrator_planner ? { orchestrator_planner: liveBinding.orchestrator_planner } : {}),
+              };
               const voiceInput = isVoiceMessage(msg);
               const transcript = String(msg.meta?.voice_transcript || '').trim();
               const savedAttachments = await downloadAttachments(
@@ -577,42 +621,72 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
               const isolated = inheritedFromParent && !shared;
               const clone = isolated && store.findCloneByThread?.(channelId);
-              const retain = isolated && !clone && (store.readPendingThreadTurn?.(channelId) ||
-                (!store.readThreadRoute?.(channelId) && voiceInput && !String(msg.content || '').trim() &&
-                  !transcript && liveBinding.voice_first_turn !== 'inherit_default' && opts.voice_first_turn !== 'inherit_default'));
+              const existingPending = isolated && !clone ? store.readPendingThreadTurn?.(channelId) : null;
+              const firstMessageText = String(msg.content || '').trim() || transcript;
+              const voiceNeedsChoice = isolated && !clone && !store.readThreadRoute?.(channelId) &&
+                voiceInput && !String(msg.content || '').trim() && !transcript &&
+                liveBinding.voice_first_turn !== 'inherit_default' && opts.voice_first_turn !== 'inherit_default';
+              let retain = Boolean(existingPending) || voiceNeedsChoice;
+              let retainedRoute = null;
               if (clone) {
                 if (clone.owner !== liveBinding.agent) continue;
                 targetAgent = clone.runtime_agent;
+                overrides = {
+                  ...overrides,
+                  ...(clone.cwd ? { cwd: clone.cwd } : {}),
+                  ...(clone.model ? { model: clone.model } : {}),
+                  ...(clone.reasoning_effort ? { reasoning_effort: clone.reasoning_effort } : {}),
+                  ...(clone.orchestrator_planner ? { orchestrator_planner: clone.orchestrator_planner } : {}),
+                };
               } else if (isolated && !retain) {
                 const ownerId = targetAgent;
                 const route = claimInheritedThreadRoute({
                   store, config: liveCfg, ownerId, parentBinding: liveBinding, threadId: channelId,
-                  firstMessageText: String(msg.content || '').trim() || transcript,
+                  firstMessageText,
                 });
                 if (!route.ok) {
                   store.log('DISCORD_THREAD_PAUSE ' + JSON.stringify({ ownerId, channelId,
                     reason: route.reason || route.action, action: route.action, code: 'wait_queue_thread_isolation_required' }));
-                  const key = JSON.stringify([ownerId, channelId, route.reason || route.action]);
-                  const now = Date.now();
-                  for (const [k, until] of pauses) if (until <= now) pauses.delete(k);
-                  if (!pauses.has(key)) {
-                    pauses.set(key, now + 60_000);
-                    const body = formatThreadPauseNotice(route, { ownerId, ownerName: parentCfg?.name,
-                      trustDomain: parentCfg?.trust_domain });
-                    const replyTo = String(msg.id);
-                    if (typeof store.enqueueOutbox === 'function') {
-                      store.enqueueOutbox({ channel: 'discord', agent: ownerId, channelId, replyTo, body, plain: true });
-                      triggerOutbox?.();
-                    } else if (token) {
-                      await trackedRest(store, rest, 'POST', `/channels/${channelId}/messages`, token, {
-                        content: body, message_reference: { message_id: replyTo }, allowed_mentions: { parse: [] },
-                      });
+                  const cardCandidates = listAuthorizedThreadCandidates({
+                    config: liveCfg, store, ownerId, parentBinding: liveBinding,
+                  });
+                  if (route.action === 'confirm_high_cost' || cardCandidates.length > 0 || voiceInput) {
+                    retain = true;
+                    retainedRoute = route;
+                  } else {
+                    const key = JSON.stringify([ownerId, channelId, route.reason || route.action]);
+                    const now = Date.now();
+                    for (const [k, until] of pauses) if (until <= now) pauses.delete(k);
+                    if (!pauses.has(key)) {
+                      pauses.set(key, now + 60_000);
+                      const body = formatThreadPauseNotice(route, { ownerId, ownerName: parentCfg?.name,
+                        trustDomain: parentCfg?.trust_domain });
+                      const replyToMsg = String(msg.id);
+                      if (typeof store.enqueueOutbox === 'function') {
+                        store.enqueueOutbox({ channel: 'discord', agent: ownerId, channelId, replyTo: replyToMsg, body, plain: true });
+                        triggerOutbox?.();
+                      } else if (token) {
+                        await trackedRest(store, rest, 'POST', `/channels/${channelId}/messages`, token, {
+                          content: body, message_reference: { message_id: replyToMsg }, allowed_mentions: { parse: [] },
+                        });
+                      }
                     }
+                    continue;
                   }
-                  continue;
+                } else {
+                  targetAgent = route.runtime_agent;
+                  overrides = { ...overrides, ...threadOverrides(route) };
+                  await materializeManualThreadClone({
+                    store,
+                    config: liveCfg,
+                    ownerId,
+                    parentBinding: liveBinding,
+                    threadId: channelId,
+                    parentChannelId,
+                    threadName: threadParentCache.get(channelId)?.name || '',
+                    route,
+                  });
                 }
-                targetAgent = route.runtime_agent;
-                overrides = { ...overrides, ...threadOverrides(route) };
               }
 
               const audioAtt = Array.isArray(msg.attachments) ? msg.attachments.find(isAudioAttachment) : null;
@@ -620,6 +694,12 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                 audioAtt && Number.isFinite(Number(audioAtt.duration_secs))
                   ? Math.round(Number(audioAtt.duration_secs) * 100) / 100
                   : undefined;
+
+              const replyOwner = String(
+                clone?.parent_agent ||
+                liveBinding.parent_agent ||
+                (inheritedFromParent ? liveBinding.agent : '')
+              ).trim();
 
               const envelope = createEnvelope({
                 channel: label,
@@ -643,8 +723,8 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                   ...(Object.keys(overrides).length ? { runtime_overrides: overrides } : {}),
                   ...(parentChannelId ? { discord_parent_channel_id: parentChannelId } : {}),
                   ...(inheritedFromParent ? { inherited_from_parent: true } : {}),
-                  ...(inheritedFromParent && targetAgent !== String(liveBinding.agent)
-                    ? { discord_reply_agent: String(liveBinding.agent) } : {}),
+                  ...(replyOwner && replyOwner !== targetAgent
+                    ? { discord_reply_agent: replyOwner } : {}),
                   ...(transcript && { voice_transcript: transcript }),
                   input_mode: voiceInput ? 'voice' : 'text',
                   ...quote,
@@ -655,17 +735,36 @@ export class DiscordChannelAdapter extends ChannelAdapter {
               if (retain) {
                 const ownerId = String(liveBinding.agent);
                 const saved = store.savePendingThreadTurn(channelId, {
-                  envelope, ownerId, channelId, parentBinding: liveBinding, msgId: String(msg.id),
+                  envelope,
+                  ownerId,
+                  channelId,
+                  parentChannelId,
+                  threadName: threadParentCache.get(channelId)?.name || '',
+                  parentBinding: liveBinding,
+                  msgId: String(msg.id),
+                  firstMessageText,
+                  ...(retainedRoute ? { blockedRoute: retainedRoute } : {}),
                 });
                 const key = JSON.stringify([ownerId, channelId, saved.msgId]);
                 const now = Date.now();
                 for (const [k, until] of pauses) if (until <= now) pauses.delete(k);
                 if (!pauses.has(key)) {
-                  const { body, components } = voiceChoiceCard(liveCfg, ownerId, liveBinding, channelId);
-                  store.enqueueOutbox({ channel: 'discord', agent: ownerId, channelId, replyTo: saved.msgId,
-                    body, components, plain: true });
+                  const { body, components } = threadChoiceCard(liveCfg, ownerId, liveBinding, channelId, {
+                    route: retainedRoute,
+                    hasVoice: voiceInput,
+                    hasText: Boolean(firstMessageText),
+                    hasAttachments: savedAttachments.length > 0,
+                  });
+                  if (typeof store.enqueueOutbox === 'function') {
+                    store.enqueueOutbox({ channel: 'discord', agent: ownerId, channelId, replyTo: saved.msgId,
+                      body, components, plain: true });
+                    triggerOutbox?.();
+                  } else if (token) {
+                    await trackedRest(store, rest, 'POST', `/channels/${channelId}/messages`, token, {
+                      content: body, components, message_reference: { message_id: saved.msgId }, allowed_mentions: { parse: [] },
+                    });
+                  }
                   pauses.set(key, now + 60_000);
-                  triggerOutbox?.();
                 }
                 continue;
               }
@@ -1211,7 +1310,9 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     autoArchiveMinutes = 10080,
     starter = '',
     fromMessageId = '',
+    token: explicitToken = '',
     apiBase = DISCORD_API,
+    restJson = discordRestJson,
   } = {}) {
     const cleanName = String(name || '').trim().slice(0, 100);
     if (!cleanName) throw new Error('createThread requires a non-empty --name');
@@ -1254,6 +1355,8 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     }
 
     const ownerId = owner || parentAgent || targetAgent;
+    let effectiveTarget = targetAgent;
+    let mappedFrom = '';
     let overrides = {};
     if (validate) {
       if (parentAgent && ownerId !== parentAgent) throw new Error('unknown_parent_binding');
@@ -1262,9 +1365,13 @@ export class DiscordChannelAdapter extends ChannelAdapter {
         explicitModel: model, explicitEffort: effort, requestedCwd: cwd, allowHighCost,
       });
       if (!selection.ok) throw new Error(selection.reason || selection.action);
-      if (selection.runtime_agent !== targetAgent) throw new Error('runtime_agent_mismatch');
+      if (selection.runtime_agent !== targetAgent && selection.mapped_from !== targetAgent) {
+        throw new Error('runtime_agent_mismatch');
+      }
+      effectiveTarget = selection.runtime_agent;
+      mappedFrom = selection.mapped_from || '';
       if (trustDomain && trustDomain !== selection.trust_domain) throw new Error('trust_domain_mismatch');
-      const agentCfg = config.agents[targetAgent];
+      const agentCfg = config.agents[effectiveTarget];
       const orchestrated = isAgyOrchestratorModel(selection.model);
       const planner = orchestratorPlanner || selection.orchestrator_planner || '';
       if (orchestrated || planner) {
@@ -1287,7 +1394,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
     const effectiveTokenRef =
       tokenRef || parentBinding?.bot_token_ref || config?.channels?.discord?.bot_token_ref || '';
-    const token = resolveBotToken(config, { tokenRef: effectiveTokenRef, agent });
+    const token = explicitToken || resolveBotToken(config, { tokenRef: effectiveTokenRef, agent });
 
     const endpoint = cleanFromMsg
       ? `/channels/${parentChannelId}/messages/${cleanFromMsg}/threads`
@@ -1298,7 +1405,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
     let thread;
     try {
-      thread = await trackedRest(store, discordRestJson, 'POST', endpoint, token, body, apiBase);
+      thread = await trackedRest(store, restJson, 'POST', endpoint, token, body, apiBase);
     } catch (err) {
       throw formatDiscordHttpError(err, 'create-thread');
     }
@@ -1308,19 +1415,19 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     const cleanStarter = formatDiscordMarkdownText(String(starter || '').trim());
     if (cleanStarter && threadId) {
       for (const chunk of splitPlainChunks(cleanStarter, 1900)) {
-        const posted = await trackedRest(store, discordRestJson, 'POST', `/channels/${threadId}/messages`, token, { content: chunk }, apiBase);
+        const posted = await trackedRest(store, restJson, 'POST', `/channels/${threadId}/messages`, token, { content: chunk }, apiBase);
         if (posted?.id) starterMsgIds.push(String(posted.id));
       }
     }
 
     let dynamicBinding = null;
-    if (targetAgent && threadId) {
+    if (effectiveTarget && threadId) {
       dynamicBinding = await store.upsertDynamicBinding({
         owner: ownerId, slug, cwd, trust_domain: trustDomain, ...overrides,
         channel_id: threadId,
         parent_channel_id: parentChannelId,
         parent_agent: parentAgent,
-        agent: targetAgent,
+        agent: effectiveTarget,
         label: `discord:#${parentAgent || parentChannelId}/${cleanName}`,
         thread_name: cleanName,
         private: Boolean(isPrivate),
@@ -1350,6 +1457,169 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       thread,
       starter_msg_ids: starterMsgIds,
       binding: dynamicBinding,
+      ...(mappedFrom ? { mapped_from: mappedFrom } : {}),
+    };
+  }
+
+  async promptCreateThread({
+    config,
+    store = null,
+    tokenRef = '',
+    agent = '',
+    channelId = '',
+    name,
+    slug = '',
+    owner = '',
+    cwd = '',
+    trustDomain = '',
+    engine = '',
+    model = '',
+    effort = '',
+    orchestratorPlanner = '',
+    isPrivate = false,
+    autoArchiveMinutes = 10080,
+    starter = '',
+    reason = '',
+    rayThread = null,
+    apiBase = DISCORD_API,
+    restJson = discordRestJson,
+  } = {}) {
+    if (!store) throw new Error('promptCreateThread requires an initialized state store');
+    const cleanName = String(name || '').trim().slice(0, 100);
+    if (!cleanName) throw new Error('promptCreateThread requires a non-empty --name');
+    const validArchives = new Set([60, 1440, 4320, 10080]);
+    const archiveMins = Number(autoArchiveMinutes ?? 10080);
+    if (!validArchives.has(archiveMins)) {
+      throw new Error(`Invalid --auto-archive-minutes "${autoArchiveMinutes}" (expected 60, 1440, 4320, or 10080)`);
+    }
+    let validatedRayThread = null;
+    if (rayThread !== null && rayThread !== undefined) {
+      if (typeof rayThread !== 'object' || Array.isArray(rayThread)) {
+        throw new Error('ray_thread_invalid');
+      }
+      const allowedKeys = new Set(['goal', 'acceptance', 'no_bootstrap']);
+      for (const k of Object.keys(rayThread)) {
+        if (!allowedKeys.has(k)) throw new Error(`ray_thread_unexpected_key:${k}`);
+      }
+      const goal = String(rayThread.goal || '').trim();
+      if (!goal) throw new Error('ray_thread_requires_goal');
+      const acceptance = rayThread.acceptance !== undefined ? String(rayThread.acceptance) : '';
+      if (rayThread.no_bootstrap !== undefined && typeof rayThread.no_bootstrap !== 'boolean') {
+        throw new Error('ray_thread_invalid_no_bootstrap');
+      }
+      validatedRayThread = {
+        goal,
+        ...(acceptance ? { acceptance } : {}),
+        ...(rayThread.no_bootstrap ? { no_bootstrap: true } : {}),
+      };
+    }
+
+    const parentBinding = channelId
+      ? findEnabledParentBinding(config, store, String(channelId).trim(), agent)
+      : resolveDiscordBinding(config, agent, channelId, store);
+    if (!parentBinding || parentBinding.enabled === false) throw new Error('unknown_parent_binding');
+    const parentChannelId = String(channelId || parentBinding.channel_id || '').trim();
+    if (!parentChannelId) throw new Error('promptCreateThread requires a parent channel');
+    const parentAgent = String(parentBinding.agent || agent || '').trim();
+    const ownerId = String(owner || parentAgent || '').trim();
+    if (!ownerId || !Object.hasOwn(config.agents || {}, ownerId)) throw new Error('unknown_owner:' + ownerId);
+    if (parentAgent && ownerId !== parentAgent) throw new Error('unknown_parent_binding');
+    if (slug) {
+      const id = ownerId + '/' + normalizeSlug(slug);
+      if (store.readClones({ includeArchived: true }).some(c => c.clone_id === id)) {
+        throw new Error('clone_exists:' + id);
+      }
+    }
+
+    const selection = resolveThreadEngineSelection({
+      config, store, ownerId, parentBinding, explicitEngine: engine,
+      explicitModel: model, explicitEffort: effort, requestedCwd: cwd, allowHighCost: false,
+    });
+    const candidates = listAuthorizedThreadCandidates({
+      config, store, ownerId, parentBinding, requestedCwd: cwd,
+    });
+    const effectiveReason = String(reason || selection.reason || selection.action || '').trim();
+    const draftId = crypto.randomBytes(4).toString('hex');
+    const effectiveTokenRef =
+      tokenRef || parentBinding.bot_token_ref || config?.channels?.discord?.bot_token_ref || '';
+
+    const draft = {
+      draftId,
+      ownerId,
+      parentChannelId,
+      botTokenRef: effectiveTokenRef,
+      name: cleanName,
+      slug: String(slug || '').trim(),
+      cwd: String(cwd || '').trim(),
+      trustDomain: String(trustDomain || '').trim(),
+      engine: String(engine || '').trim(),
+      model: String(model || '').trim(),
+      effort: String(effort || '').trim(),
+      orchestratorPlanner: String(orchestratorPlanner || '').trim(),
+      isPrivate: Boolean(isPrivate),
+      autoArchiveMinutes: archiveMins,
+      starter: String(starter || '').trim(),
+      reason: effectiveReason,
+      ...(validatedRayThread ? { rayThread: validatedRayThread } : {}),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    store.updateCreateThreadDrafts(drafts => { drafts[draftId] = draft; });
+
+    const { buttons, add } = buildThreadPickerButtons(candidates, {
+      route: selection,
+      customIdPrefix: `relay:ct:${draftId}`,
+    });
+    if (selection.action === 'confirm_high_cost') {
+      const approveBtn = buttons.find(b => b.custom_id.endsWith(':approve_high_cost'));
+      if (approveBtn) approveBtn.label = selection.is_high_cost === false ? '✅ 确认编排并创建' : '✅ 授权高耗并创建';
+    }
+    add('cancel', '❌ 取消创建', 4);
+    const components = [];
+    while (buttons.length) components.push({ type: 1, components: buttons.splice(0, 5) });
+
+    const ownerDomain = config?.agents?.[ownerId]?.trust_domain || '';
+    const notice = !selection.ok
+      ? formatThreadPauseNotice(selection, {
+        ownerId,
+        ownerName: config?.agents?.[ownerId]?.name,
+        trustDomain: ownerDomain,
+      })
+      : '请选择要用于创建子区的执行引擎。';
+    const metaParts = [`子区：**${cleanName}**`];
+    if (cwd && ownerDomain !== 'family_restricted') metaParts.push(`目录：\`${cwd}\``);
+    if (selection.warning) {
+      metaParts.push(selection.is_high_cost === false ? `编排说明：${selection.warning}` : `高耗提醒：${selection.warning}`);
+    }
+    const content = [notice, metaParts.join(' · ')].join('\n');
+
+    const token = resolveBotToken(config, { tokenRef: effectiveTokenRef, agent: ownerId });
+    let posted;
+    try {
+      posted = await trackedRest(
+        store,
+        restJson,
+        'POST',
+        `/channels/${parentChannelId}/messages`,
+        token,
+        { content, components, allowed_mentions: { parse: [] } },
+        apiBase
+      );
+    } catch (err) {
+      store.updateCreateThreadDrafts(drafts => { delete drafts[draftId]; });
+      throw formatDiscordHttpError(err, 'prompt-create-thread');
+    }
+
+    return {
+      ok: true,
+      draft_id: draftId,
+      parent_channel_id: parentChannelId,
+      owner: ownerId,
+      message_id: String(posted?.id || ''),
+      reason: effectiveReason,
+      action: selection.action || '',
+      warning: selection.warning || '',
+      candidates,
     };
   }
 

@@ -430,3 +430,77 @@ process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: sid }) 
   assert.equal(st.thread_sessions['discord:chan-main'], undefined);
   assert.equal(st.thread_sessions['rel_thread_p1'], undefined);
 });
+
+test('desktop owners default to same-domain AGY Neon High skipping Claude pool, map legacy --bind same-family only, and restrict locked owners', async t => {
+  const { listAuthorizedThreadCandidates, resolveThreadEngineSelection } = await import('../src/core/thread-preselect.mjs');
+  const { DiscordChannelAdapter } = await import('../src/adapters/channel/discord.mjs');
+  const store = fixture(t);
+  const pRoot = path.join(store.stateDir, 'p-threads');
+  const wRoot = path.join(store.stateDir, 'w-threads');
+  const famRoot = path.join(store.stateDir, 'fam');
+  const docRoot = path.join(store.stateDir, 'doc');
+  for (const d of [pRoot, wRoot, famRoot, docRoot]) fs.mkdirSync(d, { recursive: true });
+
+  const live = {
+    agents: {
+      'owner-p': { runtime: 'wait-queue', trust_domain: 'personal' },
+      'owner-w': { runtime: 'wait-queue', trust_domain: 'work' },
+      'doc-spec': { runtime: 'agy-cli', trust_domain: 'personal', runtime_options: { cwd: docRoot, allowed_cwds: [docRoot], system_prompt_file: 'doc.md', model: 'gemini-4-neon-high', allowed_models: ['gemini-4-neon-high'] } },
+      'fam-spec': { runtime: 'agy-cli', trust_domain: 'family_restricted', deny_peer_to: ['domain:work'], runtime_options: { cwd: famRoot, allowed_cwds: [famRoot], sandbox: true, system_prompt_file: 'fam.md', model: 'gemini-4-neon-high', allowed_models: ['gemini-4-neon-high'] } },
+      'codex-legacy': { runtime: 'codex-exec', runtime_options: { cwd: pRoot, model: 'gpt-6.3-astra', sandbox: 'danger-full-access' } },
+      'grok-legacy': { runtime: 'grok-cli', runtime_options: { cwd: pRoot, model: 'grok-4.7', sandbox: 'enabled' } },
+      'claude-legacy': { runtime: 'agy-cli', runtime_options: { cwd: pRoot, model: 'claude-sonnet-5-5-medium', sandbox: true } },
+      'agy-personal': { runtime: 'agy-cli', trust_domain: 'personal', deny_peer_to: ['domain:work'], runtime_options: { cwd: pRoot, allowed_cwds: [pRoot], sandbox: true, model: 'gemini-4-neon-high', allowed_models: ['gemini-4-neon-high'] } },
+      'codex-personal': { runtime: 'codex-exec', trust_domain: 'personal', deny_peer_to: ['domain:work'], runtime_options: { cwd: pRoot, allowed_cwds: [pRoot], sandbox: 'workspace-write', model: 'gpt-6.3-astra', reasoning_effort: 'medium', allowed_models: ['gpt-6.3-astra'] } },
+      'grok-personal': { runtime: 'grok-cli', trust_domain: 'personal', deny_peer_to: ['domain:work'], runtime_options: { cwd: pRoot, allowed_cwds: [pRoot], sandbox: 'enabled', model: 'grok-4.7', allowed_models: ['grok-4.7'] } },
+      'agy-work': { runtime: 'agy-cli', trust_domain: 'work', deny_peer_to: ['domain:personal', 'domain:family_restricted'], runtime_options: { cwd: wRoot, allowed_cwds: [wRoot], sandbox: true, model: 'gemini-4-neon-high', allowed_models: ['gemini-4-neon-high'] } },
+      'codex-work': { runtime: 'codex-exec', trust_domain: 'work', deny_peer_to: ['domain:personal', 'domain:family_restricted'], runtime_options: { cwd: wRoot, allowed_cwds: [wRoot], sandbox: 'workspace-write', model: 'gpt-6.3-astra', reasoning_effort: 'medium', allowed_models: ['gpt-6.3-astra'] } },
+      'grok-work': { runtime: 'grok-cli', trust_domain: 'work', deny_peer_to: ['domain:personal', 'domain:family_restricted'], runtime_options: { cwd: wRoot, allowed_cwds: [wRoot], sandbox: 'enabled', model: 'grok-4.7', allowed_models: ['grok-4.7'] } },
+    },
+    channels: {
+      discord: {
+        bindings: [
+          { agent: 'owner-p', channel_id: 'ch-p', enabled: true, inherit_parent_threads: true, bot_token_ref: 'env:MOCK' },
+          { agent: 'owner-w', channel_id: 'ch-w', enabled: true, inherit_parent_threads: true, bot_token_ref: 'env:MOCK' },
+          { agent: 'doc-spec', channel_id: 'ch-d', enabled: true, inherit_parent_threads: true, bot_token_ref: 'env:MOCK' },
+          { agent: 'fam-spec', channel_id: 'ch-f', enabled: true, inherit_parent_threads: true, bot_token_ref: 'env:MOCK' },
+        ],
+      },
+    },
+  };
+
+  // Default for personal and work owners selects same-domain AGY Gemini Neon High, skipping Claude pool.
+  const defP = resolveThreadEngineSelection({ config: live, ownerId: 'owner-p', parentBinding: live.channels.discord.bindings[0] });
+  assert.equal(defP.ok, true);
+  assert.equal(defP.runtime_agent, 'agy-personal');
+  assert.equal(defP.model, 'gemini-4-neon-high');
+  const defW = resolveThreadEngineSelection({ config: live, ownerId: 'owner-w', parentBinding: live.channels.discord.bindings[1] });
+  assert.equal(defW.runtime_agent, 'agy-work');
+
+  // Legacy --engine codex-legacy / grok-legacy maps strictly within domain + engine family; claude-legacy cannot silently switch family.
+  const mapP = resolveThreadEngineSelection({ config: live, ownerId: 'owner-p', parentBinding: live.channels.discord.bindings[0], explicitEngine: 'codex-legacy' });
+  assert.equal(mapP.ok, true);
+  assert.equal(mapP.runtime_agent, 'codex-personal');
+  assert.equal(mapP.mapped_from, 'codex-legacy');
+  const mapW = resolveThreadEngineSelection({ config: live, ownerId: 'owner-w', parentBinding: live.channels.discord.bindings[1], explicitEngine: 'grok-legacy' });
+  assert.equal(mapW.ok, true);
+  assert.equal(mapW.runtime_agent, 'grok-work');
+  assert.equal(mapW.mapped_from, 'grok-legacy');
+  assert.equal(resolveThreadEngineSelection({ config: live, ownerId: 'owner-p', parentBinding: live.channels.discord.bindings[0], explicitEngine: 'claude-legacy' }).ok, false);
+
+  // Restricted doc-spec and fam-spec keep only their own authorized AGY option.
+  assert.deepEqual(listAuthorizedThreadCandidates({ config: live, ownerId: 'doc-spec', parentBinding: live.channels.discord.bindings[2] }).map(c => c.runtime_agent), ['doc-spec']);
+  assert.deepEqual(listAuthorizedThreadCandidates({ config: live, ownerId: 'fam-spec', parentBinding: live.channels.discord.bindings[3] }).map(c => c.runtime_agent), ['fam-spec']);
+  assert.equal(resolveThreadEngineSelection({ config: live, ownerId: 'fam-spec', parentBinding: live.channels.discord.bindings[3], explicitEngine: 'codex-legacy' }).ok, false);
+
+  // createThread --preselected --bind codex-legacy maps cleanly to codex-personal and stores mapped clone.
+  process.env.MOCK = 'mock-tok';
+  const adapter = new DiscordChannelAdapter();
+  const created = await adapter.createThread({
+    config: live, store, agent: 'owner-p', channelId: 'ch-p', name: 'mapped-thread',
+    preselected: true, bindAgent: 'codex-legacy', owner: 'owner-p', cwd: pRoot,
+    restJson: async () => ({ id: '5511', name: 'mapped-thread' }),
+  });
+  assert.equal(created.mapped_from, 'codex-legacy');
+  assert.equal(created.binding.runtime_agent, 'codex-personal');
+});

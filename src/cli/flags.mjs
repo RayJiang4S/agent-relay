@@ -6,6 +6,7 @@ export const BOOLEAN_FLAGS = new Set([
   'all',
   'allow-high-cost',
   'preselected',
+  'ray-thread-stdin',
   'empty',
   'force',
   'json',
@@ -154,11 +155,12 @@ Usage:
   agent-relay clones switch --id <clone_id> --to-runtime <agent> [--mode summary|fresh] [--handoff <path>] [--json] [--config <path>]
   agent-relay clones archive --id <clone_id> [--json] [--config <path>]
   agent-relay discord create-thread --name <title> (--agent <parent> | --channel-id <cid>) [--bind <agent>] [--preselected] [--model <id>] [--effort <level>] [--orchestrator-planner <id>] [--allow-high-cost] [--slug <slug>] [--owner <id>] [--cwd <dir>] [--trust-domain <domain>] [--token-ref <ref>] [--private | --from-message <id>] [--auto-archive-minutes 60|1440|4320|10080] [--starter <text>] [--api-base <url>] [--json] [--config <path>]
+  agent-relay discord prompt-create-thread --name <title> (--agent <parent> | --channel-id <cid>) [--cwd <dir>] [--slug <slug>] [--owner <id>] [--engine <id|family>] [--model <id>] [--effort <level>] [--orchestrator-planner <id>] [--trust-domain <domain>] [--token-ref <ref>] [--private] [--auto-archive-minutes 60|1440|4320|10080] [--starter <text>] [--reason <text>] [--ray-thread-stdin] [--api-base <url>] [--json] [--config <path>]
   agent-relay send [--from <actor>] --to <actor> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--sla <sec>|--no-sla] [--thread <id>] [--hop <n>] [--max-hops <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>] [--config <path>]
   agent-relay reply --channel discord --agent <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--buttons <alert|confirm> | --buttons-json <json>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async] [--config <path>] [--json]
   agent-relay test-push <agent_id> [--body "<text>"] [--voice-file <path>] [--json] [--config <path>]
   agent-relay discord send --agent <agent> --body <text|-> [same options as reply --channel discord]
-  agent-relay discord <guilds|channels|create-channel|grant-channel|create-thread|archive-thread|sync-commands> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--channel-id <id>] [--thread-id <id>] [--bind <agent>] [--starter "<msg>"] [--from-message <id>] [--auto-archive-minutes 60|1440|4320|10080] [--summary "<msg>"] [--lock] [--unbind|--keep-binding] [--commands quota,status,task,switch,flow] [--clear] [--clear-global] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--topic "<text>"] [--json]
+  agent-relay discord <guilds|channels|create-channel|grant-channel|create-thread|prompt-create-thread|archive-thread|sync-commands> [--guild <id>] [--agent <id>] [--token-ref <ref>] [--name "<name>"] [--category "<name_or_id>"] [--parent-id <id>] [--channel-id <id>] [--thread-id <id>] [--bind <agent>] [--starter "<msg>"] [--from-message <id>] [--auto-archive-minutes 60|1440|4320|10080] [--summary "<msg>"] [--lock] [--unbind|--keep-binding] [--commands quota,status,task,switch,flow] [--clear] [--clear-global] [--private] [--allow-user <id_or_alias>] [--allow-role <id>] [--topic "<text>"] [--json]
     /quota /status /task /switch /flow 均无参数，中文卡片仅自己可见。
     /flow 仅限协调员 Bot 的 Owner。Owner 可在任务线程内点选切换引擎，/task 仅支持只读查看。
   agent-relay format-stdin

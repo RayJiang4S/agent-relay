@@ -32,6 +32,7 @@ export class RelayStateStore {
     this.daemonFile = path.join(stateDir, 'daemon.json');
     this.dynamicBindingsFile = path.join(stateDir, 'discord-dynamic-bindings.json');
     this.switchDraftsFile = path.join(stateDir, 'switch-drafts.json');
+    this.createThreadDraftsFile = path.join(stateDir, 'create-thread-drafts.json');
     this._dynamicBindingsCache = null;
     this.peerFlowFile = path.join(stateDir, 'peer-flow.jsonl');
     this.logFile = path.join(stateDir, 'relay.log');
@@ -881,9 +882,9 @@ export class RelayStateStore {
     return this.upsertClone(patch, { updateId: cloneId });
   }
 
-  readSwitchDrafts({ now = Date.now(), ttlMs = 15 * 60 * 1000 } = {}) {
+  _readDrafts(file, { now = Date.now(), ttlMs = 15 * 60 * 1000 } = {}) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.switchDraftsFile, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (parsed?.version !== 1 || !parsed.drafts || typeof parsed.drafts !== 'object' || Array.isArray(parsed.drafts)) {
         return {};
       }
@@ -900,12 +901,12 @@ export class RelayStateStore {
     }
   }
 
-  updateSwitchDrafts(mutatorFn, { now = Date.now(), ttlMs = 15 * 60 * 1000, maxDrafts = 200 } = {}) {
+  _updateDrafts(file, mutatorFn, { now = Date.now(), ttlMs = 15 * 60 * 1000, maxDrafts = 200 } = {}) {
     this.ensureDirs();
-    return this._withStateLock(this.switchDraftsFile, () => {
+    return this._withStateLock(file, () => {
       let drafts = {};
       try {
-        const parsed = JSON.parse(fs.readFileSync(this.switchDraftsFile, 'utf8'));
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
         if (parsed?.version === 1 && parsed.drafts && typeof parsed.drafts === 'object' && !Array.isArray(parsed.drafts)) {
           drafts = { ...parsed.drafts };
         }
@@ -924,11 +925,27 @@ export class RelayStateStore {
           delete drafts[oldId];
         }
       }
-      const tmp = `${this.switchDraftsFile}.tmp.${process.pid}`;
+      const tmp = `${file}.tmp.${process.pid}`;
       fs.writeFileSync(tmp, JSON.stringify({ version: 1, drafts }) + '\n', { mode: 0o600 });
-      fs.renameSync(tmp, this.switchDraftsFile);
+      fs.renameSync(tmp, file);
       return result;
     });
+  }
+
+  readSwitchDrafts(opts = {}) {
+    return this._readDrafts(this.switchDraftsFile, opts);
+  }
+
+  updateSwitchDrafts(mutatorFn, opts = {}) {
+    return this._updateDrafts(this.switchDraftsFile, mutatorFn, opts);
+  }
+
+  readCreateThreadDrafts(opts = {}) {
+    return this._readDrafts(this.createThreadDraftsFile, opts);
+  }
+
+  updateCreateThreadDrafts(mutatorFn, opts = {}) {
+    return this._updateDrafts(this.createThreadDraftsFile, mutatorFn, opts);
   }
 
   _threadRecords(file) {

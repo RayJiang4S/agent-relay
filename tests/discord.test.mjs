@@ -2598,7 +2598,7 @@ test('manual voice waits for an authorized choice and delivers concurrent clips 
   assert.equal(jobs.length, 1);
   assert.equal(jobs[0].replyTo, '41');
   assert.deepEqual(jobs[0].components.flatMap(row => row.components.map(b => b.custom_id)),
-    ['default', 'codex', 'agy', 'cancel'].map(choice => 'relay:thread:pick:40:' + choice));
+    ['default', 'codex', 'cancel'].map(choice => 'relay:thread:pick:40:' + choice));
   assert.equal((await pickVoice(gateway, '40', 'codex', 'stranger')).result.authorized, false);
   assert.equal(store.readThreadRoute('40'), null);
   config.agents.secondary.runtime_options.reasoning_effort = 'xhigh';
@@ -2721,4 +2721,204 @@ test('CLI preselection validates parent and runtime before REST and persists the
     }
     assert.deepEqual(store.findCloneByThread(cid), clone);
   }
+});
+
+test('manual thread clones materialize on auto-takeover and confirm_high_cost/pause cards preserve text, attachments, and family privacy', async t => {
+  const gateway = threadGateway(t);
+  const { store, config, delivered, jobs, update, send } = gateway;
+  const { handleDiscordInteraction } = await import('../src/adapters/channel/discord-interactions.mjs');
+  const { resolveActor } = await import('../src/core/clones.mjs');
+  const { taskPanel } = await import('../src/adapters/channel/discord-panels.mjs');
+  const baseOpts = { cwd: process.cwd(), model: 'gpt-6.3-astra', allowed_models: ['gpt-6.3-astra'] };
+  config.agents.agyPool = { trust_domain: 'personal', runtime: 'agy-cli', runtime_options: { cwd: process.cwd(), model: 'gemini-4-neon-high', allowed_models: ['gemini-4-neon-high', 'gemini-pro-orchestrator-neon'] } };
+  config.agents.codexPool = { trust_domain: 'personal', runtime: 'codex-exec', runtime_options: { ...baseOpts, allowed_efforts: ['medium', 'xhigh'] } };
+
+  // 1. Normal auto-takeover creates a canonical clone usable via clones resolve & /task without duplicates.
+  await update('60');
+  await send('60', '61', 'normal first turn');
+  await send('60', '62', 'follow up');
+  assert.equal(delivered.length, 2);
+  const autoClone = store.findCloneByThread('60');
+  assert.ok(autoClone);
+  assert.equal(autoClone.runtime_agent, 'agyPool');
+  assert.equal(autoClone.source, 'manual_thread');
+  assert.equal(store.readClones().filter(c => c.channel_id === '60').length, 1);
+  assert.equal(resolveActor(autoClone.slug, { config, store, callerActor: 'owner' }).actor, autoClone.clone_id);
+  assert.match(taskPanel(config, store.readClones(), '*', false).embeds[0].description, /<#60>/);
+
+  // 2. High-cost text + attachment preserves content & attachments + follow-up turns, and owner approval completes delivery.
+  const imgAtt = [{ filename: 'spec.txt', content_type: 'text/plain', url: 'data:text/plain;base64,aGVsbG8tdGV4dA==' }];
+  await update('65');
+  await send('65', '66', '用 Codex Astra，强度 极高 检查这段代码', imgAtt);
+  await send('65', '67', '补充说明也要保留');
+  assert.equal(delivered.length, 2);
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].replyTo, '66');
+  const ids65 = jobs[0].components.flatMap(r => r.components.map(b => b.custom_id));
+  assert.ok(ids65.includes('relay:thread:pick:65:approve_high_cost'));
+  assert.ok(ids65.includes('relay:thread:pick:65:cancel'));
+  assert.match(jobs[0].body, /已保留消息与附件/);
+
+  // Non-owner cannot approve high-cost; owner approval delivers both retained turns with attachment intact.
+  const click65 = async (choice, userId) => {
+    const res = [];
+    const out = await handleDiscordInteraction({
+      interaction: { id: 'i-' + userId, token: 'mock', type: 3, channel_id: '65', user: { id: userId },
+        data: { custom_id: 'relay:thread:pick:65:' + choice },
+        message: { components: jobs[0].components, message_reference: { message_id: '66' } } },
+      initConfig: { ...config, users: { user: { name: 'Member', role: 'partner', allowed_agents: ['*'] }, boss: { name: 'Boss', role: 'owner', allowed_agents: ['*'] } }, configPath: '' },
+      store, botBindings: config.channels.discord.bindings,
+      rest: async (...a) => { res.push(a[3]); return { ok: true }; },
+      deliver: async item => delivered.push(item),
+    });
+    return { out, res };
+  };
+  assert.equal((await click65('approve_high_cost', 'user')).out.authorized, false);
+  const approved = await click65('approve_high_cost', 'boss');
+  assert.equal(approved.out.handled, true);
+  assert.equal(delivered.length, 4);
+  assert.equal(delivered[2].content, '用 Codex Astra，强度 极高 检查这段代码');
+  assert.equal(fs.readFileSync(delivered[2].attachments[0], 'utf8'), 'hello-text');
+  assert.equal(delivered[3].content, '补充说明也要保留');
+  assert.equal(delivered[2].target, 'codexPool');
+  assert.ok(store.findCloneByThread('65'));
+
+  // 3. Neutral Orchestrator confirm uses 编排 wording (not 高耗) & family_restricted hides internal domain/cwd.
+  const { formatThreadPauseNotice } = await import('../src/core/thread-preselect.mjs');
+  const neutralText = formatThreadPauseNotice(
+    { ok: false, action: 'confirm_high_cost', is_high_cost: false, warning: '自动编排的 Executor 模型由系统自动路由' },
+    { ownerId: 'fam', ownerName: '家庭管家', trustDomain: 'family_restricted' },
+  );
+  assert.match(neutralText, /请确认子区编排配置（家庭管家）/);
+  assert.doesNotMatch(neutralText, /family_restricted|高耗/);
+});
+
+test('discord prompt-create-thread posts parent-channel card, supports --ray-thread-stdin continuation, guards double clicks, and handles cancel', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-prompt-ct-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const { handleDiscordInteraction } = await import('../src/adapters/channel/discord-interactions.mjs');
+  const posted = [];
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const data = JSON.parse(body || '{}');
+    posted.push({ method: req.method, url: req.url, data });
+    res.end(JSON.stringify({ id: String(8000 + posted.length), name: data.name || 'created-thread' }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+
+  const cwd = path.join(tmp, 'threads');
+  fs.mkdirSync(cwd, { recursive: true });
+  const cfgPath = path.join(tmp, 'config.json');
+  const stateDir = path.join(tmp, 'state');
+  const liveCfg = {
+    state_dir: stateDir,
+    attachment_dir: path.join(tmp, 'att'),
+    users: {
+      boss: { role: 'owner', name: 'Boss', allowed_agents: ['*'] },
+      member: { role: 'partner', name: 'Member', allowed_agents: ['*'] },
+    },
+    agents: {
+      coord: { runtime: 'wait-queue', trust_domain: 'personal', cwd: tmp },
+      agySafe: { runtime: 'agy-cli', trust_domain: 'personal', allowed_roles: ['owner', 'partner'], runtime_options: { cwd, allowed_cwds: [cwd], model: 'gemini-4-neon-high', allowed_models: ['gemini-4-neon-high'] } },
+      codexSafe: { runtime: 'codex-exec', trust_domain: 'personal', allowed_roles: ['owner', 'partner'], runtime_options: { cwd, allowed_cwds: [cwd], model: 'gpt-6.3-astra', allowed_models: ['gpt-6.3-astra'], allowed_efforts: ['medium', 'xhigh'] } },
+    },
+    channels: { discord: { enabled: true, bindings: [{ agent: 'coord', channel_id: '500', cwd, bot_token_ref: 'env:RELAY_MOCK_TOKEN', allowed_roles: ['owner', 'partner'] }] } },
+  };
+  fs.writeFileSync(cfgPath, JSON.stringify(liveCfg));
+
+  // Reject invalid unexpected key in --ray-thread-stdin
+  await assert.rejects(new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [
+      'bin/agent-relay.mjs', 'discord', 'prompt-create-thread', '--name', 'bad', '--agent', 'coord',
+      '--channel-id', '500', '--ray-thread-stdin', '--config', cfgPath, '--json',
+    ], { timeout: 5000, env: { ...process.env, RELAY_MOCK_TOKEN: 'mock' } }, (err, stdout, stderr) =>
+      err ? reject(new Error(stderr || stdout)) : resolve(stdout));
+    child.stdin.end(JSON.stringify({ goal: 'x', extra_cmd: 'evil' }));
+  }), /ray_thread_unexpected_key/);
+
+  // Prompt with --ray-thread-stdin and high-cost request -> posts parent channel card
+  const promptRes = JSON.parse(await new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [
+      'bin/agent-relay.mjs', 'discord', 'prompt-create-thread', '--name', 'audit-task', '--agent', 'coord',
+      '--channel-id', '500', '--cwd', cwd, '--engine', 'codexSafe', '--effort', 'xhigh',
+      '--ray-thread-stdin', '--api-base', 'http://127.0.0.1:' + server.address().port, '--config', cfgPath, '--json',
+    ], { timeout: 5000, env: { ...process.env, RELAY_MOCK_TOKEN: 'mock' } }, (err, stdout, stderr) =>
+      err ? reject(new Error(stderr || stdout)) : resolve(stdout));
+    child.stdin.end(JSON.stringify({ goal: 'Audit subsystem', acceptance: 'All pass', no_bootstrap: false }));
+  }));
+  assert.equal(promptRes.ok, true);
+  assert.equal(posted.at(-1).url, '/channels/500/messages');
+  const buttons = posted.at(-1).data.components.flatMap(r => r.components);
+  assert.ok(buttons.some(b => b.custom_id === `relay:ct:${promptRes.draft_id}:approve_high_cost`));
+  assert.ok(buttons.some(b => b.custom_id === `relay:ct:${promptRes.draft_id}:default`));
+  assert.ok(buttons.some(b => b.custom_id === `relay:ct:${promptRes.draft_id}:cancel`));
+
+  const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+  const spawnedCalls = [];
+  const restCalls = [];
+  const clickCt = (draftId, choice, userId = 'boss', extra = {}) => handleDiscordInteraction({
+    interaction: { id: 'ct-' + choice + '-' + userId, application_id: 'app1', token: 'tok', type: 3, channel_id: '500',
+      user: { id: userId }, data: { custom_id: `relay:ct:${draftId}:${choice}` }, message: { components: posted.at(-1).data.components } },
+    token: 'mock-tok',
+    initConfig: { ...liveCfg, configPath: '' }, store, botBindings: liveCfg.channels.discord.bindings,
+    rest: async (...args) => { restCalls.push(args); return { ok: true, data: { id: '9911', name: 'audit-task' } }; },
+    spawnHelperFn: async (bin, args) => {
+      spawnedCalls.push({ bin, args });
+      return { thread_id: '7788', clone_id: 'coord/audit-task', bind: 'codexSafe' };
+    },
+    ...extra,
+  });
+
+  // Member cannot approve high-cost; owner approval executes fixed spawn args cleanly & blocks both concurrent and post-completion replays.
+  assert.equal((await clickCt(promptRes.draft_id, 'approve_high_cost', 'member')).authorized, false);
+  let releaseSlow;
+  const slowGate = new Promise(resolve => { releaseSlow = resolve; });
+  const slowRun = clickCt(promptRes.draft_id, 'approve_high_cost', 'boss', {
+    spawnHelperFn: async (bin, args) => {
+      spawnedCalls.push({ bin, args });
+      await slowGate;
+      return { thread_id: '7788', clone_id: 'coord/audit-task', bind: 'codexSafe' };
+    },
+  });
+  await new Promise(r => setTimeout(r, 20));
+  const concurrentReplay = await clickCt(promptRes.draft_id, 'approve_high_cost', 'boss');
+  assert.match(concurrentReplay.error, /已处理|已过期/);
+  releaseSlow();
+  const okCt = await slowRun;
+  assert.equal(okCt.handled, true);
+  assert.equal(spawnedCalls.length, 1);
+  assert.equal(spawnedCalls[0].args[0], 'spawn');
+  assert.ok(spawnedCalls[0].args.includes('--no-prompt'));
+  assert.ok(spawnedCalls[0].args.includes('--allow-high-cost'));
+  assert.ok(spawnedCalls[0].args.includes('Audit subsystem'));
+  assert.ok(restCalls.some(c => c[0] === 'PATCH' && c[1].endsWith('/messages/@original') && /7788/.test(c[3].content)));
+  const postReplay = await clickCt(promptRes.draft_id, 'approve_high_cost', 'boss');
+  assert.match(postReplay.error, /已失效/);
+
+  // Plain prompt-create-thread without --ray-thread-stdin invokes createThread directly & cancel deletes draft.
+  const plainPrompt = JSON.parse(await new Promise((resolve, reject) => {
+    execFile(process.execPath, [
+      'bin/agent-relay.mjs', 'discord', 'prompt-create-thread', '--name', 'plain-task', '--agent', 'coord',
+      '--channel-id', '500', '--cwd', cwd, '--api-base', 'http://127.0.0.1:' + server.address().port,
+      '--config', cfgPath, '--json',
+    ], { timeout: 5000, env: { ...process.env, RELAY_MOCK_TOKEN: 'mock' } }, (err, stdout, stderr) =>
+      err ? reject(new Error(stderr || stdout)) : resolve(stdout));
+  }));
+  const createdPlain = await clickCt(plainPrompt.draft_id, 'default', 'boss');
+  assert.equal(createdPlain.handled, true);
+  assert.ok(createdPlain.created?.binding?.clone_id);
+  assert.equal(store.findCloneByThread(createdPlain.created.thread.id).runtime_agent, 'agySafe');
+
+  const cancelPrompt = JSON.parse(await new Promise((resolve, reject) => {
+    execFile(process.execPath, [
+      'bin/agent-relay.mjs', 'discord', 'prompt-create-thread', '--name', 'cancel-task', '--agent', 'coord',
+      '--channel-id', '500', '--cwd', cwd, '--api-base', 'http://127.0.0.1:' + server.address().port,
+      '--config', cfgPath, '--json',
+    ], { timeout: 5000, env: { ...process.env, RELAY_MOCK_TOKEN: 'mock' } }, (err, stdout, stderr) =>
+      err ? reject(new Error(stderr || stdout)) : resolve(stdout));
+  }));
+  assert.equal((await clickCt(cancelPrompt.draft_id, 'cancel', 'member')).handled, true);
+  assert.equal(store.readCreateThreadDrafts()[cancelPrompt.draft_id], undefined);
 });

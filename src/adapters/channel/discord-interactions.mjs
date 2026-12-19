@@ -1,6 +1,15 @@
+import { execFile } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
 import { authorizeHumanSender } from '../../core/policy.mjs';
-import { formatThreadPauseNotice } from '../../core/thread-preselect.mjs';
-import { claimInheritedThreadRoute, resolveAllDiscordBindings, resolveBotToken, threadOverrides } from './discord-bindings.mjs';
+import { formatThreadPauseNotice, resolveThreadEngineSelection } from '../../core/thread-preselect.mjs';
+import {
+  claimInheritedThreadRoute,
+  materializeManualThreadClone,
+  resolveAllDiscordBindings,
+  resolveBotToken,
+  threadOverrides,
+} from './discord-bindings.mjs';
 import crypto from 'node:crypto';
 import { getRuntimeAdapter } from '../runtime/registry.mjs';
 import { createEnvelope } from '../../core/envelope.mjs';
@@ -12,6 +21,7 @@ import {
   AGY_ORCHESTRATOR_VIRTUAL_ID,
   buildAgySwitchPresentation,
   classifySwitchConfirmation,
+  detectEmbeddedEffort,
   DEFAULT_AGY_CROSS_MODEL,
   DEFAULT_AGY_CROSS_PLANNER,
   isAgyOrchestratorModel,
@@ -576,6 +586,8 @@ export async function handleDiscordInteraction({
   getCatalogFn = getEngineCatalog,
   buildHandoffFn = buildManagedHandoff,
   switchDrafts = defaultSwitchDrafts,
+  spawnHelperFn = null,
+  createThreadFn = null,
 }) {
   if (!interaction || typeof interaction !== 'object') return { handled: false };
   const interactionId = String(interaction.id || '');
@@ -621,7 +633,7 @@ export async function handleDiscordInteraction({
     return { handled: true, authorized: !denied, error: content };
   };
   const bindings = [...new Set(botBindings.map(b => b.parent_agent || b.agent).filter(Boolean))];
-  const pick = component && /^relay:thread:pick:(\d{1,20}):(default|codex|agy|grok|claude|cancel)$/.exec(customId);
+  const pick = component && /^relay:thread:pick:(\d{1,20}):(approve_high_cost|default|codex|agy|grok|claude|cancel)$/.exec(customId);
   if (pick) {
     const [, tid, choice] = pick;
     const pending = store?.readPendingThreadTurn(tid);
@@ -633,6 +645,7 @@ export async function handleDiscordInteraction({
       String(b.channel_id) === String(parentBinding.channel_id) && b.bot_token_ref === parentBinding.bot_token_ref);
     if (!binding || (bindings.length && !bindings.includes(ownerId)) ||
         !authorizeHumanSender(liveCfg, userId, ownerId, binding).ok) return problem('⛔ 无权选择此子区的引擎。', true);
+    if (choice === 'approve_high_cost' && !owner) return problem('⛔ 仅 Owner 可授权高耗额模式。', true);
     const update = (content, components = []) => respondCallback({ type: INTERACTION_CALLBACK_UPDATE_MESSAGE,
       data: { content, components, allowed_mentions: { parse: [] } } });
     if (choice === 'cancel') {
@@ -641,23 +654,41 @@ export async function handleDiscordInteraction({
       return { handled: true, authorized: true };
     }
     if (store.findCloneByThread(tid) || all.some(b => b.enabled !== false && String(b.channel_id) === tid) ||
-        typeof deliver !== 'function') return problem('子区绑定已变化，语音已保留。');
+        typeof deliver !== 'function') return problem('子区绑定已变化，消息已保留。');
     if ([pending, ...(pending.more || [])].some(item =>
       !authorizeHumanSender(liveCfg, item.envelope.sender.id, ownerId, binding).ok)) {
-      return problem('原发送者权限已变化，语音已保留。', true);
+      return problem('原发送者权限已变化，消息已保留。', true);
     }
-    const route = claimInheritedThreadRoute({ store, config: liveCfg, ownerId, parentBinding: binding,
-      threadId: tid, explicitEngine: choice === 'default' ? '' : choice });
+    const route = claimInheritedThreadRoute({
+      store,
+      config: liveCfg,
+      ownerId,
+      parentBinding: binding,
+      threadId: tid,
+      firstMessageText: choice === 'approve_high_cost' ? (pending.firstMessageText || '') : '',
+      explicitEngine: choice === 'default' || choice === 'approve_high_cost' ? '' : choice,
+      allowHighCost: choice === 'approve_high_cost',
+    });
     if (!route.ok) {
-      await update(formatThreadPauseNotice(route, { ownerId }) + ' 已保留语音。', interaction.message?.components);
+      await update(formatThreadPauseNotice(route, { ownerId }) + ' 消息已保留。', interaction.message?.components);
       return { handled: true, authorized: true };
     }
     const retained = store.takePendingThreadTurn(tid);
     if (!retained) return problem('本次选择已处理。');
+    await materializeManualThreadClone({
+      store,
+      config: liveCfg,
+      ownerId,
+      parentBinding: binding,
+      threadId: tid,
+      parentChannelId: retained.parentChannelId || binding.channel_id,
+      threadName: retained.threadName || '',
+      route,
+    });
     const { more = [], ...first } = retained;
     const turns = [first, ...more];
     try {
-      await update('✅ 已锁定引擎并开始处理首条语音');
+      await update('✅ 已锁定引擎并开始处理已保留的首条消息');
     } catch (err) {
       store.log('DISCORD_THREAD_PICK_CALLBACK_ERR ' + err.message);
     }
@@ -678,6 +709,168 @@ export async function handleDiscordInteraction({
       }
     }
     return { handled: true, authorized: true };
+  }
+  const ctPick = component && /^relay:ct:([A-Za-z0-9_-]{4,32}):(approve_high_cost|default|codex|agy|grok|claude|cancel)$/.exec(customId);
+  if (ctPick) {
+    const [, draftId, choice] = ctPick;
+    const draftSnapshot = store?.readCreateThreadDrafts?.()?.[draftId];
+    if (!draftSnapshot || String(draftSnapshot.parentChannelId) !== channelId) {
+      return problem('本次创建子区请求已失效。');
+    }
+    const ownerId = String(draftSnapshot.ownerId || '').trim();
+    const all = resolveAllDiscordBindings(liveCfg, store);
+    const binding = all.find(b => b.enabled !== false && b.agent === ownerId &&
+      String(b.channel_id) === String(draftSnapshot.parentChannelId) &&
+      (!draftSnapshot.botTokenRef || b.bot_token_ref === draftSnapshot.botTokenRef));
+    if (!binding || (bindings.length && !bindings.includes(ownerId)) ||
+        !authorizeHumanSender(liveCfg, userId, ownerId, binding).ok) {
+      return problem('⛔ 无权在此父频道创建子区。', true);
+    }
+    if (choice === 'approve_high_cost' && !owner) {
+      return problem('⛔ 仅 Owner 可授权高耗额模式。', true);
+    }
+    const claim = store.updateCreateThreadDrafts(drafts => {
+      const cur = drafts[draftId];
+      if (!cur || cur.consuming) return null;
+      if (choice === 'cancel') {
+        delete drafts[draftId];
+        return { cancelled: true, draft: cur };
+      }
+      drafts[draftId] = { ...cur, consuming: true, updatedAt: Date.now() };
+      return { cancelled: false, draft: cur };
+    });
+    if (!claim) return problem('本次创建请求已处理或已过期。');
+    const update = (content, components = []) => respondCallback({
+      type: INTERACTION_CALLBACK_UPDATE_MESSAGE,
+      data: { content, components, allowed_mentions: { parse: [] } },
+    });
+    if (claim.cancelled) {
+      await update(`已取消创建子区「${claim.draft.name}」。`);
+      return { handled: true, authorized: true };
+    }
+
+    const draft = claim.draft;
+    const allowHighCost = choice === 'approve_high_cost';
+    const selection = resolveThreadEngineSelection({
+      config: liveCfg,
+      store,
+      ownerId,
+      parentBinding: binding,
+      explicitEngine: allowHighCost ? draft.engine : (choice === 'default' ? '' : choice),
+      explicitModel: allowHighCost ? draft.model : '',
+      explicitEffort: allowHighCost ? draft.effort : '',
+      requestedCwd: draft.cwd || '',
+      allowHighCost,
+    });
+    if (!selection.ok) {
+      store.updateCreateThreadDrafts(drafts => {
+        if (drafts[draftId]) drafts[draftId] = { ...draft, consuming: false, updatedAt: Date.now() };
+      });
+      await update(
+        formatThreadPauseNotice(selection, { ownerId }) + ' 请重新选择可用选项或取消。',
+        interaction.message?.components || []
+      );
+      return { handled: true, authorized: true };
+    }
+
+    const appId = String(interaction.application_id || '');
+    const patchOriginal = async (content, components = []) => {
+      const res = await rest('PATCH', `/webhooks/${appId}/${interactionToken}/messages/@original`, token, {
+        content, components, allowed_mentions: { parse: [] },
+      }, 3, apiBase);
+      if (!res.ok) {
+        throw new Error(`Discord interaction patch HTTP ${res.status}: ${String(res.raw || '').slice(0, 200)}`);
+      }
+      return res;
+    };
+
+    try {
+      if (draft.rayThread) {
+        await update(`⏳ 正在按授权引擎 \`${selection.runtime_agent}\` 创建子区「${draft.name}」并启动工作目录...`);
+        const runSpawn = spawnHelperFn || ((bin, args) => new Promise((resolve, reject) => {
+          execFile(bin, args, { timeout: 90_000, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+            if (err) return reject(new Error(String(stderr || stdout || err.message).trim().slice(0, 300)));
+            try { resolve(JSON.parse(String(stdout || '').trim())); }
+            catch { reject(new Error('invalid_spawn_helper_output')); }
+          });
+        }));
+        const spawnBin = process.env.AGENT_RELAY_SPAWN_CMD || path.join(os.homedir(), '.local', 'bin', 'ray-thread');
+        const args = [
+          'spawn',
+          '--parent', ownerId,
+          '--channel-id', String(draft.parentChannelId),
+          '--name', draft.name,
+          '--goal', draft.rayThread.goal,
+          '--bind', selection.runtime_agent,
+          ...(selection.model ? ['--model', selection.model] : []),
+          ...(selection.effort && !detectEmbeddedEffort(selection.model) && !isAgyOrchestratorModel(selection.model)
+            ? ['--effort', selection.effort] : []),
+          ...(draft.rayThread.acceptance ? ['--acceptance', draft.rayThread.acceptance] : []),
+          ...(draft.cwd ? ['--cwd', draft.cwd] : []),
+          ...(draft.slug ? ['--slug', draft.slug] : []),
+          ...(draft.trustDomain ? ['--trust-domain', draft.trustDomain] : []),
+          ...(draft.starter ? ['--starter', draft.starter] : []),
+          ...(allowHighCost ? ['--allow-high-cost'] : []),
+          ...(draft.rayThread.no_bootstrap ? ['--no-bootstrap'] : []),
+          '--no-prompt',
+        ];
+        const spawned = await runSpawn(spawnBin, args, { draft, selection });
+        store.updateCreateThreadDrafts(drafts => { delete drafts[draftId]; });
+        const tid = String(spawned?.thread_id || '').replace(/^discord:thread:/, '');
+        const cloneId = String(spawned?.clone_id || '');
+        const summaryText = `✅ 已按授权创建子区 ${tid ? `<#${tid}>` : draft.name}（\`${cloneId || selection.runtime_agent}\` · 引擎 \`${selection.runtime_agent}\`）`;
+        await patchOriginal(summaryText);
+        return { handled: true, authorized: true, created: spawned };
+      }
+
+      const runCreateThread = createThreadFn || (async (opts) => {
+        const { DiscordChannelAdapter } = await import('./discord.mjs');
+        const adapter = new DiscordChannelAdapter();
+        return adapter.createThread(opts);
+      });
+      const restJsonAdapter = async (method, reqPath, tok, payload, base) => {
+        const res = await rest(method, reqPath, tok, payload, 2, base);
+        if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, raw: res.raw });
+        return res.data;
+      };
+      const created = await runCreateThread({
+        config: liveCfg,
+        store,
+        token,
+        tokenRef: draft.botTokenRef || binding.bot_token_ref || '',
+        agent: ownerId,
+        channelId: draft.parentChannelId,
+        name: draft.name,
+        bindAgent: selection.runtime_agent,
+        preselected: true,
+        model: selection.model || '',
+        effort: selection.effort || '',
+        orchestratorPlanner: selection.orchestrator_planner || draft.orchestratorPlanner || '',
+        allowHighCost,
+        slug: draft.slug || '',
+        owner: ownerId,
+        cwd: draft.cwd || '',
+        trustDomain: draft.trustDomain || '',
+        isPrivate: Boolean(draft.isPrivate),
+        autoArchiveMinutes: draft.autoArchiveMinutes || 10080,
+        starter: draft.starter || '',
+        apiBase,
+        restJson: restJsonAdapter,
+      });
+      store.updateCreateThreadDrafts(drafts => { delete drafts[draftId]; });
+      const tid = String(created?.thread?.id || '');
+      const cloneId = String(created?.binding?.clone_id || '');
+      await update(`✅ 已按授权创建子区 ${tid ? `<#${tid}>` : draft.name}（\`${cloneId || selection.runtime_agent}\` · 引擎 \`${selection.runtime_agent}\`）`);
+      return { handled: true, authorized: true, created };
+    } catch (err) {
+      store.updateCreateThreadDrafts(drafts => {
+        drafts[draftId] = { ...draft, consuming: false, updatedAt: Date.now() };
+      });
+      const msg = `⚠️ 创建子区失败：${err?.message || err}。原配置已保留，可重试或取消。`;
+      if (draft.rayThread && appId) await patchOriginal(msg, interaction.message?.components || []);
+      else await update(msg, interaction.message?.components || []);
+      return { handled: true, authorized: true, error: String(err?.message || err) };
+    }
   }
   const coordinator = liveCfg.watchdog?.notify_agent;
   if (cmdName === 'flow' && (!coordinator || !bindings.includes(coordinator))) {

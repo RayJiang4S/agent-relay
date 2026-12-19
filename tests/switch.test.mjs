@@ -836,12 +836,25 @@ const control = (card, action) => card.components.flatMap(row => row.components)
 const task = { clone_id: 'worker/a', owner: 'worker', runtime_agent: 'worker', channel_id: 'task', thread_id: 'task', status: 'waiting' };
 
 test('desktop switch is private, read-only and scoped to the active bot', async t => {
-  const { invoke, binding } = switchFixture(t);
+  const { store, invoke, binding } = switchFixture(t);
+  const techLeakRe = /PID|wait-queue|listening|busy_grace|conversation:\/\/|ref-test|安全域|trust_domain/i;
+  await store.writeListenerState('desktop', { pid: process.pid, armed_at: Date.now() });
   const card = await invoke('switch', null, 'main');
   assert.equal(card.flags, 64);
   assert.equal(card.components, undefined);
-  assert.match(card.embeds[0].title, /只读/);
-  assert.match(card.embeds[0].description, /wait-queue.*ref-test.*模型未知.*不猜测/s);
+  assert.equal(card.embeds[0].title, 'Desktop 主频道 · 只读');
+  assert.match(card.embeds[0].description, /Desktop · AGY 桌面版 · 在线.*当前模型请在 AGY 桌面端查看或切换.*要单独调整分身，请在任务 Thread 中使用 \/switch/s);
+  assert.doesNotMatch(card.embeds[0].title + '\n' + card.embeds[0].description, techLeakRe);
+
+  await store.writeListenerState('desktop', { busy_until: Date.now() + 30_000 });
+  const busyCard = await invoke('switch', null, 'main');
+  assert.match(busyCard.embeds[0].description, /AGY 桌面版 · 处理中/);
+  assert.doesNotMatch(busyCard.embeds[0].description, techLeakRe);
+
+  await store.writeListenerState('desktop', { busy_until: Date.now() - 1000 });
+  const offlineCard = await invoke('switch', null, 'main');
+  assert.match(offlineCard.embeds[0].description, /AGY 桌面版 · 离线/);
+
   assert.match((await invoke('switch', null, 'main', 'reader')).content, /仅 Owner/);
   assert.match((await invoke('switch', null, 'other')).content, /未绑定/);
   assert.match((await invoke('switch', null, 'main', 'admin', { ...binding, bot_token_ref: 'other' })).content, /未绑定/);
@@ -867,7 +880,7 @@ test('coordinator bot /switch reads peer desktop and CLI main channels safely wi
   ];
   initConfig.agents = {
     coord: { runtime: 'wait-queue', name: '协调员', trust_domain: 'personal' },
-    'desktop-b': { runtime: 'wait-queue', name: '桌面成员B', trust_domain: 'personal' },
+    'desktop-b': { runtime: 'wait-queue', name: '🧪 桌面成员B', trust_domain: 'personal' },
     desktop: { runtime: 'wait-queue', name: '桌面成员A', trust_domain: 'personal' },
     'cli-fixed': { runtime: 'agy-cli', name: 'CLI固定', trust_domain: 'personal', runtime_options: { model: 'gemini-4-neon-high', reasoning_effort: 'high' } },
     'cli-unfixed': { runtime: 'agy-cli', name: 'CLI未固定', trust_domain: 'family_restricted' },
@@ -896,19 +909,24 @@ test('coordinator bot /switch reads peer desktop and CLI main channels safely wi
     return { res, body: calls.at(-1)?.data || calls.at(-1) };
   };
 
+  const forbiddenDetails = /PID|wait-queue|listening|conversation:\/\/|安全域|agy-cli/i;
   for (const ch of ['ch-coord', 'ch-b', 'ch-cli-fixed', 'ch-cli-unfixed']) {
     const out = await call({ channel_id: ch });
     assert.equal(out.res.handled, true);
     assert.equal(out.body.flags, 64);
     assert.equal(out.body.components, undefined);
-    assert.match(out.body.embeds[0].title, /只读/);
+    assert.match(out.body.embeds[0].title, /主频道 · 只读$/);
+    assert.doesNotMatch(out.body.embeds[0].title + '\n' + out.body.embeds[0].description, forbiddenDetails);
   }
   const bCard = await call({ channel_id: 'ch-b' });
-  assert.match(bCard.body.embeds[0].description, /桌面成员B.*AGY Desktop · wait-queue.*模型未知.*不猜测/s);
+  assert.equal(bCard.body.embeds[0].title, '🧪 桌面成员B 主频道 · 只读');
+  assert.match(bCard.body.embeds[0].description, /🧪 桌面成员B · AGY 桌面版 · (在线|离线|处理中|状态未知).*当前模型请在 AGY 桌面端查看或切换.*要单独调整分身，请在任务 Thread 中使用 \/switch/s);
   const fixedCard = await call({ channel_id: 'ch-cli-fixed' });
-  assert.match(fixedCard.body.embeds[0].description, /CLI固定.*gemini-4-neon-high.*不允许从主频道修改配置或切换引擎/s);
+  assert.equal(fixedCard.body.embeds[0].title, 'CLI固定 主频道 · 只读');
+  assert.match(fixedCard.body.embeds[0].description, /CLI固定 · AGY CLI · 就绪.*默认模型：gemini-4-neon-high（仅配置默认值，非实际运行回执）.*默认思考强度：高（high）（仅配置默认值）.*要单独调整分身，请在任务 Thread 中使用 \/switch/s);
   const unfixedCard = await call({ channel_id: 'ch-cli-unfixed' });
-  assert.match(unfixedCard.body.embeds[0].description, /CLI未固定.*未固定（实际运行模型未知，不猜测）.*仅 Thread 任务分身内可执行 \/switch/s);
+  assert.equal(unfixedCard.body.embeds[0].title, 'CLI未固定 主频道 · 只读');
+  assert.match(unfixedCard.body.embeds[0].description, /CLI未固定 · AGY CLI · 就绪.*默认模型：未固定（实际运行模型未单独回传，不猜测）.*要单独调整分身，请在任务 Thread 中使用 \/switch/s);
 
   // Rejections: non-coordinator bot, non-owner, DM, cross-guild, unmapped channel, ambiguous, disabled, denied target, forged button
   assert.match((await call({ channel_id: 'ch-b', botBindings: [cliFixedBinding] })).body.content, /未绑定/);
@@ -930,7 +948,7 @@ test('coordinator bot /switch reads peer desktop and CLI main channels safely wi
   };
   const partialOk = await call({ channel_id: 'ch-b', map: partialGuilds, resolveChannelGuildFn: resolveMock });
   assert.equal(partialOk.body.flags, 64);
-  assert.match(partialOk.body.embeds[0].description, /桌面成员B/);
+  assert.match(partialOk.body.embeds[0].description, /🧪 桌面成员B/);
   assert.equal(verifiedCalls.length, 1);
   assert.deepEqual(verifiedCalls[0], { agent: 'desktop-b', token: 'tok-b', channelId: 'ch-b' });
   // Second call hits cached partialGuilds without re-querying

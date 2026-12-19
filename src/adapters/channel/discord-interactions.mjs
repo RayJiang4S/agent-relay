@@ -4,7 +4,7 @@ import { createEnvelope } from '../../core/envelope.mjs';
 import { loadConfig } from '../../core/config.mjs';
 import { buildManagedHandoff, inspectHandoffReadiness } from '../../core/handoff.mjs';
 import { collectQuota, resolveQuotaBins } from '../../core/quota.mjs';
-import { collectStatusSummary } from '../../core/status.mjs';
+import { collectStatusSummary, safeRuntimeStatus } from '../../core/status.mjs';
 import { authorizeHumanSender } from '../../core/policy.mjs';
 import {
   AGY_ORCHESTRATOR_VIRTUAL_ID,
@@ -708,8 +708,15 @@ export async function handleDiscordInteraction({
         }
         const targetAuth = guildOk ? authorizeHumanSender(liveCfg, userId, binding.agent, binding) : { ok: false };
         if (guildOk && targetAuth.ok) {
-          const card = switchDesktopReadOnlyPanel(binding.agent, liveCfg.agents[binding.agent],
-            store?.getListenerStatus?.(binding.agent));
+          let mainStatus = null;
+          if (typeof store?.readListenerState === 'function' || typeof store?.getListenerStatus === 'function') {
+            try {
+              mainStatus = safeRuntimeStatus(binding.agent, liveCfg.agents[binding.agent], store).status;
+            } catch {
+              mainStatus = store?.getListenerStatus?.(binding.agent) || null;
+            }
+          }
+          const card = switchDesktopReadOnlyPanel(binding.agent, liveCfg.agents[binding.agent], mainStatus);
           await respondCallback({ type: INTERACTION_CALLBACK_CHANNEL_MESSAGE,
             data: { ...card, flags: EPHEMERAL_FLAG, allowed_mentions: { parse: [] } } });
           store?.recordMetric?.('slash_ok', 1);

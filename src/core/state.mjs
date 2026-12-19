@@ -24,7 +24,7 @@ function assertSafeAgentId(agentId) {
 }
 
 export class RelayStateStore {
-  constructor({ stateDir, attachmentDir, attachmentRetentionDays = 7, quietStdout = false }) {
+  constructor({ stateDir, attachmentDir, attachmentRetentionDays = 7, quietStdout = false, readOnly = false }) {
     this.stateDir = stateDir;
     this.queueDir = path.join(stateDir, 'queues');
     this.listenerDir = path.join(stateDir, 'listeners');
@@ -38,7 +38,8 @@ export class RelayStateStore {
     this.attachmentDir = attachmentDir;
     this.attachmentRetentionMs = attachmentRetentionDays * 24 * 60 * 60 * 1000;
     this.quietStdout = Boolean(quietStdout);
-    this.ensureDirs();
+    this.threadRoutesFile = path.join(stateDir, 'thread-routes.json');
+    if (!readOnly) this.ensureDirs();
   }
 
   ensureDirs() {
@@ -875,11 +876,67 @@ export class RelayStateStore {
     });
   }
 
+  _threadRoutes() {
+    try {
+      const routes = JSON.parse(fs.readFileSync(this.threadRoutesFile, 'utf8'));
+      if (!routes || typeof routes !== 'object' || Array.isArray(routes)) throw new Error('invalid_thread_routes');
+      return routes;
+    } catch (err) {
+      if (err.code === 'ENOENT') return {};
+      throw err;
+    }
+  }
+
+  readThreadRoute(threadId) {
+    const routes = this._threadRoutes();
+    const key = String(threadId).replace(/^discord:thread:/, '');
+    return Object.hasOwn(routes, key) ? routes[key] : null;
+  }
+
+  clearThreadRoute(threadId) {
+    return this._updateThreadRoute(threadId, null);
+  }
+
+  claimThreadRoute(threadId, buildRouteFn) {
+    if (typeof buildRouteFn !== 'function') throw new Error('missing_thread_route_builder');
+    return this._updateThreadRoute(threadId, buildRouteFn);
+  }
+
+  _updateThreadRoute(threadId, buildRouteFn) {
+    const key = String(threadId || '').replace(/^discord:thread:/, '');
+    if (!key) throw new Error('missing_thread_id');
+    return this._withStateLock(this.threadRoutesFile, () => {
+      const routes = this._threadRoutes();
+      if (buildRouteFn && Object.hasOwn(routes, key)) return routes[key];
+      if (buildRouteFn) {
+        const route = buildRouteFn();
+        if (route?.then) throw new Error('thread_route_builder_must_be_synchronous');
+        if (!route || route.ok === false) return route;
+        Object.defineProperty(routes, key, { value: route, enumerable: true });
+      } else {
+        if (!Object.hasOwn(routes, key)) return null;
+        delete routes[key];
+      }
+      const tmp = this.threadRoutesFile + '.tmp.' + process.pid;
+      fs.writeFileSync(tmp, JSON.stringify(routes) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, this.threadRoutesFile);
+      return routes[key] || null;
+    });
+  }
+
+  setThreadDormancy({ threadId, archived = false, locked = false }) {
+    return this.transitionCloneStatus({ threadId }, cur => {
+      const patch = { dormant: Boolean(archived || locked), thread_archived: Boolean(archived), thread_locked: Boolean(locked) };
+      return Object.keys(patch).some(k => cur[k] !== patch[k]) ? patch : null;
+    });
+  }
+
   async archiveClone(cloneId) {
     const existing = this.readClones({ includeArchived: true }).find((c) => c.clone_id === cloneId);
     if (existing?.handoff_managed && existing.handoff_path) {
       this.cleanupManagedHandoff(existing.handoff_path);
     }
+    if (existing?.channel_id) this.clearThreadRoute(existing.channel_id);
     return this.updateClone(cloneId, { status: 'archived', pending_handoff: false, handoff_path: '', handoff_managed: false, pending_switch: null });
   }
 

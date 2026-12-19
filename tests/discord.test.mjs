@@ -1006,7 +1006,7 @@ test('Discord 0-token slash commands sync cleanly, enforce authorization & defer
   }
 });
 
-test('Discord Threads isolate push runtime thread_sessions, inherit_parent_threads covers sub-threads & Forum posts, and archival cleans up sessions', async () => {
+test('Discord Threads isolate push runtime thread_sessions, inherit_parent_threads covers sub-threads & Forum posts, and deletion cleans up sessions', async () => {
   const http = await import('node:http');
   const { DiscordChannelAdapter, cleanupThreadState, matchDiscordInboundBindings } = await import(
     '../src/adapters/channel/discord.mjs'
@@ -1181,8 +1181,8 @@ console.log(JSON.stringify({ session_id: outSid, result: 'Reply for ' + cid }));
     assert.ok(stBefore.thread_sessions['discord:thread:9001']);
     assert.ok(stBefore.thread_sessions['discord:thread:9005']);
 
-    // Capability C: THREAD_UPDATE(archived=true) / cleanupThreadState prunes binding + thread_sessions for 9001 only
-    const cleaned = await cleanupThreadState({ store, threadId: '9001', reason: 'THREAD_UPDATE(archived)' });
+    // Capability C: THREAD_DELETE / cleanupThreadState prunes binding + thread_sessions for 9001 only
+    const cleaned = await cleanupThreadState({ store, threadId: '9001', reason: 'THREAD_DELETE' });
     assert.deepEqual(cleaned.unboundAgents, ['agy-worker']);
     assert.deepEqual(cleaned.prunedSessions, ['agy-worker']);
 
@@ -2448,4 +2448,107 @@ test('quota card handles dual-window Codex cross-day 5h reset and labels 5h-only
   }, 'all');
   assert.match(fiveHourOnly.description, /\*\*💎 Gemini（AGY）\*\*\n🟩{9}⬜ \*\*92%\*\*（5小时）\n明天 02:30 重置 · 还剩2小时42分钟/u);
   assert.match(fiveHourOnly.description, /\*\*⚡ Codex Pro\*\*\n🟩{9}⬜ \*\*88%\*\*（5小时）\n明天 02:30 重置 · 还剩2小时42分钟/u);
+});
+
+function threadGateway(t) {
+  const { store } = interactionFixture(t);
+  const adapter = new DiscordChannelAdapter();
+  const original = globalThis.WebSocket;
+  let receive;
+  globalThis.WebSocket = class {
+    addEventListener(type, fn) { if (type === 'message') receive = fn; }
+    close() {}
+  };
+  t.after(() => { adapter.stop(); globalThis.WebSocket = original; });
+  const binding = { agent: 'owner', channel_id: '10', bot_token_ref: 'mock', inherit_parent_threads: true };
+  const bindings = [binding];
+  const config = { configPath: path.join(store.stateDir, 'unused.json'), attachment_dir: store.stateDir,
+    users: { user: { allowed_agents: ['*'] } }, channels: { discord: { bindings } },
+    agents: { owner: { runtime: 'wait-queue', trust_domain: 'personal', cwd: process.cwd() } } };
+  const delivered = [], jobs = [], requests = [], logs = [];
+  const enqueue = store.enqueueOutbox.bind(store);
+  store.enqueueOutbox = job => { jobs.push(job); return enqueue(job); };
+  store.log = line => logs.push(line);
+  adapter._startTokenGroup({ bindings, tokenRefs: new Set(['mock']), token: 'mock' }, config, store,
+    async item => { delivered.push(item); return { delivered: 'dispatched', status: { alive: true } }; },
+    { rest: async (...args) => { requests.push(args); return { ok: true }; } });
+  const emit = (type, d) => receive({ data: JSON.stringify({ op: 0, t: type, d }) });
+  const update = (id, archived = false) => emit('THREAD_UPDATE', { id, parent_id: '10', thread_metadata: { archived } });
+  const send = (channel_id, id, content, attachments = []) => emit('MESSAGE_CREATE',
+    { channel_id, id, content, attachments, author: { id: 'user' } });
+  return { store, config, delivered, jobs, logs, requests, update, send };
+}
+
+test('manual thread pauses are visible, throttled by reason and never reach the desktop queue', async t => {
+  const { store, config, delivered, jobs, logs, requests, update, send } = threadGateway(t);
+  await update('20');
+  await send('20', '21', 'hello');
+  await send('20', '22', 'hello');
+  assert.equal(jobs.length, 1);
+  assert.match(jobs[0].body, /暂停.*未进入主会话.*后台引擎/);
+  assert.deepEqual(jobs[0], { channel: 'discord', channelId: '20', replyTo: '21', plain: true,
+    agent: 'owner', body: jobs[0].body });
+  config.agents.worker = { runtime: 'codex-exec', allowed_cwds: ['..'] };
+  await send('20', '23', '用 Codex');
+  assert.match(jobs[1].body, /信任域/);
+  config.agents.worker.trust_domain = 'personal';
+  await send('20', '24', '用 Codex');
+  assert.match(jobs[2].body, /目录/);
+  for (const reason of ['no_matching_headless_runtime', 'trust_domain_mismatch', 'cwd_escalation']) {
+    assert.ok(logs.some(line => line.includes(reason)));
+  }
+  assert.equal(requests.length, 0);
+  store.enqueueOutbox = undefined;
+  await update('30');
+  await send('30', '31', 'hello');
+  assert.deepEqual(requests[0].slice(0, 2), ['POST', '/channels/30/messages']);
+  assert.equal(requests[0][3].message_reference.message_id, '31');
+  assert.equal(store.readThreadRoute('20'), null);
+  assert.equal(delivered.length, 0);
+  assert.equal(store.peekCount('owner'), 0);
+});
+
+test('voice locks the inherited worker and parent bot while formal clones survive archive and reopen', async t => {
+  const { enqueueDiscordReply } = await import('../src/cli/daemon.mjs');
+  const { taskPanel } = await import('../src/adapters/channel/discord-panels.mjs');
+  const { store, config, delivered, jobs, update, send } = threadGateway(t);
+  const worker = { runtime: 'agy-cli', trust_domain: 'personal', runtime_options: { cwd: process.cwd() } };
+  config.agents.worker = worker;
+  config.agents.other = { ...worker, runtime: 'codex-exec' };
+  await update('20');
+  await send('20', '21', '', [{ filename: 'voice.ogg', content_type: 'audio/ogg', duration_secs: 2 }]);
+  assert.equal(store.readThreadRoute('20').runtime_agent, 'worker');
+  assert.equal(delivered[0].meta.input_mode, 'voice');
+  assert.equal(delivered[0].meta.voice_duration_secs, 2);
+  await update('20', true);
+  await update('20');
+  await send('20', '22', '/use codex');
+  assert.equal(delivered.length, 2);
+  for (const item of delivered) {
+    assert.equal(item.target, 'worker');
+    assert.equal(item.meta.discord_reply_agent, 'owner');
+    enqueueDiscordReply({ store, latestCfg: config, agentId: item.target, agentCfg: worker, lastHuman: item, replyText: 'ok' });
+  }
+  assert.deepEqual(jobs.map(j => [j.agent, j.channelId, j.replyTo, j.voice]),
+    [['owner', '20', '21', true], ['owner', '20', '22', false]]);
+
+  await store.upsertClone({ owner: 'owner', slug: 'task', runtime_agent: 'worker', channel_id: '30',
+    parent_channel_id: '10', bot_token_ref: 'mock' });
+  const key = 'discord:thread:30';
+  store.writeListenerState('worker', { thread_sessions: { [key]: { session_id: 'preserved' } } });
+  await update('30', true);
+  assert.equal(store.findCloneByThread('30').dormant, true);
+  assert.match(taskPanel(config, store.readClones(), '*', false).embeds[0].description, /💤.*\n.*休眠/);
+  await update('30');
+  assert.equal(store.findCloneByThread('30').dormant, false);
+  await update('30', true);
+  await send('30', '31', '/use codex');
+  assert.equal(store.findCloneByThread('30').dormant, false);
+  assert.equal(store.readThreadRoute('30'), null);
+  const item = delivered[2];
+  assert.equal(item.target, 'worker');
+  assert.equal(item.meta.session_key, key);
+  const spec = await getRuntimeAdapter('agy-cli').buildCommand({ agentCfg: worker, items: [item], prompt: 'hello',
+    sessionKey: item.meta.session_key, prevState: store.readListenerState('worker') });
+  assert.deepEqual(spec.args.slice(spec.args.indexOf('-r'), spec.args.indexOf('-r') + 2), ['-r', 'preserved']);
 });

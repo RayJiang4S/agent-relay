@@ -140,10 +140,11 @@ function menu(custom_id, placeholder, items, page, pinned, selected) {
 }
 
 const TASK_STATES = {
+  dormant: ['💤', '休眠'],
   running: ['🟢', '执行中'], queued: ['⏳', '排队中'], waiting_peer: ['⏳', '等待协作中'],
   waiting: ['💤', '待命中'], done: ['✅', '已完成'], failed: ['🔴', '执行失败'], archived: ['📦', '已归档'],
 };
-const TASK_PRIORITY = ['running', 'queued', 'waiting_peer', 'failed', 'waiting', 'done', 'archived'];
+const TASK_PRIORITY = ['running', 'queued', 'waiting_peer', 'failed', 'waiting', 'dormant', 'done', 'archived'];
 
 function formatRelativeZh(ts, now) {
   if (!Number.isFinite(ts) || ts <= 0 || ts > now + 60_000) return '';
@@ -239,7 +240,7 @@ function buildTaskEmbed(clones, scope, liveCfg, includeArchived, waitingPeers = 
   const counts = new Map();
   const groups = new Map();
   for (const c of clones) {
-    const displayStatus = c.status === 'waiting' && waitingPeers?.has(c.clone_id) ? 'waiting_peer' : c.status;
+    const displayStatus = c.dormant && c.status !== 'archived' ? 'dormant' : c.status === 'waiting' && waitingPeers?.has(c.clone_id) ? 'waiting_peer' : c.status;
     counts.set(displayStatus, (counts.get(displayStatus) || 0) + 1);
     const ts = Math.max(Number(c.last_run_at) || 0, Number(c.updated_at) || 0);
     const time = formatRelativeZh(ts, now);

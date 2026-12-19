@@ -4,6 +4,7 @@ import { RelayStateStore } from '../core/state.mjs';
 
 export const BOOLEAN_FLAGS = new Set([
   'all',
+  'allow-high-cost',
   'empty',
   'force',
   'json',
@@ -144,6 +145,7 @@ Usage:
   agent-relay daemon [--replace] [--quiet] [--config <path>]
   agent-relay daemon reload --drain [--timeout <sec>] [--json] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]
+  agent-relay clones preselect --owner <id> [--thread-id <tid>] [--engine <id|family>] [--model <m>] [--effort <e>] [--text <first_msg>] [--cwd <dir>] [--allow-high-cost] [--json] [--config <path>]
   agent-relay clones list [--owner <id>] [--status <st>] [--all] [--json] [--config <path>]
   agent-relay clones resolve <target> [--from <actor>] [--owner <id>] [--json] [--config <path>]
   agent-relay clones register --owner <id> [--slug <slug>] --runtime-agent <id> [--name <name>] [--thread-id <tid>] [--channel-id <cid>] [--parent-channel-id <cid>] [--cwd <dir>] [--worktree-repo <dir>] [--worktree-path <dir>] [--status <st>] [--trust-domain <domain>] [--allow-peer-to <csv>] [--deny-peer-to <csv>] [--json] [--config <path>]

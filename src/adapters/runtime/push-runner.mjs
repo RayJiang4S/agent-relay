@@ -1,3 +1,5 @@
+export { canonicalPath } from '../../core/session-routing.mjs';
+import { canonicalPath, MAIN_SESSION_KEY, resolveSessionKey, resolveMainSessionDecision } from '../../core/session-routing.mjs';
 import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -184,23 +186,6 @@ export function asList(val) {
   if (Array.isArray(val)) return val.map(String).filter(Boolean);
   if (typeof val === 'string' && val.trim()) return [val.trim()];
   return [];
-}
-
-export function canonicalPath(raw) {
-  const resolved = path.resolve(expandPath(String(raw)));
-  let cur = resolved;
-  const tail = [];
-  while (true) {
-    try {
-      const real = fs.realpathSync(cur);
-      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = path.dirname(cur);
-      if (!parent || parent === cur) return resolved;
-      tail.push(path.basename(cur));
-      cur = parent;
-    }
-  }
 }
 
 export function isPathWithinRoot(targetCanon, rootCanon) {
@@ -635,16 +620,51 @@ function buildSystemPromptPrefix(agentCfg) {
   return parts.join('\n\n');
 }
 
-export function threadLockKey(item) {
+export function resolveResume(runtime, agentCfg, items, prevState, effective, key, resolveSandbox) {
+  const opts = agentCfg.runtime_options || {};
+  const mode = String(opts.session_mode || 'hybrid').trim();
+  const sessionKey = key || latestThreadId(items) || MAIN_SESSION_KEY;
+  const main = mode === 'single' || sessionKey === MAIN_SESSION_KEY;
+  const defaults = { resumeSessionId: '', canContinue: false, paused: false, pauseReason: '', pauseHint: '', legacySessionId: '' };
+  if (mode === 'none' || effective.ephemeral || opts.resume === false) return defaults;
+  if (!main) {
+    const entry = prevState.thread_sessions?.[sessionKey];
+    if (entry?.trust_domain && entry.trust_domain !== agentCfg.trust_domain) return defaults;
+    return { ...defaults, resumeSessionId: resumeThread(entry, effective, opts, runtime, resolveSandbox) };
+  }
+  const decision = resolveMainSessionDecision(prevState, {
+    agentCfg: { ...agentCfg, runtime }, effective, opts, resolveSandbox, resumeThread,
+  });
+  if (decision.status === 'pause') {
+    return { paused: true, pauseReason: decision.reason, pauseHint: decision.hint,
+      legacySessionId: decision.legacySessionId, resumeSessionId: '', canContinue: false };
+  }
+  const resumeSessionId = decision.sessionId;
+  const canContinue = opts.continue !== false && !prevState.main_session && !prevState.session_id && !opts.session_id &&
+    !opts.conversation_id && !Object.keys(prevState.thread_sessions || {}).length &&
+    canonicalPath(prevState.session_cwd || effective.baseCwd || process.cwd()) === canonicalPath(effective.cwd || process.cwd());
+  return { ...defaults, resumeSessionId, canContinue };
+}
+
+function runtimeKey(item, ctx) {
+  return ctx.agentCfg?.runtime_options?.session_mode === 'single' ? MAIN_SESSION_KEY : resolveSessionKey(item, ctx);
+}
+
+export function sessionLockKey(item, ctx = {}) {
+  return 'session:' + runtimeKey(item, ctx);
+}
+
+export function threadLockKey(item, ctx) {
+  if (ctx) return sessionLockKey(item, ctx);
   return typeof item?.thread_id === 'string' && item.thread_id.trim()
     ? `thread:${item.thread_id.trim()}`
     : `channel:${String(item?.channel || 'default').trim() || 'default'}`;
 }
 
 // A shared thread serializes turns, but each reply must have exactly one origin.
-export function batchGroupKey(item) {
+export function batchGroupKey(item, ctx) {
   const origin = item?.source_type === 'agent' ? item?.sender?.id : item?.channel;
-  return `${threadLockKey(item)}\0${String(item?.source_type || 'unknown')}\0${String(origin || '')}`;
+  return `${threadLockKey(item, ctx)}\0${String(item?.source_type || 'unknown')}\0${String(origin || '')}`;
 }
 
 function concurrencyLimit(cfg) {
@@ -779,7 +799,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     }
     const onReply = this._onReplyByAgent.get(agentId);
     const onError = this._onErrorByAgent.get(agentId);
-    const key = threadLockKey(envelope);
+    const key = sessionLockKey(envelope, { config: this._configByAgent.get(agentId), agentCfg });
     let delivered;
     if (opts.awaitCompletion) {
       while (store.peekCount(agentId) || this._activeThreadsByAgent.get(agentId)?.has(key)) {
@@ -845,8 +865,9 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
     const active = this._activeThreadsByAgent.get(agentId) || new Set();
     const limit = concurrencyLimit(agentCfg);
     if (active.size >= limit || !store.peekCount(agentId)) return null;
+    const ctx = { config: this._configByAgent.get(agentId), agentCfg };
     const { items, threadKey } = store.drainBatch(agentId, {
-      busyKeys: active, getThreadKey: threadLockKey, getBatchKey: batchGroupKey, preferHuman: true,
+      busyKeys: active, getThreadKey: item => sessionLockKey(item, ctx), getBatchKey: item => batchGroupKey(item, ctx), preferHuman: true,
     });
     if (!items.length) return null;
     active.add(threadKey);
@@ -935,6 +956,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
       const startedAt = Date.now();
       const clone = await store.transitionCloneStatus?.({ threadId: lastThreadId, runtimeAgent: agentId },
         () => ({ status: 'running', last_run_at: startedAt, last_error: '' }));
+      const sessionKey = runtimeKey(lastItem, { config: this._configByAgent.get(agentId), agentCfg, clone });
       const handoffInjected = Boolean(clone?.pending_handoff && clone.handoff_path);
       const finishClone = async (ok, error, aborted = false) => {
         if (!clone) return;
@@ -1039,7 +1061,24 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
             },
           });
         }
-        spec = await this.buildCommand({ agentId, agentCfg, prompt, items: buildItems, store, prevState: prev, memoryOnly: Boolean(previousText) });
+        spec = await this.buildCommand({ sessionKey, agentId, agentCfg, prompt, items: buildItems, store, prevState: prev, memoryOnly: Boolean(previousText) });
+        if (spec?.paused === true) {
+          const reason = spec.pauseReason || 'paused';
+          store.updateListenerState(agentId, cur => ({ ...cur, last_error: reason, updated_at: Date.now() }));
+          store.log(`PUSH_PAUSED agent=${agentId} reason=${reason} legacy_session=${spec.legacySessionId || ''}`);
+          const effectiveOnReply = typeof onReply === 'function' ? onReply : this._onReplyByAgent.get(agentId);
+          const context = { agentId, agentCfg, items, store };
+          try {
+            if (lastItem?.source_type === 'human' && effectiveOnReply) {
+              await effectiveOnReply({ ...context, replyText: spec.pauseHint });
+            } else {
+              await effectiveOnError?.({ ...context, error: spec.pauseHint });
+            }
+          } catch (err) {
+            store.log(`PUSH_PAUSE_NOTICE_ERR agent=${agentId} ${err.message}`);
+          }
+          return;
+        }
         spec.env = {
           ...spec.env,
           AGENT_RELAY_INBOUND_HOP: String(inboundHop),
@@ -1108,14 +1147,18 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
             updated_at: finishedAt,
           };
           if (!ok || isEphemeral) return state;
-          if (parsed.sessionId) state.session_id = parsed.sessionId;
-          if (spec.sessionMeta?.cwd) state.session_cwd = spec.sessionMeta.cwd;
-          if (parsed.sessionId && lastThreadId) {
-            const sessions = { ...cur.thread_sessions, [lastThreadId]: {
-              session_id: parsed.sessionId, ...spec.sessionMeta, updated_at: finishedAt,
-            } };
+          const trust_domain = String(agentCfg.trust_domain || '');
+          const entry = { session_id: parsed.sessionId || '', ...spec.sessionMeta, trust_domain, updated_at: finishedAt };
+          if (sessionKey === MAIN_SESSION_KEY) {
+            entry.session_id ||= state.main_session?.session_id || '';
+            state.main_session = entry;
+            state.session_id = entry.session_id;
+            state.session_cwd = entry.cwd;
+            state.session_trust_domain = trust_domain;
+          } else if (parsed.sessionId) {
+            const sessions = { ...cur.thread_sessions, [sessionKey]: entry };
             state.thread_sessions = Object.fromEntries(Object.entries(sessions)
-              .sort((a, b) => (a[1]?.updated_at || 0) - (b[1]?.updated_at || 0)).slice(-50));
+              .sort((a, b) => (a[1]?.updated_at || 0) - (b[1]?.updated_at || 0)).slice(-200));
           }
           return state;
         });
@@ -1138,8 +1181,8 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
                 agentCfg,
                 items,
                 replyText: parsed.replyText,
-                sessionId: parsed.sessionId || (lastThreadId
-                  ? next.thread_sessions?.[lastThreadId]?.session_id
+                sessionId: parsed.sessionId || (sessionKey !== MAIN_SESSION_KEY
+                  ? next.thread_sessions?.[sessionKey]?.session_id
                   : next.session_id) || '',
                 store,
               });

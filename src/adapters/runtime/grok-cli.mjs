@@ -5,12 +5,10 @@ import path from 'node:path';
 import { expandPath } from '../../core/config.mjs';
 import {
   asList,
-  canonicalPath,
   isEffortAllowed,
   isModelAllowed,
-  latestThreadId,
   PushRuntimeAdapter,
-  resumeThread,
+  resolveResume,
   sessionMetadata,
   resolveAddDirs,
   resolveAllowedPath,
@@ -154,37 +152,15 @@ export class GrokCliRuntimeAdapter extends PushRuntimeAdapter {
     super('grok-cli');
   }
 
-  async buildCommand({ agentCfg, prompt, memoryOnly = false, items = [], prevState = {} }) {
+  async buildCommand({ sessionKey, agentCfg, prompt, memoryOnly = false, items = [], prevState = {} }) {
     const opts = agentCfg?.runtime_options || {};
     const effective = resolveGrokCliOverrides(agentCfg, items);
     const bin = opts.command ? expandPath(String(opts.command)) : 'grok';
 
-    const sessionMode = String(opts.session_mode || (opts.session_id ? 'single' : 'thread')).trim();
-    const lastThreadId = latestThreadId(items);
-
-    let resumeSessionId = '';
-    if (!effective.ephemeral && opts.resume !== false) {
-      if (sessionMode === 'thread') {
-        const entry = lastThreadId ? prevState?.thread_sessions?.[lastThreadId] : null;
-        resumeSessionId = resumeThread(entry, effective, opts, 'grok-cli', resolveSandbox);
-      } else if (sessionMode === 'single') {
-        const candidate = opts.session_id
-          ? String(opts.session_id).trim()
-          : prevState?.session_id
-            ? String(prevState.session_id).trim()
-            : '';
-        if (candidate) {
-          const baseCwdCanon = canonicalPath(effective.baseCwd || process.cwd());
-          const nextCwdCanon = canonicalPath(effective.cwd || process.cwd());
-          const cwdChanged = effective.overrides.cwd !== undefined && baseCwdCanon !== nextCwdCanon;
-          const sandboxChanged = effective.overrides.sandbox !== undefined && effective.baseSandbox !== effective.sandbox;
-          if (!cwdChanged && !sandboxChanged) {
-            resumeSessionId = candidate;
-          }
-        }
-      }
-    }
-
+    const resumeInfo = resolveResume(
+      'grok-cli', agentCfg, items, prevState, effective, sessionKey, resolveSandbox);
+    if (resumeInfo.paused) return { ...resumeInfo, args: [] };
+    const { resumeSessionId, canContinue } = resumeInfo;
     const promptFile = memoryOnly ? '' : path.join(
       os.tmpdir(),
       `agent-relay-grok-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.txt`
@@ -196,7 +172,7 @@ export class GrokCliRuntimeAdapter extends PushRuntimeAdapter {
 
     if (resumeSessionId) {
       args.push('-r', resumeSessionId);
-    } else if (opts.continue === true && !effective.ephemeral && !(sessionMode === 'thread' && prevState?.thread_sessions?.[lastThreadId])) {
+    } else if (opts.continue === true && canContinue) {
       args.push('-c');
     }
 

@@ -59,6 +59,8 @@ export function normalizeClone(record, existing = []) {
     pending_switch: record.pending_switch && typeof record.pending_switch === 'object' && !Array.isArray(record.pending_switch)
       ? { ...record.pending_switch, orchestrator_planner: text(record.pending_switch.orchestrator_planner) }
       : null,
+    dormant: Boolean(record.dormant), thread_archived: Boolean(record.thread_archived),
+    thread_locked: Boolean(record.thread_locked),
     status, trust_domain: text(record.trust_domain),
     allow_peer_to: record.allow_peer_to ?? [], deny_peer_to: record.deny_peer_to ?? [],
     created_at: record.created_at ?? Date.now(), updated_at: record.updated_at ?? record.created_at ?? Date.now(),

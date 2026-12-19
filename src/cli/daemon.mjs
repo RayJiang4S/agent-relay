@@ -17,6 +17,34 @@ import {
 } from '../core/watchdog.mjs';
 import { makeStore } from './flags.mjs';
 
+export function enqueueDiscordReply({ store, latestCfg, agentId, agentCfg, lastHuman, replyText }) {
+  const replyAgent = String(lastHuman.meta?.discord_reply_agent || agentId);
+  const bindings = resolveAllDiscordBindings(latestCfg, store);
+  const matched =
+    bindings.find(
+      (b) => b && b.enabled !== false && String(b.agent) === replyAgent && String(b.label || '') === String(lastHuman.channel)
+    ) ||
+    bindings.find((b) => b && b.enabled !== false && String(b.agent) === replyAgent);
+  const voice = Boolean(agentCfg?.runtime_options?.reply_voice || lastHuman.meta?.input_mode === 'voice');
+  const channelId = lastHuman.meta?.discord_channel_id
+    ? String(lastHuman.meta.discord_channel_id)
+    : matched?.channel_id
+      ? String(matched.channel_id)
+      : '';
+  const replyTo = lastHuman.id && lastHuman.id !== '-' ? String(lastHuman.id) : '';
+  const job = store.enqueueOutbox({
+    channel: 'discord',
+    agent: replyAgent,
+    channelId,
+    body: replyText,
+    replyTo,
+    voice,
+    withText: Boolean(agentCfg?.runtime_options?.reply_with_text),
+  });
+  store.log(`PUSH_AUTOREPLY_ENQUEUED id=${job} agent=${replyAgent} voice=${voice} chars=${replyText.length}`);
+  return channelId;
+}
+
 export function surfaceCallbacks({ store, items, replyText, humanChannel, triggerOutbox }) {
   if (!replyText?.trim() || replyText.trim() === 'NO_REPLY') return;
   const seen = new Set();
@@ -224,30 +252,7 @@ export async function cmdDaemon(positionals = [], flags = {}) {
       if (lastHuman) {
         let latestCfg = liveCfgFallback;
         try { latestCfg = loadConfig(config.configPath); } catch {}
-        const bindings = resolveAllDiscordBindings(latestCfg, store);
-        const matched =
-          bindings.find(
-            (b) => b && b.enabled !== false && String(b.agent) === String(agentId) && String(b.label || '') === String(lastHuman.channel)
-          ) ||
-          bindings.find((b) => b && b.enabled !== false && String(b.agent) === String(agentId));
-        const voice = Boolean(agentCfg?.runtime_options?.reply_voice || lastHuman.meta?.input_mode === 'voice');
-        const channelId = lastHuman.meta?.discord_channel_id
-          ? String(lastHuman.meta.discord_channel_id)
-          : matched?.channel_id
-            ? String(matched.channel_id)
-            : '';
-        const replyTo = lastHuman.id && lastHuman.id !== '-' ? String(lastHuman.id) : '';
-        const job = store.enqueueOutbox({
-          channel: 'discord',
-          agent: agentId,
-          channelId,
-          body: replyText,
-          replyTo,
-          voice,
-          withText: Boolean(agentCfg?.runtime_options?.reply_with_text),
-        });
-        humanChannel = channelId;
-        store.log(`PUSH_AUTOREPLY_ENQUEUED id=${job.id} agent=${agentId} voice=${voice} chars=${replyText.length}`);
+        humanChannel = enqueueDiscordReply({ store, latestCfg, agentId, agentCfg, lastHuman, replyText });
         triggerOutbox();
       }
 
@@ -355,7 +360,7 @@ export async function cmdDaemon(positionals = [], flags = {}) {
   if (config.channels?.discord?.enabled) {
     const discord = createChannelAdapter('discord');
     activeChannels.set('discord', discord);
-    await discord.start({ config, store, deliver });
+    await discord.start({ config, store, deliver, triggerOutbox: () => triggerOutbox() });
     if (draining) return;
   } else {
     store.log('Discord adapter disabled; running daemon in local-peer/watchdog mode');

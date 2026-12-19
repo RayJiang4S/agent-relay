@@ -1,8 +1,28 @@
+import { resolveThreadEngineSelection } from '../../core/thread-preselect.mjs';
 import { resolveSecret } from '../../core/secrets.mjs';
+
+// Called only after the parent binding has authorized the sender.
+export function claimInheritedThreadRoute({ store, config, ownerId, parentBinding, threadId, firstMessageText }) {
+  const ctx = { config, ownerId, parentBinding };
+  const route = store.claimThreadRoute(threadId, () => ({
+    ownerId, ...resolveThreadEngineSelection({ ...ctx, firstMessageText }),
+  }));
+  if (!route.ok) return route;
+  // Revalidate the locked target against live policy, without parsing a later message.
+  const current = resolveThreadEngineSelection({ ...ctx, explicitEngine: route.runtime_agent,
+    explicitModel: route.model, explicitEffort: route.effort, requestedCwd: route.cwd });
+  if (!current.ok) return current;
+  if (route.ownerId !== ownerId || ['runtime_agent', 'engine_family', 'trust_domain', 'cwd', 'model', 'effort']
+    .some(key => route[key] !== current[key])) {
+    return { ok: false, action: 'pause', reason: 'locked_route_changed' };
+  }
+  return route;
+}
 
 export async function cleanupThreadState({ store, threadId, reason = 'thread_closed' } = {}) {
   const tid = String(threadId || '').trim();
   if (!tid || !store) return { unboundAgents: [], prunedSessions: [] };
+  store.clearThreadRoute?.(tid);
   const unbound =
     typeof store.removeDynamicBindings === 'function'
       ? await store.removeDynamicBindings({ channelId: tid })

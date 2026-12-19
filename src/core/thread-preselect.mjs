@@ -99,6 +99,10 @@ export function resolveThreadEngineSelection({
   const fallback = parentBinding?.thread_fallback_runtime || options(parentCfg).thread_fallback_runtime;
   const request = explicitEngine || directive.family || fallback || resolveOwnerEngineFamily(parentCfg);
   const byId = (explicitEngine || fallback) && !families.includes(request) && Object.hasOwn(agents, request);
+  const staticBound = new Set((config.channels?.discord?.bindings || [])
+    .filter(b => b && b.enabled !== false && b.agent).map(b => String(b.agent)));
+  const forbidden = id => id !== ownerId && staticBound.has(id) && agents[id].thread_selectable !== true;
+  if (byId && forbidden(request)) return pause('static_owner_forbidden');
   const family = byId ? resolveOwnerEngineFamily(agents[request]) : request;
   if (!families.includes(family)) return pause('no_matching_headless_runtime');
   if (!explicitEngine && !directive.matched && family !== resolveOwnerEngineFamily(parentCfg)) {
@@ -106,6 +110,7 @@ export function resolveThreadEngineSelection({
   }
   let failure;
   for (const id of new Set([ownerId, ...Object.keys(agents)])) {
+    if (forbidden(id)) continue;
     const cfg = agents[id], opts = options(cfg);
     if (!['agy-cli', 'codex-exec', 'grok-cli'].includes(cfg.runtime) || cfg.enabled === false ||
         (byId && id !== request) || resolveOwnerEngineFamily(cfg) !== family ||
@@ -125,4 +130,27 @@ export function resolveThreadEngineSelection({
     return { ...route, ok: true, action: 'selected', warning: '' };
   }
   return failure || pause('no_matching_headless_runtime');
+}
+
+const pauseGuidance = {
+  no_matching_headless_runtime: '找不到可用的后台引擎。请配置同一信任域、权限受限的后台执行器，或指定可用引擎。',
+  trust_domain_mismatch: '执行器的信任域缺失或不一致。请选择与父频道同域的执行器。',
+  static_owner_forbidden: '该执行器已绑定其他业务频道。请选择专用的后台执行器。',
+  prompt_restricted: '执行器未继承父频道的提示词限制。请先对齐系统提示词。',
+  roles_restricted: '执行器允许的角色范围过大。请收紧角色权限。',
+  peer_restricted: '协作权限不匹配。请核对允许和禁止协作的对象。',
+  sandbox_mismatch: '沙箱配置不一致。请对齐父频道的沙箱限制。',
+  permission_escalation: '执行器会扩大权限。请移除绕过权限检查的参数。',
+  cwd_escalation: '执行器可访问的目录超出父频道范围。请缩小目录授权。',
+  cwd_restricted: '当前工作目录未获授权。请选择双方均允许的目录。',
+  locked_route_changed: '已锁定的引擎配置发生变化。请恢复原配置或新建子区。',
+  confirm_high_cost: '所选模型或强度消耗较高。请先确认高耗额模式，或指定常规模型和强度。',
+  thread_isolation_required: '该执行器不支持独立会话。请启用按子区隔离的会话模式。',
+  model_family_mismatch: '模型与引擎不匹配。请选择该引擎支持的模型。',
+};
+
+export function formatThreadPauseNotice(route, { ownerId = '', ownerName = '', trustDomain = '' } = {}) {
+  const label = [ownerName || ownerId, trustDomain].filter(Boolean).join(' · ');
+  const guidance = pauseGuidance[route.reason || route.action] || '请检查父频道的引擎和权限配置。';
+  return `⚠️ 子区已暂停${label ? '（' + label + '）' : ''}，消息未进入主会话。${guidance}`;
 }

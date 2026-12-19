@@ -2070,7 +2070,7 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
   }
 });
 
-test('agy-cli enforces allowed_cwds and non-escalating overrides for --cwd/--add-dir and resets stale resume on cwd switch', async () => {
+test('agy-cli enforces allowed_cwds and non-escalating overrides for --cwd/--add-dir and pauses stale main sessions on cwd switch', async () => {
   const { AgyCliRuntimeAdapter, resolveAgyCliOverrides } = await import('../src/adapters/runtime/agy-cli.mjs');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-agy-ovr-'));
   let daemonChild = null;
@@ -2131,7 +2131,7 @@ console.log(JSON.stringify({ session_id: 'agy-sess-new', result: 'agy review com
     );
 
     const adapter = new AgyCliRuntimeAdapter();
-    const specSwitch = await adapter.buildCommand({
+    const switchContext = {
       agentId: 'agy-worker',
       agentCfg: sandboxedCfg,
       prompt: 'Second review in rootB',
@@ -2153,7 +2153,11 @@ console.log(JSON.stringify({ session_id: 'agy-sess-new', result: 'agy review com
         session_id: 'agy-sess-rootA',
         session_cwd: fs.realpathSync(rootA),
       },
-    });
+    };
+    const paused = await adapter.buildCommand(switchContext);
+    assert.equal(paused.pauseReason, 'legacy_session_cwd_mismatch');
+    assert.equal(paused.paused, true);
+    const specSwitch = await adapter.buildCommand({ ...switchContext, prevState: {} });
     assert.equal(specSwitch.cwd, fs.realpathSync(rootB));
     assert.equal(specSwitch.args.includes('-r'), false);
     assert.equal(specSwitch.args.includes('-c'), false);
@@ -2494,4 +2498,45 @@ test('push runtime populates batchMsgIds across merged Discord human messages on
   assert.equal(roomRun.msgId, 'm3');
   assert.deepEqual(roomRun.batchMsgIds, ['m1', 'm2', 'm3']);
   assert.deepEqual(otherRun.batchMsgIds, ['other1']);
+});
+
+test('legacy main messages prove AGY ownership while peer-only state pauses before execution', async t => {
+  const { store, cfg, message, adapter } = pushFixture(t, 1);
+  Object.assign(cfg, { runtime: 'agy-cli', trust_domain: 'personal' });
+  const cwd = process.cwd();
+  const entry = { session_id: 'history', cwd, trust_domain: 'personal' };
+  const threads = keys => Object.fromEntries(keys.map(key => [key, entry]));
+  const prevState = { session_id: 'history', session_cwd: cwd, session_trust_domain: 'personal',
+    runs_total: 7, last_exit_code: 0, thread_sessions: threads(['rel_a', 'rel_b', 'rel_c']) };
+  const agy = getRuntimeAdapter('agy-cli');
+  const ctx = { agentCfg: cfg, prompt: 'hello', sessionKey: '__main__', prevState };
+  const { args } = await agy.buildCommand({ ...ctx, prevState: { ...prevState,
+    thread_sessions: { ...prevState.thread_sessions, ...threads(['11', '12', '13', '14']) } } });
+  assert.deepEqual(args.slice(args.indexOf('-r'), args.indexOf('-r') + 2), ['-r', 'history']);
+  for (const runtime of ['agy-cli', 'codex-exec', 'grok-cli']) {
+    const spec = await getRuntimeAdapter(runtime).buildCommand({ ...ctx, agentCfg: { ...cfg, runtime } });
+    assert.equal(spec.paused, true);
+    assert.equal(spec.pauseReason, 'unverified_legacy_main_session');
+    assert.equal(spec.args.some(a => ['-r', '-c', 'resume'].includes(a)), false);
+  }
+  const noContinue = await agy.buildCommand({ ...ctx, agentCfg: { ...cfg, runtime_options: { continue: false } } });
+  assert.equal(noContinue.pauseReason, 'unverified_legacy_main_session');
+  store.writeListenerState('worker', prevState);
+  adapter.buildCommand = agy.buildCommand.bind(agy);
+  let calls = 0;
+  adapter._execCommand = async () => { calls++; throw new Error('unexpected execution'); };
+  const replies = [];
+  for (const peer of [false, true]) {
+    await adapter.deliver('worker', cfg, message(peer ? 'rel_next' : 'discord:room', 'hello', peer), store, {
+      awaitCompletion: true, config: { agents: { caller: cfg } },
+      onReply: ({ replyText }) => replies.push(replyText), onError: ({ error }) => replies.push(error),
+    });
+  }
+  assert.equal(calls, 0);
+  assert.equal(replies.length, 2);
+  for (const hint of replies) assert.match(hint, /未确认主频道归属.*history/);
+  const { last_error, updated_at, ...saved } = store.readListenerState('worker');
+  assert.equal(last_error, 'unverified_legacy_main_session');
+  assert.ok(updated_at);
+  assert.deepEqual(saved, prevState);
 });

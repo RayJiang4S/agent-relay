@@ -140,8 +140,10 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
     const bin = opts.command ? expandPath(String(opts.command)) : 'agy';
     const args = [];
 
-    const { resumeSessionId, canContinue } = resolveResume(
+    const resumeInfo = resolveResume(
       'agy-cli', agentCfg, items, prevState, effective, sessionKey, resolveSandbox);
+    if (resumeInfo.paused) return { ...resumeInfo, args: [] };
+    const { resumeSessionId, canContinue } = resumeInfo;
     if (resumeSessionId) args.push('-r', resumeSessionId);
     else if (canContinue && Number(prevState.runs_total) > 0 && prevState.last_exit_code === 0) args.push('-c');
     if (opts.output_format) {

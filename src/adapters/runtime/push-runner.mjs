@@ -1,5 +1,5 @@
 export { canonicalPath } from '../../core/session-routing.mjs';
-import { canonicalPath, MAIN_SESSION_KEY, resolveSessionKey, resolveMainSessionEntry } from '../../core/session-routing.mjs';
+import { canonicalPath, MAIN_SESSION_KEY, resolveSessionKey, resolveMainSessionDecision } from '../../core/session-routing.mjs';
 import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -621,20 +621,25 @@ export function resolveResume(runtime, agentCfg, items, prevState, effective, ke
   const mode = String(opts.session_mode || 'hybrid').trim();
   const sessionKey = key || latestThreadId(items) || MAIN_SESSION_KEY;
   const main = mode === 'single' || sessionKey === MAIN_SESSION_KEY;
-  if (mode === 'none' || effective.ephemeral || opts.resume === false) return {};
+  const defaults = { resumeSessionId: '', canContinue: false, paused: false, pauseReason: '', pauseHint: '', legacySessionId: '' };
+  if (mode === 'none' || effective.ephemeral || opts.resume === false) return defaults;
   if (!main) {
     const entry = prevState.thread_sessions?.[sessionKey];
-    if (entry?.trust_domain && entry.trust_domain !== agentCfg.trust_domain) return {};
-    return { resumeSessionId: resumeThread(entry, effective, opts, runtime, resolveSandbox) };
+    if (entry?.trust_domain && entry.trust_domain !== agentCfg.trust_domain) return defaults;
+    return { ...defaults, resumeSessionId: resumeThread(entry, effective, opts, runtime, resolveSandbox) };
   }
-  if (runtime === 'agy-cli' && opts.continue === false && !opts.conversation_id) return {};
-  const resumeSessionId = resolveMainSessionEntry(prevState, {
+  const decision = resolveMainSessionDecision(prevState, {
     agentCfg: { ...agentCfg, runtime }, effective, opts, resolveSandbox, resumeThread,
   });
-  const canContinue = !prevState.main_session && !prevState.session_id && !opts.session_id &&
+  if (decision.status === 'pause') {
+    return { paused: true, pauseReason: decision.reason, pauseHint: decision.hint,
+      legacySessionId: decision.legacySessionId, resumeSessionId: '', canContinue: false };
+  }
+  const resumeSessionId = decision.sessionId;
+  const canContinue = opts.continue !== false && !prevState.main_session && !prevState.session_id && !opts.session_id &&
     !opts.conversation_id && !Object.keys(prevState.thread_sessions || {}).length &&
     canonicalPath(prevState.session_cwd || effective.baseCwd || process.cwd()) === canonicalPath(effective.cwd || process.cwd());
-  return { resumeSessionId, canContinue };
+  return { ...defaults, resumeSessionId, canContinue };
 }
 
 function runtimeKey(item, ctx) {
@@ -1049,6 +1054,23 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
           });
         }
         spec = await this.buildCommand({ sessionKey, agentId, agentCfg, prompt, items: buildItems, store, prevState: prev, memoryOnly: Boolean(previousText) });
+        if (spec?.paused === true) {
+          const reason = spec.pauseReason || 'paused';
+          store.updateListenerState(agentId, cur => ({ ...cur, last_error: reason, updated_at: Date.now() }));
+          store.log(`PUSH_PAUSED agent=${agentId} reason=${reason} legacy_session=${spec.legacySessionId || ''}`);
+          const effectiveOnReply = typeof onReply === 'function' ? onReply : this._onReplyByAgent.get(agentId);
+          const context = { agentId, agentCfg, items, store };
+          try {
+            if (lastItem?.source_type === 'human' && effectiveOnReply) {
+              await effectiveOnReply({ ...context, replyText: spec.pauseHint });
+            } else {
+              await effectiveOnError?.({ ...context, error: spec.pauseHint });
+            }
+          } catch (err) {
+            store.log(`PUSH_PAUSE_NOTICE_ERR agent=${agentId} ${err.message}`);
+          }
+          return;
+        }
         spec.env = {
           ...spec.env,
           AGENT_RELAY_INBOUND_HOP: String(inboundHop),

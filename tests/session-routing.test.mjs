@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { once } from 'node:events';
 import { RelayStateStore } from '../src/core/state.mjs';
-import { MAIN_SESSION_KEY, resolveSessionKey, resolveMainSessionEntry } from '../src/core/session-routing.mjs';
+import { MAIN_SESSION_KEY, resolveSessionKey, resolveMainSessionDecision, resolveMainSessionEntry } from '../src/core/session-routing.mjs';
 import { parseFirstMessageEngineDirective, resolveThreadEngineSelection, checkLeastPrivilegeInheritance } from '../src/core/thread-preselect.mjs';
 import { taskPanel } from '../src/adapters/channel/discord-panels.mjs';
 import { claimInheritedThreadRoute, cleanupThreadState } from '../src/adapters/channel/discord-bindings.mjs';
@@ -196,4 +196,50 @@ test('a peer cannot address the reserved main key or inject sender identity', as
   assert.equal(item.meta.session_key, undefined);
   assert.equal(item.meta.from_actor, undefined);
   assert.equal(item.meta.from_trust_domain, 'personal');
+});
+
+test('main recovery checks provenance, precedence and the newest message permissions', () => {
+  const cwd = process.cwd();
+  const entry = { session_id: 'old', cwd, ...personal };
+  const old = { session_id: 'old', session_cwd: cwd };
+  const decide = (state, opts = {}) => resolveMainSessionDecision({ ...old, ...state }, { agentCfg: personal, opts });
+  for (const key of ['clone:one', 'discord:thread:12', 'unknown']) {
+    assert.equal(decide({ thread_sessions: { 11: entry, [key]: entry } }).reason, 'legacy_session_conflict');
+  }
+  for (const conflict of [{ trust_domain: 'work' }, { cwd: '..' }]) {
+    assert.equal(decide({ thread_sessions: { 11: entry, rel_x: { ...entry, ...conflict } } }).reason, 'legacy_session_conflict');
+  }
+  assert.equal(decide({ thread_sessions: { 11: entry }, session_cwd: '' }).status, 'pause');
+  assert.equal(decide({ session_trust_domain: 'work' }).reason, 'legacy_session_domain_mismatch');
+  assert.equal(decide({ session_cwd: '..' }, { session_id: 'pin' }).reason, 'pinned_session_cwd_mismatch');
+  assert.equal(decide({ main_session: { ...entry, cwd: '..' } }, { session_id: 'pin' }).reason, 'main_session_cwd_mismatch');
+  assert.equal(decide({ main_session: entry }, { session_id: 'pin' }).sessionId, 'old');
+  assert.equal(decide({ thread_sessions: { rel_x: entry } }, { conversation_id: 'pin' }).sessionId, 'pin');
+  assert.equal(decide({ session_cwd: '..' }, { resume: false }).status, 'fresh');
+  assert.equal(decide({ thread_sessions: { 11: { ...entry, updated_at: 2, sandbox: 'restricted' },
+    12: { ...entry, updated_at: 1 } } }).status, 'pause');
+});
+
+test('static business owners require opt-in and scoped pools stay in their domain', () => {
+  const scoped = { ...personal, cwd: process.cwd(), allowed_roles: ['user'] };
+  const agents = { owner: { ...scoped, runtime: 'wait-queue' }, business: { ...scoped, runtime: 'agy-cli' } };
+  const bindings = [{ agent: 'owner' }, { agent: 'business' }];
+  const live = { agents, channels: { discord: { bindings } } };
+  const choose = opts => select({ config: live, ...opts });
+  assert.equal(choose().reason, 'no_matching_headless_runtime');
+  assert.equal(choose({ explicitEngine: 'business' }).reason, 'static_owner_forbidden');
+  agents.business.thread_selectable = true;
+  assert.equal(choose().runtime_agent, 'business');
+  delete agents.business.thread_selectable;
+  for (const runtime of ['agy-cli', 'codex-exec', 'grok-cli']) {
+    agents[runtime] = { ...scoped, runtime, runtime_options: runtime === 'agy-cli' ? { model: 'gemini-4-neon-high' } : {} };
+  }
+  for (const trust_domain of ['personal', 'work', 'family_restricted']) {
+    agents.owner.trust_domain = trust_domain;
+    for (const runtime of ['agy-cli', 'codex-exec', 'grok-cli']) {
+      const route = choose({ firstMessageText: '用 ' + runtime.split('-')[0] });
+      if (trust_domain === 'personal') assert.equal(route.runtime_agent, runtime);
+      else assert.equal(route.reason, 'trust_domain_mismatch');
+    }
+  }
 });

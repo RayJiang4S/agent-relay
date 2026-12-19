@@ -1,3 +1,4 @@
+import { formatThreadPauseNotice } from '../../core/thread-preselect.mjs';
 import { normalizeSlug } from '../../core/clones.mjs';
 import fs from 'node:fs';
 import { loadConfig } from '../../core/config.mjs';
@@ -199,13 +200,13 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     this._queuedPushMsgs = new Map();
   }
 
-  async start({ config, store, deliver }) {
+  async start({ config, store, deliver, triggerOutbox }) {
     const discordCfg = config.channels?.discord;
     if (!discordCfg || !discordCfg.enabled) return;
 
     const groups = groupBindingsByToken(discordCfg.bindings);
     for (const group of groups) {
-      this._startTokenGroup(group, config, store, deliver);
+      this._startTokenGroup(group, config, store, deliver, { triggerOutbox });
     }
   }
 
@@ -265,7 +266,8 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     this._stopFns = [];
   }
 
-  _startTokenGroup(group, initConfig, store, deliver) {
+  _startTokenGroup(group, initConfig, store, deliver, { triggerOutbox, rest = discordRest } = {}) {
+    const pauses = new Map();
     const { token, tokenRefs, bindings } = group;
     const groupTags = bindings.map((b) => `${b.agent}:${b.channel_id}`).join(',');
     const channelLabels = bindings.map((b) => `${b.label || `discord:#${b.agent}`}(${b.channel_id})`);
@@ -510,6 +512,23 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                 if (!route.ok) {
                   store.log('DISCORD_THREAD_PAUSE ' + JSON.stringify({ ownerId, channelId,
                     reason: route.reason || route.action, action: route.action, code: 'wait_queue_thread_isolation_required' }));
+                  const key = JSON.stringify([ownerId, channelId, route.reason || route.action]);
+                  const now = Date.now();
+                  for (const [k, until] of pauses) if (until <= now) pauses.delete(k);
+                  if (!pauses.has(key)) {
+                    pauses.set(key, now + 60_000);
+                    const body = formatThreadPauseNotice(route, { ownerId, ownerName: parentCfg?.name,
+                      trustDomain: parentCfg?.trust_domain });
+                    const replyTo = String(msg.id);
+                    if (typeof store.enqueueOutbox === 'function') {
+                      store.enqueueOutbox({ channel: 'discord', agent: ownerId, channelId, replyTo, body, plain: true });
+                      triggerOutbox?.();
+                    } else if (token) {
+                      await trackedRest(store, rest, 'POST', `/channels/${channelId}/messages`, token, {
+                        content: body, message_reference: { message_id: replyTo }, allowed_mentions: { parse: [] },
+                      });
+                    }
+                  }
                   continue;
                 }
                 targetAgent = route.runtime_agent;
@@ -570,6 +589,8 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                   ...(Object.keys(overrides).length ? { runtime_overrides: overrides } : {}),
                   ...(parentChannelId ? { discord_parent_channel_id: parentChannelId } : {}),
                   ...(inheritedFromParent ? { inherited_from_parent: true } : {}),
+                  ...(inheritedFromParent && targetAgent !== String(liveBinding.agent)
+                    ? { discord_reply_agent: String(liveBinding.agent) } : {}),
                   input_mode: voiceInput ? 'voice' : 'text',
                   ...quote,
                   ...(voiceDurationSecs !== undefined ? { voice_duration_secs: voiceDurationSecs } : {}),
@@ -588,7 +609,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                 token,
                 store,
                 queuedPushMsgs: this._queuedPushMsgs,
-                rest: discordRest,
+                rest,
               });
             }
           } else if (payload.op === 0 && payload.t === 'THREAD_DELETE') {

@@ -171,8 +171,10 @@ export class CodexExecRuntimeAdapter extends PushRuntimeAdapter {
     const effective = resolveCodexExecOverrides(agentCfg, items);
     const bin = opts.command ? expandPath(String(opts.command)) : 'codex';
 
-    const { resumeSessionId } = resolveResume(
+    const resumeInfo = resolveResume(
       'codex-exec', agentCfg, items, prevState, effective, sessionKey, resolveSandbox);
+    if (resumeInfo.paused) return { ...resumeInfo, args: [] };
+    const { resumeSessionId } = resumeInfo;
     const outputFile = path.join(
       os.tmpdir(),
       `agent-relay-codex-out-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.txt`

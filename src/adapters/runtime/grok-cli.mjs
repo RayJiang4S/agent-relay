@@ -157,8 +157,10 @@ export class GrokCliRuntimeAdapter extends PushRuntimeAdapter {
     const effective = resolveGrokCliOverrides(agentCfg, items);
     const bin = opts.command ? expandPath(String(opts.command)) : 'grok';
 
-    const { resumeSessionId, canContinue } = resolveResume(
+    const resumeInfo = resolveResume(
       'grok-cli', agentCfg, items, prevState, effective, sessionKey, resolveSandbox);
+    if (resumeInfo.paused) return { ...resumeInfo, args: [] };
+    const { resumeSessionId, canContinue } = resumeInfo;
     const promptFile = memoryOnly ? '' : path.join(
       os.tmpdir(),
       `agent-relay-grok-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.txt`

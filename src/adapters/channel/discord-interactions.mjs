@@ -17,7 +17,8 @@ import {
   resolveEffectiveCloneSettings,
 } from '../../core/switch-catalog.mjs';
 
-import { trackedRest } from './discord-rest.mjs';
+import { resolveBotToken } from './discord-bindings.mjs';
+import { discordRest, trackedRest } from './discord-rest.mjs';
 
 import {
   digest, tokenFor, resolveToken, flowModel, flowPanel, taskPanel,
@@ -473,6 +474,16 @@ export async function syncGuildCommands({
   };
 }
 
+async function defaultResolveChannelGuild({ config, binding, channelId, store, apiBase }) {
+  try {
+    const botToken = resolveBotToken(config, { tokenRef: binding?.bot_token_ref, agent: binding?.agent });
+    const res = await trackedRest(store, discordRest, 'GET', `/channels/${channelId}`, botToken, undefined, 1, apiBase);
+    return res?.ok && res.data?.guild_id ? String(res.data.guild_id).trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 export async function handleDiscordInteraction({
   interaction,
   initConfig,
@@ -483,6 +494,7 @@ export async function handleDiscordInteraction({
   deliver,
   botBindings = [],
   channelGuilds = null,
+  resolveChannelGuildFn = defaultResolveChannelGuild,
   onComponent = null,
   collectQuotaFn = collectQuota,
   collectStatusFn = collectStatusSummary,
@@ -671,19 +683,29 @@ export async function handleDiscordInteraction({
         const binding = liveMatches[0];
         const reqGuild = String(interaction.guild_id || '').trim();
         const globalGuild = String(liveCfg.channels?.discord?.guild_id || '').trim();
-        const targetGuild = String(binding.guild_id || channelGuilds?.get(channelId) || globalGuild || '').trim();
         const ownMatch = botBindings.some(active => active?.enabled !== false && active.agent === binding.agent &&
           String(active.channel_id) === channelId && active.bot_token_ref === binding.bot_token_ref);
         const coordLive = coordinator ? allLiveStatic.find(live =>
           live?.enabled !== false && live.agent === coordinator &&
           botBindings.some(active => active?.enabled !== false && active.agent === coordinator &&
             String(active.channel_id) === String(live.channel_id) && active.bot_token_ref === live.bot_token_ref)) : null;
-        const coordGuild = coordLive
-          ? String(coordLive.guild_id || channelGuilds?.get(String(coordLive.channel_id)) || globalGuild || '').trim()
-          : '';
-        const guildOk = (!targetGuild || reqGuild === targetGuild) &&
-          (ownMatch || (owner && Boolean(coordLive) && Boolean(reqGuild) && (!coordGuild || reqGuild === coordGuild) &&
-            (!channelGuilds?.size || channelGuilds.has(channelId))));
+        let targetGuild = String(binding.guild_id || channelGuilds?.get(channelId) || globalGuild || '').trim();
+        let guildOk = false;
+        if (ownMatch) {
+          guildOk = !targetGuild || reqGuild === targetGuild;
+        } else if (owner && Boolean(coordLive) && Boolean(reqGuild)) {
+          if (!targetGuild) {
+            targetGuild = String(await resolveChannelGuildFn({ config: liveCfg, binding, channelId, store, apiBase }) || '').trim();
+            if (targetGuild) channelGuilds?.set(channelId, targetGuild);
+          }
+          const coordChannelId = String(coordLive.channel_id);
+          let coordGuild = String(coordLive.guild_id || channelGuilds?.get(coordChannelId) || globalGuild || '').trim();
+          if (!coordGuild) {
+            coordGuild = String(await resolveChannelGuildFn({ config: liveCfg, binding: coordLive, channelId: coordChannelId, store, apiBase }) || '').trim();
+            if (coordGuild) channelGuilds?.set(coordChannelId, coordGuild);
+          }
+          guildOk = Boolean(targetGuild) && reqGuild === targetGuild && (!coordGuild || reqGuild === coordGuild);
+        }
         const targetAuth = guildOk ? authorizeHumanSender(liveCfg, userId, binding.agent, binding) : { ok: false };
         if (guildOk && targetAuth.ok) {
           const card = switchDesktopReadOnlyPanel(binding.agent, liveCfg.agents[binding.agent],

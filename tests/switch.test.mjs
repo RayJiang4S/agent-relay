@@ -877,11 +877,12 @@ test('coordinator bot /switch reads peer desktop and CLI main channels safely wi
     ['ch-coord', 'g1'], ['ch-b', 'g1'], ['ch-cli-fixed', 'g1'], ['ch-cli-unfixed', 'g1'],
     ['ch-ambig', 'g1'], ['ch-disabled', 'g1'], ['ch-other-guild', 'g2'],
   ]);
-  const call = async ({ channel_id, guild_id = 'g1', user = 'admin', botBindings = [coordBinding], custom_id = '', map = channelGuilds } = {}) => {
+  const call = async ({ channel_id, guild_id = 'g1', user = 'admin', botBindings = [coordBinding], custom_id = '', map = channelGuilds, resolveChannelGuildFn } = {}) => {
     const calls = [];
     const component = Boolean(custom_id);
     const res = await handleDiscordInteraction({
       initConfig, store, botBindings, channelGuilds: map, switchDrafts: new Map(),
+      ...(resolveChannelGuildFn ? { resolveChannelGuildFn } : {}),
       getCatalogFn: async () => { catalogCalls++; throw new Error('catalog must not run'); },
       interaction: {
         id: 'ix', application_id: 'app', token: 'tok', user: { id: user }, channel_id,
@@ -919,6 +920,24 @@ test('coordinator bot /switch reads peer desktop and CLI main channels safely wi
   assert.match((await call({ channel_id: 'ch-disabled' })).body.content, /未绑定/);
   assert.match((await call({ channel_id: 'ch-cli-unfixed', user: 'restricted' })).body.content, /未绑定/);
   assert.match((await call({ channel_id: 'ch-b', custom_id: 'relay:switch:apply:123456789012:1' })).body.content, /已失效|参数无效/);
+
+  // Partial channelGuilds cache containing ONLY coordinator's channel: verifies uncached target using target's own binding, caches, and fails closed on mismatch/error
+  const partialGuilds = new Map([['ch-coord', 'g1']]);
+  const verifiedCalls = [];
+  const resolveMock = async ({ binding, channelId }) => {
+    verifiedCalls.push({ agent: binding.agent, token: binding.bot_token_ref, channelId });
+    return channelId === 'ch-cli-fixed' ? 'g2' : channelId === 'ch-b' ? 'g1' : '';
+  };
+  const partialOk = await call({ channel_id: 'ch-b', map: partialGuilds, resolveChannelGuildFn: resolveMock });
+  assert.equal(partialOk.body.flags, 64);
+  assert.match(partialOk.body.embeds[0].description, /桌面成员B/);
+  assert.equal(verifiedCalls.length, 1);
+  assert.deepEqual(verifiedCalls[0], { agent: 'desktop-b', token: 'tok-b', channelId: 'ch-b' });
+  // Second call hits cached partialGuilds without re-querying
+  await call({ channel_id: 'ch-b', map: partialGuilds, resolveChannelGuildFn: resolveMock });
+  assert.equal(verifiedCalls.length, 1);
+  assert.match((await call({ channel_id: 'ch-cli-fixed', map: partialGuilds, resolveChannelGuildFn: resolveMock })).body.content, /未绑定/);
+  assert.match((await call({ channel_id: 'ch-cli-unfixed', map: partialGuilds, resolveChannelGuildFn: resolveMock })).body.content, /未绑定/);
   assert.equal(catalogCalls, 0);
 });
 

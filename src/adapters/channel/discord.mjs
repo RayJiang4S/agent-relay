@@ -195,6 +195,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     this._stopFns = [];
     this._activePushRuns = new Map();
     this._queuedPushMsgs = new Map();
+    this._channelGuilds = new Map();
   }
 
   async start({ config, store, deliver }) {
@@ -257,6 +258,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
   stop() {
     this._activePushRuns.clear();
     this._queuedPushMsgs.clear();
+    this._channelGuilds.clear();
     for (const fn of this._stopFns) {
       try { fn(); } catch {}
     }
@@ -280,7 +282,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     let botUserId = null;
     let retryMs = 2000;
     const threadParentCache = new Map();
-    const channelGuildMap = new Map();
+    const channelGuildMap = this._channelGuilds;
     const unknownChannelNegativeCache = new Map();
 
     const stopHb = () => {

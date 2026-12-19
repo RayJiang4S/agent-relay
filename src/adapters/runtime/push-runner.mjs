@@ -1082,7 +1082,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
         const managedDaemonPid = store?.getDaemonStatus?.().pid;
         spec.env = {
           ...spec.env,
-          ...(managedDaemonPid === process.pid ? { AGENT_RELAY_DAEMON_PID: String(process.pid) } : {}),
+          ...(managedDaemonPid === process.pid ? { AGENT_RELAY_DAEMON_PID: String(process.pid), AGENT_RELAY_TURN_AGENT: agentId } : {}),
           AGENT_RELAY_INBOUND_HOP: String(inboundHop),
           AGENT_RELAY_INBOUND_THREAD: lastThreadId,
           AGENT_RELAY_ACTOR: clone?.clone_id || agentId,

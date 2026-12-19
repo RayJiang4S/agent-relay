@@ -12,6 +12,9 @@ export const BOOLEAN_FLAGS = new Set([
   'json',
   'replace',
   'drain',
+  'detached',
+  'dry-run',
+  'allow-cold-start',
   'quiet',
   'embed',
   'private',
@@ -144,6 +147,11 @@ Usage:
   agent-relay directory [query] [--json] [--config <path>]
   agent-relay register --id <id> --name "<name>" [--project "<p>"] [--scope "<s>"] [--aliases "a,b"] [--runtime wait-queue|agy-cli|grok-cli|codex-queue|codex-exec] [--link "<uri>"] [--conversation-id "<id>"]
   agent-relay unregister --id <id> [--prune-queue] [--config <path>]
+  agent-relay daemon release --repo <dir> [--candidate <ref>] [--target-branch <branch>] [--config <path>]
+    [--backup-dir <dir>] [--allow-config-patch <json_file>] [--wait-pid <pid> ...] [--wait-timeout <sec>]
+    [--timeout <sec>] [--respawn-timeout <sec>] [--verify-cmd <cmd>] [--allow-cold-start] [--detached] [--dry-run] [--json]
+    Target must be checked out. Patch recursively merges objects, replacing arrays and scalar values.
+    Internal runner only: daemon release --internal-run <job_file>
   agent-relay daemon [--replace] [--quiet] [--config <path>]
   agent-relay daemon reload --drain [--timeout <sec>] [--json] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]

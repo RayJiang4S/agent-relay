@@ -181,6 +181,8 @@ export function resolveThreadEngineSelection({
       mappedFrom = request;
     }
   }
+  const parentEffort = normalizeEffort(options(parentCfg).reasoning_effort || options(parentCfg).effort || '');
+  const desiredEffort = intensity || (family === resolveOwnerEngineFamily(parentCfg) ? parentEffort : '');
   let failure;
   for (const id of new Set([ownerId, ...Object.keys(agents)])) {
     if (forbidden(id)) continue;
@@ -202,7 +204,7 @@ export function resolveThreadEngineSelection({
     }
     if (family === 'agy' && /^claude-/i.test(model) && !byId) return pause('model_family_mismatch');
     const embedded = detectEmbeddedEffort(model);
-    const effort = intensity || embedded || (isAgyOrchestratorModel(model) ? '' : opts.reasoning_effort || opts.effort || '');
+    const effort = desiredEffort || embedded || (isAgyOrchestratorModel(model) ? '' : opts.reasoning_effort || opts.effort || '');
     if ((embedded && effort !== embedded) || !isEffortAllowed(effort, opts.allowed_efforts) ||
         (intensity && (!/^(none|low|medium|high|xhigh|max|ultra|persistent)$/.test(intensity) ||
           (family === 'codex' && intensity === 'none') || isAgyOrchestratorModel(model)))) {

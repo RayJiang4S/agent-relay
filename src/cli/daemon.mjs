@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { poll, release } from '../core/release.mjs';
 import fs from 'node:fs';
 import { resolveAllDiscordBindings } from '../adapters/channel/discord.mjs';
 import { sendPeerMessage } from '../adapters/channel/local-peer.mjs';
@@ -15,7 +15,7 @@ import {
   ListenerDropWatchdog,
   runNotifyCommand,
 } from '../core/watchdog.mjs';
-import { makeStore } from './flags.mjs';
+import { collectListFlag, makeStore } from './flags.mjs';
 
 export function enqueueDiscordReply({ store, latestCfg, agentId, agentCfg, lastHuman, replyText }) {
   const replyAgent = String(lastHuman.meta?.discord_reply_agent || agentId);
@@ -69,17 +69,6 @@ export function surfaceCallbacks({ store, items, replyText, humanChannel, trigge
 
 function readRequest(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
-}
-
-async function poll(check, interval, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (true) {
-    const result = check();
-    if (result) return result;
-    const left = deadline - Date.now();
-    if (left <= 0) return null;
-    await delay(Math.min(interval, left));
-  }
 }
 
 async function cmdDaemonReload(flags) {
@@ -147,6 +136,11 @@ async function cmdDaemonReload(flags) {
 
 export async function cmdDaemon(positionals = [], flags = {}) {
   if (!Array.isArray(positionals)) { flags = positionals || {}; positionals = []; }
+  if (positionals.length === 1 && positionals[0] === 'release') {
+    const result = await release(flags, collectListFlag(flags, 'wait-pid'));
+    if (!flags['internal-run']) console.log(JSON.stringify(result, null, flags.json ? 0 : 2));
+    return result.ok ? 0 : 1;
+  }
   if (positionals.length === 1 && positionals[0] === 'reload') return cmdDaemonReload(flags);
   if (positionals.length) {
     console.error('Usage: agent-relay daemon [--replace] | daemon reload --drain [--timeout <sec>] [--respawn-timeout <sec>]');
@@ -457,9 +451,15 @@ export async function cmdDaemon(positionals = [], flags = {}) {
         }
       });
   };
-  try {
-    outboxWatcher = fs.watch(store.outboxDir, () => triggerOutbox());
-  } catch {}
+  // Both queues have periodic scans. A watcher can fail asynchronously after setup.
+  function watchQueue(dir, scan) {
+    try {
+      const watcher = fs.watch(dir, scan);
+      watcher.once('error', () => watcher.close());
+      return watcher;
+    } catch { return null; }
+  }
+  outboxWatcher = watchQueue(store.outboxDir, triggerOutbox);
   outboxTimer = setInterval(triggerOutbox, 5000);
   triggerOutbox();
 
@@ -477,9 +477,7 @@ export async function cmdDaemon(positionals = [], flags = {}) {
       } catch {}
     }
   };
-  try {
-    queueWatcher = fs.watch(store.queueDir, () => scanPushQueues());
-  } catch {}
+  queueWatcher = watchQueue(store.queueDir, scanPushQueues);
   queueTimer = setInterval(scanPushQueues, 2000);
   scanPushQueues();
 

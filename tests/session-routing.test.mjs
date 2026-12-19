@@ -12,7 +12,7 @@ import { RelayStateStore } from '../src/core/state.mjs';
 import { MAIN_SESSION_KEY, resolveSessionKey, resolveMainSessionDecision, resolveMainSessionEntry } from '../src/core/session-routing.mjs';
 import { parseFirstMessageEngineDirective, resolveThreadEngineSelection, checkLeastPrivilegeInheritance } from '../src/core/thread-preselect.mjs';
 import { taskPanel } from '../src/adapters/channel/discord-panels.mjs';
-import { claimInheritedThreadRoute, cleanupThreadState } from '../src/adapters/channel/discord-bindings.mjs';
+import { threadOverrides, materializeManualThreadClone, claimInheritedThreadRoute, cleanupThreadState } from '../src/adapters/channel/discord-bindings.mjs';
 import { sessionLockKey, batchGroupKey } from '../src/adapters/runtime/push-runner.mjs';
 import { getRuntimeAdapter } from '../src/adapters/runtime/registry.mjs';
 
@@ -356,7 +356,7 @@ if (prompt.includes('HOLD_MAIN')) {
     await new Promise(r => setTimeout(r, 15));
   }
 }
-fs.appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ sid, resumed: resumeSid, prompt }) + '\\n');
+fs.appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ argv, sid, resumed: resumeSid, prompt }) + '\\n');
 if (outFile) fs.writeFileSync(outFile, 'reply:' + sid);
 process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: sid }) + '\\n');
 `);
@@ -368,7 +368,7 @@ process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: sid }) 
         name: 'Coord',
         trust_domain: 'personal',
         runtime: 'codex-exec',
-        runtime_options: { command: wrapperFile, cwd: tmp, debounce_ms: 0, max_concurrency: 3, timeout_sec: 10 },
+        runtime_options: { command: wrapperFile, cwd: tmp, model: 'gpt-6.3-astra', reasoning_effort: 'high', debounce_ms: 0, max_concurrency: 3, timeout_sec: 10 },
       },
       peer: { name: 'Peer', trust_domain: 'personal', runtime: 'wait-queue' },
       workpeer: { name: 'WorkPeer', trust_domain: 'work', runtime: 'wait-queue' },
@@ -415,6 +415,10 @@ process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: sid }) 
   const peerCall = calls.find(c => c.prompt.includes('from personal peer'));
   const threadCall = calls.find(c => c.prompt.includes('isolated thread msg'));
   const workCall = calls.find(c => c.prompt.includes('from work peer'));
+  for (const { argv } of calls) {
+    assert.equal(argv[argv.indexOf('-m') + 1], 'gpt-6.3-astra');
+    assert.ok(argv.some((v, i) => v === '-c' && argv[i + 1] === 'model_reasoning_effort=high'));
+  }
   assert.equal(mainCall.resumed, '');
   assert.equal(peerCall.resumed, mainCall.sid);
   assert.notEqual(threadCall.sid, mainCall.sid);
@@ -503,4 +507,61 @@ test('desktop owners default to same-domain AGY Neon High skipping Claude pool, 
   });
   assert.equal(created.mapped_from, 'codex-legacy');
   assert.equal(created.binding.runtime_agent, 'codex-personal');
+});
+
+test('coordinator effort follows same-family preselection through manual and bound clones', async t => {
+  const store = fixture(t);
+  const model = 'gpt-6.3-astra';
+  const pool = { model, reasoning_effort: 'medium' };
+  const config = { agents: {
+    coord: { ...personal, runtime: 'codex-exec', runtime_options: { model, reasoning_effort: 'high' } },
+    'codex-personal': { ...personal, runtime: 'codex-exec', runtime_options: pool },
+    'agy-personal': { ...personal, runtime: 'agy-cli', runtime_options: { model: 'gemini-4-neon-low' } },
+    'grok-personal': { ...personal, runtime: 'grok-cli', runtime_options: { model: 'grok-4.7' } },
+  }, channels: { discord: { bindings: [{ agent: 'coord', channel_id: '71', bot_token_ref: 'env:MOCK' }] } } };
+  const ctx = { config, ownerId: 'coord' };
+  const choose = (explicitEngine = 'codex-personal', explicitEffort) =>
+    resolveThreadEngineSelection({ ...ctx, explicitEngine, explicitEffort });
+  const route = choose();
+  assert.equal(route.action, 'selected');
+  assert.equal(threadOverrides(route).reasoning_effort, 'high');
+  await materializeManualThreadClone({ ...ctx, store, threadId: '72', route });
+  assert.equal(store.findCloneByThread('72').reasoning_effort, 'high');
+  const { DiscordChannelAdapter } = await import('../src/adapters/channel/discord.mjs');
+  const created = await new DiscordChannelAdapter().createThread({ config, store, agent: 'coord', owner: 'coord',
+    channelId: '71', token: 'mock', name: 'subtask', preselected: true, bindAgent: 'codex-personal',
+    restJson: async () => ({ id: '73', name: 'subtask' }) });
+  assert.equal(created.binding.reasoning_effort, 'high');
+  pool.allowed_efforts = ['medium'];
+  assert.equal(choose().reason, 'effort_disallowed');
+  assert.equal(choose(undefined, 'medium').effort, 'medium');
+  assert.equal(choose('agy-personal').effort, 'low');
+  assert.equal(choose('grok-personal').effort, '');
+  config.agents.coord.runtime = 'agy-cli';
+  assert.equal(choose('agy-personal').reason, 'effort_disallowed');
+});
+
+test('coordinator and same-runtime clone require exact actors and correlate one SLA at a time', async t => {
+  const store = fixture(t);
+  const coord = { ...personal, runtime: 'codex-exec', allow_peer_to: ['coord'] };
+  const config = { agents: { coord } };
+  const clone = await store.upsertClone({ owner: 'coord', slug: 'task', agent: 'coord', channel_id: '91' });
+  const send = args => sendPeerMessage({ config, store, queuePush: true, body: 'local', ...args });
+  t.after(() => { delete process.env.AGENT_RELAY_ACTOR; });
+  process.env.AGENT_RELAY_ACTOR = 'coord';
+  const toAgent = clone.clone_id;
+  coord.deny_peer_to = [toAgent];
+  assert.match((await send({ toAgent })).error, /peer_denied/);
+  delete coord.deny_peer_to;
+  coord.allow_peer_to = ['other'];
+  assert.match((await send({ toAgent })).error, /peer_denied/);
+  coord.allow_peer_to = ['coord'];
+  const a = await send({ toAgent }), b = await send({ toAgent });
+  const threadId = b.id;
+  assert.ok(a.ok && b.ok);
+  process.env.AGENT_RELAY_ACTOR = toAgent;
+  assert.equal((await send({ fromAgent: 'coord', toAgent })).error, 'actor_mismatch');
+  const reply = await send({ toAgent: 'coord', threadId, kind: 'reply', replyTo: b.id });
+  assert.ok(reply.ok, reply.error);
+  assert.deepEqual(store.readSlaRequests().filter(r => !r.resolved_at).map(r => r.id), [a.id]);
 });

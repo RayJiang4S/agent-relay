@@ -39,6 +39,7 @@ export async function sendPeerMessage({
   };
   if (!from.ok) return reject(from.reason);
   const inContext = from.actor === env.AGENT_RELAY_ACTOR?.trim();
+  if (env.AGENT_RELAY_ACTOR?.trim() && !inContext) return reject('actor_mismatch');
   const to = resolveActor(toAgent, {
     config, store, callerActor: from.actor, callerOwner: inContext ? env.AGENT_RELAY_OWNER : '',
   });
@@ -129,7 +130,9 @@ export async function sendPeerMessage({
   if (track) {
     const now = Date.now();
     store.recordSlaRequest({
-      id: envelope.id, thread_id: envelope.thread_id,
+      id: envelope.id,
+      thread_id: to.clone && !from.clone && from.agentId === to.agentId
+        ? envelope.meta.reply_thread_id : envelope.thread_id,
       from_actor: from.actor, from_agent: from.agentId, to_actor: to.actor, to_agent: to.agentId,
       to_runtime_mode: runtime.mode, created_at: now, expires_at: now + slaSec * 1000,
       sla_sec: slaSec, alerted_at: 0,

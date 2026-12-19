@@ -98,6 +98,13 @@ function within(dir, roots) {
 const rootsOf = cfg => [options(cfg).cwd || options(cfg).cd, cfg.cwd,
   ...[options(cfg).allowed_cwds || cfg.allowed_cwds].flat()].filter(Boolean);
 
+function sandboxLevel(value) {
+  if (['read-only', 'readonly', 'ro'].includes(value)) return 2;
+  if (['workspace-write', 'sandboxed', 'enabled', 'on', true, 'true'].includes(value)) return 1;
+  if (['danger-full-access', 'full-access', 'off', 'disabled', 'none', false, 'false'].includes(value)) return 0;
+  return null;
+}
+
 export function checkLeastPrivilegeInheritance({
   parentId, parentCfg: p, parentBinding: binding, candidateId, candidateCfg: c, requestedCwd,
 }) {
@@ -116,7 +123,10 @@ export function checkLeastPrivilegeInheritance({
     if (roles?.length && !roles.includes('*') && (!c.allowed_roles?.length ||
         c.allowed_roles.some(role => !roles.includes(role)))) return pause('roles_restricted');
   }
-  if (po.sandbox && po.sandbox !== co.sandbox) return pause('sandbox_mismatch');
+  const parentLevel = sandboxLevel(po.sandbox);
+  const candidateLevel = sandboxLevel(co.sandbox);
+  if (parentLevel !== null ? candidateLevel === null || candidateLevel < parentLevel :
+      po.sandbox && po.sandbox !== co.sandbox) return pause('sandbox_mismatch');
   if (co.extra_args?.includes('--dangerously-skip-permissions') && !po.extra_args?.includes('--dangerously-skip-permissions')) {
     return pause('permission_escalation');
   }
@@ -183,7 +193,7 @@ export function resolveThreadEngineSelection({
   }
   const parentEffort = normalizeEffort(options(parentCfg).reasoning_effort || options(parentCfg).effort || '');
   const desiredEffort = intensity || (family === resolveOwnerEngineFamily(parentCfg) ? parentEffort : '');
-  let failure;
+  let failure, domainFailure;
   for (const id of new Set([ownerId, ...Object.keys(agents)])) {
     if (forbidden(id)) continue;
     const cfg = agents[id], opts = options(cfg);
@@ -194,7 +204,11 @@ export function resolveThreadEngineSelection({
     const cwd = requestedCwd || parentBinding?.cwd || options(parentCfg).cwd || options(parentCfg).cd || parentCfg.cwd || opts.cwd || opts.cd || cfg.cwd || '';
     const guard = checkLeastPrivilegeInheritance({ parentId: ownerId, parentCfg, parentBinding,
       candidateId: id, candidateCfg: cfg, requestedCwd: cwd });
-    if (!guard.ok) { failure ||= guard; continue; }
+    if (!guard.ok) {
+      if (guard.reason === 'trust_domain_mismatch') domainFailure ||= guard;
+      else failure ||= guard;
+      continue;
+    }
     if (['single', 'none'].includes(opts.session_mode)) { failure ||= pause('thread_isolation_required'); continue; }
     const model = resolveModel(cfg, family, wanted, intensity);
     if ((wanted && !model) || !isModelAllowed(model, opts.allowed_models) ||
@@ -227,7 +241,7 @@ export function resolveThreadEngineSelection({
     }
     return { ...route, ok: true, action: 'selected', warning: '' };
   }
-  return failure || pause('no_matching_headless_runtime');
+  return failure || domainFailure || pause('no_matching_headless_runtime');
 }
 
 export function listAuthorizedThreadCandidates({

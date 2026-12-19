@@ -120,8 +120,64 @@ function readPatch(file) {
   fail('invalid_config_patch');
 }
 
-function prepare(flags, pids) {
-  if (!flags.repo) fail('repo_required');
+function lockOwner(file) {
+  try { return json(file); }
+  catch (err) {
+    if (err instanceof SyntaxError || ['ENOENT', 'EACCES', 'EPERM'].includes(err.code)) return null;
+    throw err;
+  }
+}
+
+function busy(owner) {
+  return { ok: false, error: 'release_in_progress', active_release_id: owner?.releaseId || null,
+    active_pid: owner?.pid || null };
+}
+
+// Serialize only lock transitions, including the gap between exclusive creation and writing JSON.
+function releaseLock(store) {
+  const file = path.join(store.stateDir, 'releases', 'release.lock');
+  const change = fn => store._withStateLock(file, fn);
+  return {
+    active() {
+      const owner = lockOwner(file);
+      return isPidAlive(owner?.pid) ? busy(owner) : null;
+    },
+    acquire(releaseId) {
+      return change(() => {
+        const data = JSON.stringify({ releaseId, pid: process.pid, createdAt: new Date().toISOString() });
+        for (let attempt = 0; ; attempt++) {
+          try {
+            fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
+            return null;
+          } catch (err) {
+            if (err.code !== 'EEXIST') throw err;
+            const owner = lockOwner(file);
+            if (attempt || isPidAlive(owner?.pid)) return busy(owner);
+            fs.rmSync(file, { force: true });
+          }
+        }
+      });
+    },
+    transfer(releaseId, pid) {
+      change(() => {
+        const owner = lockOwner(file);
+        if (owner?.releaseId !== releaseId || owner.pid !== process.pid) fail('release_lock_lost');
+        atomic(file, JSON.stringify({ ...owner, pid }));
+      });
+    },
+    owns(releaseId) {
+      const owner = lockOwner(file);
+      return owner?.releaseId === releaseId && owner.pid === process.pid;
+    },
+    release(releaseId) {
+      change(() => {
+        if (this.owns(releaseId)) fs.unlinkSync(file);
+      });
+    },
+  };
+}
+
+function prepare(flags, pids, config, store) {
   const repo = fs.realpathSync(flags.repo);
   if (git(repo, 'rev-parse', '--show-toplevel') !== repo) fail('repo_root_required');
   const targetBranch = flags['target-branch'] ?? 'main';
@@ -131,7 +187,6 @@ function prepare(flags, pids) {
   try { git(repo, 'merge-base', '--is-ancestor', baselineSha, candidateSha); }
   catch { fail('non_fast_forward'); }
 
-  const config = loadConfig(flags.config);
   const configPath = fs.realpathSync(config.configPath);
   // A tracked config could otherwise change implicitly during a fast-forward.
   const relative = path.relative(repo, configPath);
@@ -156,7 +211,6 @@ function prepare(flags, pids) {
     waitTimeoutSec: seconds('wait-timeout'), timeoutSec: seconds('timeout'), respawnTimeoutSec: seconds('respawn-timeout', 15),
     verifyCmd: flags['verify-cmd'] || '', allowColdStart: !!flags['allow-cold-start'],
     journalPath: path.join(releases, releaseId + '.json') };
-  const store = storeFor(config);
   const { alive, pid } = store.getDaemonStatus();
   const managed = alive && pid === Number(process.env.AGENT_RELAY_DAEMON_PID);
   const detached = managed || flags.detached;
@@ -168,13 +222,9 @@ function prepare(flags, pids) {
   }
   job.waitPids = [...new Set(pids.map(Number))];
   if (job.waitPids.some(n => !Number.isSafeInteger(n) || n <= 1)) fail('invalid_wait_pid');
-  preflight(job);
-  checkTree(job, baselineSha);
-  if (!flags['dry-run']) {
-    fs.mkdirSync(backup, { recursive: true, mode: 0o700 });
-    fs.mkdirSync(releases, { recursive: true, mode: 0o700 });
-    outside(repo, backup);
-    atomic(job.backupPath, fs.readFileSync(configPath));
+  if (managed) {
+    job.waitPids = job.waitPids.filter(isPidAlive);
+    if (!job.waitPids.length) fail('managed_worker_pid_missing');
   }
   return { job, detached };
 }
@@ -205,7 +255,7 @@ async function restart(job, store) {
     await launch(['--config', configPath]);
     const next = await poll(() => live(store), 100, respawnTimeoutSec * 1000);
     if (!next) fail('cold_start_failed');
-    return { old_pid: 0, new_pid: next };
+    return { ok: true, old_pid: 0, new_pid: next };
   }
   let result;
   try {
@@ -258,15 +308,20 @@ async function rollback(job, store, listeners, checkpoint) {
       result.restored_branch = true;
     } catch (err) { errors.push(err.message); }
   }
+  const needsRecovery = checkpoint.branchUpdated || Boolean(checkpoint.configPatched) ||
+    checkpoint.daemonWasAlive || job.allowColdStart;
   try {
-    if (checkpoint.branchUpdated && !errors.length && live(store)) result.reload = await restart(job, store);
+    if (needsRecovery && !errors.length) {
+      result.reload = await restart({ ...job, allowColdStart: checkpoint.daemonWasAlive || job.allowColdStart }, store);
+    }
   } catch (err) { errors.push(err.message); }
   try {
     const report = await health(job, store, listeners);
     result.post_rollback_doctor_ok = report.doctorOk;
     if (!report.ok) errors.push('rollback_health_failed');
   } catch (err) { errors.push(err.message); }
-  return { ...result, ok: !errors.length && result.post_rollback_doctor_ok, error: errors.join(', ') || null };
+  const ok = errors.length === 0 && (!needsRecovery || Boolean(result.reload?.ok && live(store)));
+  return { ...result, ok, error: errors.join(', ') || null };
 }
 
 export async function executeReleaseJob(job) {
@@ -294,6 +349,7 @@ export async function executeReleaseJob(job) {
         atomic(configPath, data);
         checkpoint.configPatched = data;
       }
+      checkpoint.daemonWasAlive = Boolean(live(store));
       reload = await restart(job, store);
       if (!(await health(job, store, listeners)).ok) fail('health_check_failed');
       if (job.verifyCmd) {
@@ -303,7 +359,7 @@ export async function executeReleaseJob(job) {
       return record(job, { ok: true, status: 'succeeded', reload });
     } catch (err) {
       const recovery = await rollback(job, store, listeners, checkpoint);
-      return record(job, { ok: false, status: 'rolled_back', error: err.message, reload, rollback: recovery });
+      return record(job, { ok: false, status: recovery.ok ? 'rolled_back' : 'rollback_failed', error: err.message, reload, rollback: recovery });
     }
   } catch (err) {
     return record(job, { ok: false, status: 'failed', error: err.message });
@@ -315,21 +371,49 @@ async function internal(file) {
   if (!/^[a-f0-9-]{36}$/.test(job.releaseId) || path.basename(file) !== job.releaseId + '.job.json' ||
     path.basename(path.dirname(file)) !== 'releases' || job.journalPath !== file.replace(/\.job\.json$/, '.json') ||
     json(job.journalPath).status !== 'scheduled') fail('invalid_release_job');
+  // Use the scheduled state directory even if the config changed before startup.
+  const lock = releaseLock(storeFor({ state_dir: path.dirname(path.dirname(file)) }));
+  // A fast runner can start before the parent publishes its PID.
+  if (!await poll(() => lock.owns(job.releaseId), 25, 5000)) fail('release_lock_lost');
   try { return await executeReleaseJob(job); }
-  finally { fs.rmSync(file, { force: true }); }
+  finally {
+    lock.release(job.releaseId);
+    fs.rmSync(file, { force: true });
+  }
 }
 
 export async function release(flags, pids = []) {
+  let cleanup;
   try {
     if (flags['internal-run']) return await internal(flags['internal-run']);
-    const { job, detached } = prepare(flags, pids);
+    if (!flags.repo) fail('repo_required');
+    const config = loadConfig(flags.config);
+    const store = storeFor(config);
+    const lock = releaseLock(store);
+    const active = !flags['dry-run'] && lock.active();
+    if (active) return active;
+    const { job, detached } = prepare(flags, [...pids], config, store);
+    if (!flags['dry-run']) {
+      fs.mkdirSync(path.dirname(job.journalPath), { recursive: true, mode: 0o700 });
+      const conflict = lock.acquire(job.releaseId);
+      if (conflict) return conflict;
+      cleanup = () => lock.release(job.releaseId);
+    }
+    preflight(job);
+    checkTree(job, job.baselineSha);
     if (flags['dry-run']) return { ok: true, status: 'dry_run', ...summary(job), journal_path: null, backup_path: null };
+    const backup = path.dirname(job.backupPath);
+    fs.mkdirSync(backup, { recursive: true, mode: 0o700 });
+    outside(job.repo, backup);
+    atomic(job.backupPath, fs.readFileSync(job.configPath));
     if (!detached) return await executeReleaseJob(job);
     const file = job.journalPath.replace(/\.json$/, '.job.json');
     record(job, { status: 'scheduled' });
     try {
       atomic(file, JSON.stringify(job));
       const runner_pid = await launch(['release', '--internal-run', file]);
+      lock.transfer(job.releaseId, runner_pid);
+      cleanup = null;
       return { ok: true, mode: 'scheduled_out_of_band', ...summary(job), runner_pid };
     } catch (err) {
       fs.rmSync(file, { force: true });
@@ -337,5 +421,7 @@ export async function release(flags, pids = []) {
     }
   } catch (err) {
     return { ok: false, error: err.message, detail: err.detail };
+  } finally {
+    cleanup?.();
   }
 }

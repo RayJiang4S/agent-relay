@@ -565,3 +565,28 @@ test('coordinator and same-runtime clone require exact actors and correlate one 
   assert.ok(reply.ok, reply.error);
   assert.deepEqual(store.readSlaRequests().filter(r => !r.resolved_at).map(r => r.id), [a.id]);
 });
+
+test('cross-engine sandbox inheritance allows equivalent or stricter known levels', () => {
+  const check = (sandbox, parent = 'workspace-write') => checkLeastPrivilegeInheritance({
+    parentId: 'owner', parentCfg: { runtime: 'codex-exec', runtime_options: { sandbox: parent } },
+    candidateId: 'pool', candidateCfg: { runtime: sandbox === true ? 'agy-cli' : 'grok-cli', runtime_options: { sandbox } },
+  });
+  for (const value of [true, 'enabled', 'on', 'sandboxed', 'read-only', 'readonly', 'ro']) assert.ok(check(value).ok);
+  for (const value of [false, 'danger-full-access', 'off', 'disabled', 'none', 'full-access', undefined, 'custom']) {
+    assert.equal(check(value).reason, 'sandbox_mismatch');
+  }
+  assert.equal(check(true, 'ro').reason, 'sandbox_mismatch');
+  assert.equal(check(undefined, false).reason, 'sandbox_mismatch');
+  assert.ok(check('custom', 'custom').ok);
+  assert.equal(check('other', 'custom').reason, 'sandbox_mismatch');
+});
+
+test('same-domain role failure takes priority over an earlier unscoped pool', () => {
+  const agents = {
+    owner: { runtime: 'wait-queue', trust_domain: 'personal', allowed_roles: ['owner'] },
+    legacy: { runtime: 'codex-exec' },
+    scoped: { runtime: 'codex-exec', trust_domain: 'personal', allowed_roles: ['owner', 'user'] },
+  };
+  assert.equal(resolveThreadEngineSelection({ config: { agents }, ownerId: 'owner', explicitEngine: 'codex' }).reason,
+    'roles_restricted');
+});

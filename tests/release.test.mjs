@@ -46,8 +46,8 @@ fs.writeFileSync(process.argv[process.argv.indexOf('-o') + 1], 'NO_REPLY');
   fs.mkdirSync(repo);
   const git = (...args) => execFileSync('git', args, { env, cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim();
   git('init', '-q', '-b', 'main');
-  git('config', 'user.name', '蒋佳辉');
-  git('config', 'user.email', 'jerry.l.sese@gmail.com');
+  git('config', 'user.name', 'Release Fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
   for (const dir of ['bin', 'src', 'tests', 'scripts']) fs.mkdirSync(path.join(repo, dir));
   fs.writeFileSync(path.join(repo, 'bin/agent-relay.mjs'), 'console.log("help")');
   fs.writeFileSync(path.join(repo, 'scripts/check-sanitized.mjs'), 'console.log("checked")');
@@ -99,7 +99,8 @@ fs.writeFileSync(process.argv[process.argv.indexOf('-o') + 1], 'NO_REPLY');
     await pollUntil(() => store.getDaemonStatus().pid === child.pid);
     return child;
   }
-  return { root, repo, cfg, config, calls, patch, store, env, base, candidate, git, testFile, online, release, doctor };
+  const lock = path.join(store.stateDir, 'releases', 'release.lock');
+  return { lock, root, repo, cfg, config, calls, patch, store, env, base, candidate, git, testFile, online, release, doctor };
 }
 
 test('tracked edits and untracked files independently block release', async t => {
@@ -138,11 +139,16 @@ test('managed release returns while worker is alive and reloads once after natur
   const journal = () => json(result.journal_path);
   await pollUntil(() => journal().status === 'waiting');
   assert.deepEqual(journal().wait_pids, [worker.pid]);
+  assert.equal(json(f.lock).pid, result.runner_pid);
+  assert.equal(json(f.lock).releaseId, result.release_id);
+  assert.deepEqual(await f.release(), { ok: false, error: 'release_in_progress',
+    active_release_id: result.release_id, active_pid: result.runner_pid });
   assert.equal(f.git('rev-parse', 'HEAD'), f.base);
   assert.equal(f.store.getDaemonStatus().pid, daemon.pid);
   fs.writeFileSync(gate, '');
   assert.equal((await once(worker, 'exit'))[0], 0);
   await pollUntil(() => !isPidAlive(result.runner_pid), 15000);
+  assert.equal(fs.existsSync(f.lock), false);
   assert.equal(journal().status, 'succeeded', JSON.stringify(journal()));
   assert.equal(journal().reload.old_pid, daemon.pid);
   assert.equal(journal().reload.new_pid, f.store.getDaemonStatus().pid);
@@ -233,6 +239,7 @@ test('rollback preserves unexpected work created during verification', async t =
   const f = fixture(t);
   await f.online();
   const result = await f.release('--allow-config-patch', f.patch, '--verify-cmd', 'echo mine > extra && exit 1');
+  assert.equal(result.status, 'rollback_failed');
   assert.equal(result.rollback.error, 'dirty_worktree_blocked');
   assert.equal(result.rollback.ok, false);
   assert.equal(result.rollback.restored_config, true);
@@ -245,6 +252,8 @@ test('a stopped daemon requires explicit cold start and rolls back the update', 
   const f = fixture(t);
   const result = await f.release('--allow-config-patch', f.patch);
   assert.equal(result.error, 'daemon_not_running');
+  assert.equal(result.status, 'rollback_failed');
+  assert.equal(result.rollback.ok, false);
   assert.equal(result.rollback.restored_branch, true);
   assert.equal(result.rollback.restored_config, true);
   assert.equal(f.store.getDaemonStatus().alive, false);
@@ -258,13 +267,60 @@ test('a moved baseline blocks delayed execution', async t => {
   try {
     const result = await f.release('--detached', '--wait-pid', String(worker.pid));
     assert.equal(result.mode, 'scheduled_out_of_band');
+    await pollUntil(() => json(result.journal_path).status === 'waiting');
+    const replacement = { ...json(f.lock), releaseId: 'replacement' };
+    write(f.lock, replacement);
     f.git('commit', '-qm', 'move', '--allow-empty');
     const moved = f.git('rev-parse', 'HEAD');
     worker.stdin.end();
     await pollUntil(() => !isPidAlive(result.runner_pid));
+    assert.deepEqual(json(f.lock), replacement);
     assert.equal(json(result.journal_path).error, 'baseline_moved');
     assert.equal(f.git('rev-parse', 'HEAD'), moved);
   } finally {
     worker.stdin.end();
   }
+});
+
+test('dry run preserves a live lock and active releases reclaim dead or corrupt locks', async t => {
+  const f = fixture(t);
+  fs.mkdirSync(path.dirname(f.lock), { recursive: true });
+  const active = { pid: process.pid, releaseId: 'active' };
+  write(f.lock, active);
+  assert.equal((await f.release('--dry-run')).status, 'dry_run');
+  assert.deepEqual(json(f.lock), active);
+  for (const data of [JSON.stringify({ pid: 2147483647, releaseId: 'dead' }), '{']) {
+    fs.writeFileSync(f.lock, data);
+    const result = await f.release('--wait-pid', String(process.pid), '--wait-timeout', '0.1');
+    assert.equal(result.error, 'wait_pid_timeout');
+    assert.equal(fs.existsSync(f.lock), false);
+  }
+});
+
+test('managed turns require at least one live worker before scheduling', async t => {
+  const f = fixture(t);
+  const daemon = await f.online();
+  f.env.AGENT_RELAY_DAEMON_PID = String(daemon.pid);
+  for (const args of [[], ['--wait-pid', '2147483647']]) {
+    assert.equal((await f.release(...args)).error, 'managed_worker_pid_missing');
+  }
+  assert.equal(fs.existsSync(f.lock), false);
+  assert.equal(f.store.getDaemonStatus().pid, daemon.pid);
+  assert.equal(f.git('rev-parse', 'HEAD'), f.base);
+  assert.equal(read(f.cfg), JSON.stringify(f.config));
+});
+
+test('rollback cold starts the restored service after an unsupervised reload stops it', async t => {
+  const f = fixture(t);
+  await f.online(false);
+  const result = await f.release('--respawn-timeout', '2', '--allow-config-patch', f.patch);
+  assert.equal(result.error, 'daemon_not_respawned', JSON.stringify(result));
+  assert.equal(result.status, 'rolled_back', JSON.stringify(result));
+  assert.ok(result.rollback.ok && result.rollback.reload.ok);
+  assert.equal(result.rollback.reload.old_pid, 0);
+  assert.equal(result.rollback.reload.new_pid, f.store.getDaemonStatus().pid);
+  assert.ok(f.store.getDaemonStatus().alive);
+  assert.equal(f.git('rev-parse', 'HEAD'), f.base);
+  assert.equal(read(f.cfg), JSON.stringify(f.config));
+  f.doctor();
 });

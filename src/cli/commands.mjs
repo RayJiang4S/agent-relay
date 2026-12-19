@@ -1,3 +1,4 @@
+import { findEnabledParentBinding } from '../adapters/channel/discord-bindings.mjs';
 import { RelayStateStore } from '../core/state.mjs';
 import { resolveThreadEngineSelection } from '../core/thread-preselect.mjs';
 import { resolveActor } from '../core/clones.mjs';
@@ -22,8 +23,16 @@ import { collectListFlag, makeStore, resolveBodyInput } from './flags.mjs';
 export function cmdPreselect(flags) {
   const config = loadConfig(flags.config);
   const store = new RelayStateStore({ stateDir: config.state_dir, readOnly: true });
+  const ownerId = String(flags.owner || '').trim();
+  const cid = String(flags['channel-id'] || '').trim();
+  const parentBinding = cid && findEnabledParentBinding(config, store, cid, ownerId);
+  if (flags['channel-id'] !== undefined && !parentBinding) {
+    console.log(JSON.stringify({ ok: false, action: 'pause', reason: 'unknown_parent_binding' }));
+    return 1;
+  }
   const result = resolveThreadEngineSelection({
-    config, store, ownerId: flags.owner, threadId: flags['thread-id'], explicitEngine: flags.engine,
+    config, store, ownerId: ownerId || parentBinding?.agent, parentBinding,
+    threadId: flags['thread-id'], explicitEngine: flags.engine,
     explicitModel: flags.model, explicitEffort: flags.effort, firstMessageText: flags.text,
     requestedCwd: flags.cwd, allowHighCost: flags['allow-high-cost'] === true,
   });

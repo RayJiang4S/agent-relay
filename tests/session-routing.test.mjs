@@ -246,6 +246,10 @@ test('static business owners require opt-in and scoped pools stay in their domai
 
 test('first-turn directives distinguish requests from questions, reports and comparisons', () => {
   for (const [text, family, model, effort] of [
+    ['这个分身用Codex Astra', 'codex', 'astra', ''],
+    ['这个分身用 Codex Astra，帮我看看能不能做？', 'codex', 'astra', ''],
+    ['使用Codex Astra\n能不能做？', 'codex', 'astra', ''],
+    ['改为Codex Astra，强度 High；讨论一下哪个更稳？', 'codex', 'astra', 'high'],
     ['这个分身用 Codex Astra', 'codex', 'astra', ''],
     ['用 Codex Astra，强度 High', 'codex', 'astra', 'high'],
     ['用 Codex Astra，思考强度 high', 'codex', 'astra', 'high'],
@@ -257,7 +261,8 @@ test('first-turn directives distinguish requests from questions, reports and com
   for (const text of ['讨论一下 Codex Astra 和 Gemini Neon 哪个更稳', '之前用 Codex Astra 跑过',
     '昨天用 Codex Astra，强度 High 失败了', '要不要用 Codex Astra，强度 High？', '能否用 Codex',
     '可以不用 Codex 吗', '为什么用 Codex Astra 会慢？', '对比 Codex Astra 和 Grok',
-    '帮我看看这个报错，Codex Astra 怎么样', '用 Codex Astra 怎么样', '用 Codex Astra？', '用 Codex 之前跑过']) {
+    '帮我看看这个报错，Codex Astra 怎么样', '用 Codex Astra 怎么样', '用 Codex Astra？', '用 Codex 之前跑过',
+    '用 Codex 还是 Grok？', '用 Codex Astra 吗？', '讨论一下 Codex Astra 和 Neon', 'useCodex', 'useful Codex']) {
     assert.deepEqual(parseFirstMessageEngineDirective(text), { matched: false });
   }
 });
@@ -269,6 +274,8 @@ test('alias selection honors model, embedded effort, cost and effort policy', ()
     allowed_models: ['gemini-4-neon-*', 'gemini-4-carbon-medium'], allowed_efforts: ['low', 'medium', 'high'] };
   const choose = firstMessageText => select({ config: live, firstMessageText });
   assert.equal(choose('这个分身用 Codex Astra').model, 'gpt-6.3-astra');
+  assert.equal(choose('这个分身用Codex Astra').model, 'gpt-6.3-astra');
+  assert.equal(choose('这个分身用 Codex Astra，帮我看看能不能做？').model, 'gpt-6.3-astra');
   const route = choose('用 Codex Astra，强度 High');
   assert.equal(route.model, 'gpt-6.3-astra');
   assert.equal(route.effort, 'high');

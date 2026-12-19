@@ -13,27 +13,35 @@ const normalizeEffort = value => Object.hasOwn(effortNames, value) ? effortNames
 export function parseFirstMessageEngineDirective(text) {
   const input = String(text || '').trim();
   const miss = { matched: false };
-  if (/[?？]|讨论|对比|比较|觉得|怎么样|是否|要不要|能不能|可不可以|能否|为什么|为何|之前|昨天|上次|刚才|哪个|跑过|失败了|吗[。！!]?$/u.test(input)) return miss;
   const bracket = input.match(/^\[(?:engine|引擎)[:：]\s*(codex|agy|claude|grok)(?=\s|\])\s*([^\]\n]*)\]/i);
-  const match = bracket || input.match(/^(?:\/?use\s+|引擎[:：]\s*|(?:这个|当前|此|本)?(?:分身|线程|子区|thread|频道)?\s*(?:请|先|默认|固定|切换成|改为|改用|使用|用)\s+)(codex|agy|claude|grok)(?=\s|$|[：:,，。；;])/i);
+  const match = bracket || input.match(/^(?:\/?use\s+|引擎[:：]\s*|(?:这个|当前|此|本)?(?:分身|线程|子区|thread|频道)?\s*(?:(?:请|先|默认|固定)\s+|(?:切换成|改为|改用|使用|用)\s*))(codex|agy|claude|grok)(?=\s|$|[：:,，。；;])/i);
   if (!match) return miss;
   const result = { matched: true, family: match[1].toLowerCase(), model: '', effort: '' };
   const after = input.slice(match[0].length).replace(/^[ \t]+/, '');
   let tail = bracket ? bracket[2] : after;
-  const model = tail.match(/^([a-z0-9][\w.-]*)(?=$|\s|[,，。；;:：]|(?:思考)?强度)/i);
+  const model = tail.match(/^([a-z0-9][\w.-]*)(?=$|\s|[,，。；;:：?？]|(?:思考)?强度)/i);
   if (model) {
     result.model = model[1].toLowerCase();
     tail = tail.slice(model[0].length);
   }
-  if (bracket && /^(?:--|[,，]?(?:思考)?强度)/.test(after)) tail += ' ' + after;
+  const externalFlags = bracket && /^(?:--|[,，]?(?:思考)?强度)/.test(after);
+  if (externalFlags) tail += ' ' + after;
   for (;;) {
-    const flag = tail.match(/^[ \t,，;；]*(?:--(model|effort)(?:=|[ \t]+)|(?:思考)?强度[:：= \t]*)([\w.-]+|极高|最大|无|低|中|高)(?=$|\s|[,，。；;:：])/i);
+    const flag = tail.match(/^[ \t,，;；]*(?:--(model|effort)(?:=|[ \t]+)|(?:思考)?强度[:：= \t]*)([\w.-]+|极高|最大|无|低|中|高)(?=$|\s|[,，。；;:：?？])/i);
     if (!flag) break;
     const key = flag[1]?.toLowerCase() || 'effort';
     if (result[key]) return { ...result, invalid: key };
     result[key] = key === 'effort' ? normalizeEffort(flag[2]) : flag[2].toLowerCase();
     tail = tail.slice(flag[0].length);
   }
+  const directiveEnd = bracket && !externalFlags ? match[0].length : input.length - tail.length;
+  const remainder = input.slice(directiveEnd);
+  const taskBody = remainder.trim();
+  const cues = /[?？]|还是|讨论|对比|比较|觉得|怎么样|是否|要不要|能不能|可不可以|能否|为什么|为何|之前|昨天|上次|刚才|哪个|跑过|失败了|吗/u;
+  const continuation = !/^[ \t]*[,，;；\r\n]/.test(remainder);
+  if (cues.test(input.slice(0, directiveEnd)) || (continuation && (
+      /^(?:还是|或(?:者)?\s*(?:codex|agy|claude|grok)\b|怎么样|好不好|行不行|行吗|可不可以|值不值得|吗[?？!！。]?$|[?？]+$)/i.test(taskBody) ||
+      /^(?:之前|昨天|上次|刚才|跑过|失败了|是否|要不要|能不能|能否|哪个)/.test(taskBody)))) return miss;
   const incomplete = tail.match(/^[ \t,，;；]*(--model|--effort|(?:思考)?强度)/i);
   if (incomplete) result.invalid = incomplete[1].toLowerCase() === '--model' ? 'model' : 'effort';
   return result;

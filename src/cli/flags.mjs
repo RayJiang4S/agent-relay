@@ -5,6 +5,7 @@ import { RelayStateStore } from '../core/state.mjs';
 export const BOOLEAN_FLAGS = new Set([
   'all',
   'allow-high-cost',
+  'preselected',
   'empty',
   'force',
   'json',
@@ -145,14 +146,14 @@ Usage:
   agent-relay daemon [--replace] [--quiet] [--config <path>]
   agent-relay daemon reload --drain [--timeout <sec>] [--json] [--config <path>]
   agent-relay wait <agent_id> [--replace] [--config <path>]
-  agent-relay clones preselect --owner <id> [--thread-id <tid>] [--engine <id|family>] [--model <m>] [--effort <e>] [--text <first_msg>] [--cwd <dir>] [--allow-high-cost] [--json] [--config <path>]
+  agent-relay clones preselect [--owner <id>] [--channel-id <cid>] [--thread-id <tid>] [--engine <id|family>] [--model <m>] [--effort <e>] [--text <first_msg>] [--cwd <dir>] [--allow-high-cost] [--json] [--config <path>]
   agent-relay clones list [--owner <id>] [--status <st>] [--all] [--json] [--config <path>]
   agent-relay clones resolve <target> [--from <actor>] [--owner <id>] [--json] [--config <path>]
   agent-relay clones register --owner <id> [--slug <slug>] --runtime-agent <id> [--name <name>] [--thread-id <tid>] [--channel-id <cid>] [--parent-channel-id <cid>] [--cwd <dir>] [--worktree-repo <dir>] [--worktree-path <dir>] [--status <st>] [--trust-domain <domain>] [--allow-peer-to <csv>] [--deny-peer-to <csv>] [--json] [--config <path>]
   agent-relay clones update --id <clone_id> [--name <name>] [--runtime-agent <id>] [--cwd <dir>] [--worktree-repo <dir>] [--worktree-path <dir>] [--status <st>] [--trust-domain <domain>] [--allow-peer-to <csv>] [--deny-peer-to <csv>] [--json] [--config <path>]
   agent-relay clones switch --id <clone_id> --to-runtime <agent> [--mode summary|fresh] [--handoff <path>] [--json] [--config <path>]
   agent-relay clones archive --id <clone_id> [--json] [--config <path>]
-  agent-relay discord create-thread --name <title> (--agent <parent> | --channel-id <cid>) [--bind <agent>] [--slug <slug>] [--owner <id>] [--cwd <dir>] [--trust-domain <domain>] [--token-ref <ref>] [--private | --from-message <id>] [--auto-archive-minutes 60|1440|4320|10080] [--starter <text>] [--api-base <url>] [--json] [--config <path>]
+  agent-relay discord create-thread --name <title> (--agent <parent> | --channel-id <cid>) [--bind <agent>] [--preselected] [--model <id>] [--effort <level>] [--orchestrator-planner <id>] [--allow-high-cost] [--slug <slug>] [--owner <id>] [--cwd <dir>] [--trust-domain <domain>] [--token-ref <ref>] [--private | --from-message <id>] [--auto-archive-minutes 60|1440|4320|10080] [--starter <text>] [--api-base <url>] [--json] [--config <path>]
   agent-relay send [--from <actor>] --to <actor> (--body <text|-> | --body-file <path|-> | --stdin) [--kind request|reply|notify] [--sla <sec>|--no-sla] [--thread <id>] [--hop <n>] [--max-hops <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>] [--config <path>]
   agent-relay reply --channel discord --agent <agent> (--body <text|-> | --body-file <path|-> | --stdin) [--channel-id <id>] [--reply-to <msg_id>] [--react <emoji>] [--mention <user_id_or_alias>] [--attach <path>] [--buttons <alert|confirm> | --buttons-json <json>] [--embed] [--title "<t>"] [--voice] [--voice-mode auto|premium|free] [--voice-model <model>] [--voice-name <id>] [--voice-style "<cue>"] [--with-text] [--async] [--config <path>] [--json]
   agent-relay test-push <agent_id> [--body "<text>"] [--voice-file <path>] [--json] [--config <path>]

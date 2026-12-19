@@ -2637,3 +2637,86 @@ test('voice without a scoped worker pauses until cancellation or thread cleanup'
   assert.equal(store.readPendingThreadTurn('50'), null);
   assert.equal(delivered.length, 0);
 });
+
+test('CLI preselection validates parent and runtime before REST and persists the exact selection', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-selection-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push({ method: req.method, url: req.url, body: JSON.parse(body) });
+    res.end(JSON.stringify({ id: String(9000 + requests.length) }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const cfg = path.join(tmp, 'config.json');
+  const cwd = path.join(tmp, 'task');
+  fs.mkdirSync(cwd);
+  const worker = { runtime: 'codex-exec', trust_domain: 'local', allowed_roles: ['owner'],
+    runtime_options: { cwd: tmp, model: 'gpt-astra', allowed_models: ['gpt-astra'] } };
+  const orchestrator = 'gemini-pro-orchestrator-neon';
+  const planner = 'gemini-4-neon-high';
+  const binding = { agent: 'parent', channel_id: '100', cwd, allowed_roles: ['owner'],
+    bot_token_ref: 'env:RELAY_MOCK_TOKEN' };
+  const stateDir = path.join(tmp, 'state');
+  fs.writeFileSync(cfg, JSON.stringify({
+    state_dir: stateDir, attachment_dir: path.join(tmp, 'att'),
+    agents: {
+      parent: { runtime: 'wait-queue', trust_domain: 'local', cwd: tmp },
+      worker, remote: { ...worker, trust_domain: 'remote' }, broad: { ...worker, cwd: path.dirname(tmp) },
+      other: worker, unrestricted: { ...worker, allowed_roles: ['*'] },
+      gem: { ...worker, runtime: 'agy-cli', runtime_options: { cwd: tmp, model: planner,
+        allowed_models: [planner, orchestrator, 'gemini-4-carbon-high'] } },
+    },
+    channels: { discord: { enabled: true, bindings: [binding, { ...binding, channel_id: '101', enabled: false },
+      { ...binding, channel_id: '102', agent: 'other' }] } },
+  }));
+  const run = (...args) => new Promise((resolve, reject) => {
+    execFile(process.execPath, ['bin/agent-relay.mjs', ...args, '--config', cfg, '--json'],
+      { timeout: 5000, env: { ...process.env, RELAY_MOCK_TOKEN: 'mock' } }, (err, stdout, stderr) =>
+        err ? reject(Object.assign(new Error(stderr || stdout), { code: err.code, stdout })) : resolve(stdout));
+  });
+  const preview = (...args) => run('clones', 'preselect', ...args);
+  for (const cid of ['101', '102', '999']) {
+    await assert.rejects(preview('--owner', 'parent', '--channel-id', cid), err => {
+      assert.equal(err.code, 1);
+      assert.deepEqual(JSON.parse(err.stdout), { ok: false, action: 'pause', reason: 'unknown_parent_binding' });
+      return true;
+    });
+  }
+  await assert.rejects(preview('--channel-id', '100', '--engine', 'unrestricted'), /roles_restricted/);
+  const route = JSON.parse(await preview('--owner', 'parent', '--channel-id', '100', '--text', '用 Codex Astra，强度 High'));
+  assert.equal(route.cwd, cwd);
+  assert.equal(route.runtime_agent, 'worker');
+  const create = (...args) => run('discord', 'create-thread', '--agent', 'parent', '--channel-id', '100',
+    '--name', 'sample', '--api-base', 'http://127.0.0.1:' + server.address().port, ...args);
+  await assert.rejects(create('--preselected'), /requires --bind/);
+  await assert.rejects(create('--bind', 'worker', '--model', 'invalid', '--from-message', '11'), /model_mismatch/);
+  for (const [id, reason, ...args] of [
+    ['remote', /trust_domain_mismatch/], ['broad', /cwd_escalation/], ['missing', /no_matching_headless_runtime/],
+    ['other', /static_owner_forbidden/], ['codex', /runtime_agent_mismatch/],
+    ['worker', /confirm_high_cost/, '--effort', 'xhigh'],
+    ['gem', /confirm_high_cost/, '--model', orchestrator, '--orchestrator-planner', planner],
+    ['gem', /planner_disallowed/, '--model', orchestrator, '--orchestrator-planner', 'gemini-4-carbon-high', '--allow-high-cost'],
+    ['gem', /planner_disallowed/, '--model', orchestrator, '--orchestrator-planner', 'gemini-4-neon-low', '--allow-high-cost'],
+  ]) await assert.rejects(create('--preselected', '--bind', id, ...args), reason);
+  assert.equal(requests.length, 0);
+  const store = new RelayStateStore({ stateDir, attachmentDir: path.join(tmp, 'att') });
+  for (const [id, model, effort, expectedPlanner, ...args] of [
+    [route.runtime_agent, route.model, 'high', '', '--effort', route.effort],
+    ['gem', planner, '', '', '--effort', 'high'],
+    ['gem', orchestrator, '', planner, '--orchestrator-planner', planner, '--allow-high-cost'],
+  ]) {
+    const { binding: clone } = JSON.parse(await create('--preselected', '--bind', id, '--model', model, '--cwd', cwd, ...args));
+    const cid = String(9000 + requests.length);
+    assert.deepEqual(requests.at(-1), { method: 'POST', url: '/channels/100/threads',
+      body: { name: 'sample', type: 11, auto_archive_duration: 10080 } });
+    assert.match(clone.clone_id, /^parent\//);
+    for (const [key, value] of Object.entries({ agent: id, runtime_agent: id, model, reasoning_effort: effort,
+      orchestrator_planner: expectedPlanner, cwd, trust_domain: 'local', channel_id: cid, thread_id: 'discord:thread:' + cid })) {
+      assert.equal(clone[key], value, key);
+    }
+    assert.deepEqual(store.findCloneByThread(cid), clone);
+  }
+});

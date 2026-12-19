@@ -98,6 +98,11 @@ export function resolveAllDiscordBindings(config, store = null) {
   return [...staticBindings, ...dynamicBindings];
 }
 
+export function findEnabledParentBinding(config, store, channelId, ownerId) {
+  return resolveAllDiscordBindings(config, store).find(b => b?.enabled !== false && b?.agent &&
+    String(b.channel_id) === channelId && (!ownerId || String(b.agent) === ownerId));
+}
+
 export function resolveDiscordBinding(config, agent, channelId = '', store = null) {
   const bindings = resolveAllDiscordBindings(config, store);
   if (channelId) {

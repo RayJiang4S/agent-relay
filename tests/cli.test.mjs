@@ -1104,7 +1104,7 @@ test('wait prefixes only fresh nonempty quota hints and otherwise preserves ever
   }
 });
 
-async function drainFixture(t, workerMs = 700) {
+async function drainFixture(t, workerMs = 700, selfReload = false) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-relay-drain-'));
   const cfg = path.join(tmp, 'config.json');
   const command = path.join(tmp, 'mock.mjs');
@@ -1112,9 +1112,19 @@ async function drainFixture(t, workerMs = 700) {
   const store = new RelayStateStore({ stateDir: path.join(tmp, 'state'), attachmentDir: path.join(tmp, 'att') });
   fs.writeFileSync(command, `#!/usr/bin/env node
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 const parent = process.ppid;
 setInterval(() => { if (process.ppid !== parent) process.exit(0); }, 50).unref();
+const gate = ${JSON.stringify(path.join(tmp, 'reload-now'))};
+const firstTurn = !fs.existsSync(${JSON.stringify(starts)});
 fs.appendFileSync(${JSON.stringify(starts)}, 'x');
+if (${selfReload} && firstTurn) {
+  const deadline = Date.now() + 5000;
+  while (!fs.existsSync(gate) && Date.now() < deadline) await new Promise(r => setTimeout(r, 25));
+  const result = spawnSync(process.execPath, ${JSON.stringify([path.resolve('bin/agent-relay.mjs'),
+    'daemon', 'reload', '--config', cfg, '--timeout', '1', '--json'])}, { encoding: 'utf8', timeout: 9000 });
+  fs.writeFileSync(gate + '.result', JSON.stringify({ status: result.status, output: result.stdout }));
+}
 setTimeout(() => {
   fs.writeFileSync(process.argv[process.argv.indexOf('-o') + 1], 'finished');
 }, ${workerMs});
@@ -1141,7 +1151,9 @@ setTimeout(() => {
     child.exited = new Promise(resolve => child.once('exit', resolve));
     return child;
   };
+  let stopping = false;
   t.after(async () => {
+    stopping = true;
     for (const child of children) if (child.exitCode === null && !child.signalCode) child.kill();
     await Promise.all(children.map(child => child.exited));
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1152,9 +1164,15 @@ setTimeout(() => {
     kind: 'request', thread_id: 'drain-test', id: 'one', content: 'first' };
   store.enqueue('worker', request);
   await pollUntil(() => fs.existsSync(starts) && store.readListenerState('worker')?.running_pid);
-  const second = { ...request, id: 'two', content: 'second' };
+  const second = { ...request, id: 'two', content: 'second', meta: { reply_thread_id: 'pending-turn' } };
   store.enqueue('worker', second);
-  return { first, start, store, second, starts };
+  // One-shot KeepAlive supervisor scoped to this fixture's child only.
+  const supervise = () => first.exited.then(() => {
+    if (stopping) return;
+    assert.deepEqual(JSON.parse(fs.readFileSync(store.queuePath('worker'))), second);
+    return start();
+  });
+  return { first, start, store, second, starts, supervise, gate: path.join(tmp, 'reload-now') };
 }
 
 test('SIGUSR1 finishes the active worker and preserves the next request on disk', async t => {
@@ -1184,11 +1202,12 @@ test('daemon reload bounds a slow worker and reports missing supervisor', async 
 });
 
 test('daemon reload detects supervisor respawn and replacement processes pending work', async t => {
-  const { first, start, store, starts } = await drainFixture(t);
+  const { first, start, store, starts, supervise } = await drainFixture(t);
+  const replacementReady = supervise();
   const reload = start('reload', '--drain', '--respawn-timeout', '5', '--json');
   assert.equal(await first.exited, 0);
-  assert.equal(store.peekCount('worker'), 1);
-  const replacement = start();
+  const replacement = await replacementReady;
+  assert.match(fs.readFileSync(store.logFile, 'utf8'), /DAEMON_DRAIN_COMPLETE timed_out=false remaining_workers=0/);
   await pollUntil(() => reload.exitCode !== null && reload.output);
   assert.equal(reload.exitCode, 0, reload.errors);
   const result = JSON.parse(reload.output);
@@ -1239,4 +1258,43 @@ test('CLI request SLA validation, defaults, opt-out and Discord button outbox al
   assert.throws(() => queue('reply', '--channel', 'discord', '--buttons', 'confirm', '--buttons-json', '[]'), /Use --buttons/);
   assert.deepEqual(queue('discord', 'send', '--buttons', 'alert').components, card.components);
   assert.deepEqual(queue('discord', 'send', '--buttons-json', JSON.stringify(card.components)).components, card.components);
+});
+
+test('blocking reload inside a push turn times out during an ongoing drain and releases the queue', async t => {
+  const { first, store, supervise, gate } = await drainFixture(t, 100, true);
+  const replacementReady = supervise();
+  // A fresh drain would force exit after 1s. Start the outer drain first so it
+  // waits for this worker while the nested CLI waits for that same daemon.
+  first.kill('SIGUSR1');
+  await pollUntil(() => fs.readFileSync(store.logFile, 'utf8').includes('DAEMON_DRAIN_START'));
+  fs.writeFileSync(gate, '');
+  await pollUntil(() => fs.existsSync(gate + '.result'), 9500);
+  const result = JSON.parse(fs.readFileSync(gate + '.result'));
+  assert.equal(result.status, 1);
+  assert.equal(JSON.parse(result.output).error, 'daemon_drain_timeout');
+  assert.equal(await first.exited, 0);
+  const replacement = await replacementReady;
+  await pollUntil(() => store.peekCount('chief') === 2);
+  assert.equal(store.getDaemonStatus().pid, replacement.pid);
+  assert.equal(store.peekCount('worker'), 0);
+});
+
+test('KeepAlive after SIGKILL preserves queued work, switch drafts, routes and bindings', async t => {
+  const { first, store, supervise, starts } = await drainFixture(t, 1200);
+  store.updateSwitchDrafts(drafts => { drafts.example = { engine: 'worker', updatedAt: Date.now() }; });
+  store.claimThreadRoute('123', () => ({ ok: true, runtime_agent: 'worker' }));
+  await store.upsertDynamicBinding({ channel_id: '123', agent: 'worker', owner: 'chief' });
+  const files = [store.switchDraftsFile, store.threadRoutesFile, store.dynamicBindingsFile];
+  const snapshot = files.map(file => fs.readFileSync(file, 'utf8'));
+  const replacementReady = supervise();
+  first.kill('SIGKILL');
+  const replacement = await replacementReady;
+  assert.equal(first.signalCode, 'SIGKILL');
+  assert.notEqual(first.pid, replacement.pid);
+  await pollUntil(() => store.getDaemonStatus().pid === replacement.pid && store.peekCount('chief') >= 1);
+  assert.equal(store.peekCount('worker'), 0);
+  const replies = fs.readFileSync(store.queuePath('chief'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(replies.some(reply => reply.thread_id === 'pending-turn' && reply.content === 'finished'));
+  assert.ok(fs.readFileSync(starts, 'utf8').length >= 2);
+  assert.deepEqual(files.map(file => fs.readFileSync(file, 'utf8')), snapshot);
 });

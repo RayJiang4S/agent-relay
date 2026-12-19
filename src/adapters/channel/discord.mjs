@@ -1,3 +1,5 @@
+import { checkSameEngineOverrideCompatibility, detectEmbeddedEffort, getHighCostWarning,
+  isAgyOrchestratorModel } from '../../core/switch-catalog.mjs';
 import { formatThreadPauseNotice, resolveThreadEngineSelection } from '../../core/thread-preselect.mjs';
 import { normalizeSlug } from '../../core/clones.mjs';
 import fs from 'node:fs';
@@ -9,6 +11,7 @@ import { resolveSecret } from '../../core/secrets.mjs';
 import { ChannelAdapter } from '../interfaces.mjs';
 import { DualTierVoiceRouter } from '../voice/router.mjs';
 import {
+  findEnabledParentBinding,
   claimInheritedThreadRoute,
   threadOverrides,
   cleanupThreadState,
@@ -1188,6 +1191,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     name,
     bindAgent = '',
     slug, owner, cwd, trustDomain,
+    preselected = false, model = '', effort = '', orchestratorPlanner = '', allowHighCost = false,
     isPrivate = false,
     autoArchiveMinutes = 10080,
     starter = '',
@@ -1206,13 +1210,18 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       throw new Error('Discord cannot create a --private thread from --from-message (omit --private or --from-message)');
     }
 
-    const parentBinding = resolveDiscordBinding(config, agent, channelId, store);
+    const validate = preselected || model || effort || orchestratorPlanner;
+    const parentBinding = validate && channelId
+      ? findEnabledParentBinding(config, store, String(channelId).trim(), agent)
+      : resolveDiscordBinding(config, agent, channelId, store);
+    if (validate && (!parentBinding || parentBinding.enabled === false)) throw new Error('unknown_parent_binding');
     const parentChannelId = String(channelId || parentBinding?.channel_id || '').trim();
     if (!parentChannelId) {
       throw new Error('createThread requires a parent channel (pass --agent <parent_agent> or --channel-id <id>)');
     }
     const parentAgent = String(parentBinding?.agent || agent || '').trim();
     const targetAgent = String(bindAgent || '').trim();
+    if (validate && !targetAgent) throw new Error('preselected thread requires --bind');
     if (targetAgent) {
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(targetAgent) || targetAgent.includes('..')) {
         throw new Error(`unsafe bind target agent_id: ${targetAgent}`);
@@ -1227,6 +1236,36 @@ export class DiscordChannelAdapter extends ChannelAdapter {
           throw new Error('clone_exists:' + id);
         }
       }
+    }
+
+    const ownerId = owner || parentAgent || targetAgent;
+    let overrides = {};
+    if (validate) {
+      if (parentAgent && ownerId !== parentAgent) throw new Error('unknown_parent_binding');
+      const selection = resolveThreadEngineSelection({
+        config, store, ownerId, parentBinding, explicitEngine: targetAgent,
+        explicitModel: model, explicitEffort: effort, requestedCwd: cwd, allowHighCost,
+      });
+      if (!selection.ok) throw new Error(selection.reason || selection.action);
+      if (selection.runtime_agent !== targetAgent) throw new Error('runtime_agent_mismatch');
+      if (trustDomain && trustDomain !== selection.trust_domain) throw new Error('trust_domain_mismatch');
+      const agentCfg = config.agents[targetAgent];
+      const orchestrated = isAgyOrchestratorModel(selection.model);
+      const planner = orchestratorPlanner || selection.orchestrator_planner || '';
+      if (orchestrated || planner) {
+        // Validate the exact pair against runtime policy without invoking a model discovery CLI.
+        const catalog = { models: [{ id: selection.model }, { id: planner }] };
+        if (!orchestrated || !planner || agentCfg.runtime !== 'agy-cli' ||
+            !checkSameEngineOverrideCompatibility(agentCfg.runtime, {
+              model: selection.model, orchestratorPlanner: planner, catalog, agentCfg,
+            }).ok) throw new Error('planner_disallowed');
+        if (!allowHighCost && getHighCostWarning({ model: planner, agentCfg })) throw new Error('confirm_high_cost');
+      }
+      overrides = {
+        cwd: selection.cwd, trust_domain: selection.trust_domain, model: selection.model || '',
+        reasoning_effort: orchestrated || detectEmbeddedEffort(selection.model) ? '' : selection.effort || '',
+        orchestrator_planner: planner,
+      };
     }
 
     const effectiveTokenRef =
@@ -1260,7 +1299,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     let dynamicBinding = null;
     if (targetAgent && threadId) {
       dynamicBinding = await store.upsertDynamicBinding({
-        owner: owner || parentAgent || targetAgent, slug, cwd, trust_domain: trustDomain,
+        owner: ownerId, slug, cwd, trust_domain: trustDomain, ...overrides,
         channel_id: threadId,
         parent_channel_id: parentChannelId,
         parent_agent: parentAgent,

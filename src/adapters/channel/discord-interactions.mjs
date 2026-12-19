@@ -9,12 +9,12 @@ import { authorizeHumanSender } from '../../core/policy.mjs';
 import {
   AGY_ORCHESTRATOR_VIRTUAL_ID,
   buildAgySwitchPresentation,
+  classifySwitchConfirmation,
   DEFAULT_AGY_CROSS_MODEL,
   DEFAULT_AGY_CROSS_PLANNER,
   isAgyOrchestratorModel,
   checkSameEngineOverrideCompatibility,
   getEngineCatalog,
-  getHighCostWarning,
   listSwitchableAgents,
   peekCachedEngineCatalog,
   pickCrossEngineDefaultSelection,
@@ -405,11 +405,13 @@ function buildSwitchViewFromCatalogs({ cfg, store, clone, draft, catalog, curCat
     catalog,
     agentCfg: cfg.agents[draft.engine],
   });
-  const highCostWarning = getHighCostWarning({
+  const confirmState = classifySwitchConfirmation({
     model: draft.model,
     effort: effortToCheck,
+    orchestratorPlanner: draft.orchestratorPlanner,
     agentCfg: cfg.agents[draft.engine],
   });
+  const highCostWarning = confirmState.isHighCost ? confirmState.reason : '';
   return {
     targets,
     catalog,
@@ -417,6 +419,7 @@ function buildSwitchViewFromCatalogs({ cfg, store, clone, draft, catalog, curCat
     readiness,
     compat,
     highCostWarning,
+    confirmState,
     panel: switchDraftPanel({
       cfg,
       channel,
@@ -428,6 +431,7 @@ function buildSwitchViewFromCatalogs({ cfg, store, clone, draft, catalog, curCat
       readiness,
       compat,
       highCostWarning,
+      confirmState,
     }),
   };
 }
@@ -912,7 +916,15 @@ export async function handleDiscordInteraction({
         return problemWithReopen(staleNotice);
       }
       if (parsedAction === 'confirm' && Number(draft.confirmedStep2Seq || 0) !== draftSeq) {
-        return problemWithReopen('⚠️ 尚未完成当前配置的高耗额二次确认，请重新执行确认或重开面板。');
+        const confirmState = classifySwitchConfirmation({
+          model: draft.model,
+          effort: draft.effort,
+          orchestratorPlanner: draft.orchestratorPlanner,
+          agentCfg: liveCfg.agents?.[draft.engine],
+        });
+        return problemWithReopen(confirmState.isHighCost
+          ? '⚠️ 尚未完成当前配置的高耗额二次确认，请重新执行确认或重开面板。'
+          : '⚠️ 尚未完成当前配置的「确认编排配置」二次确认，请重新执行确认或重开面板。');
       }
       const isDraftEdit = ['eng', 'mod', 'eff', 'planm', 'plane', 'back'].includes(parsedAction);
       let nextEnginePrecheck = draft.engine;
@@ -1116,7 +1128,7 @@ export async function handleDiscordInteraction({
         return result;
       }
 
-      if (parsedAction === 'step2' || (parsedAction === 'apply' && view.highCostWarning)) {
+      if (parsedAction === 'step2' || (parsedAction === 'apply' && view.confirmState.requiresConfirm)) {
         draft.confirmedStep2Seq = Number(draft.seq || 1);
         saveSwitchDraft({ store, switchDrafts, draft, minSeq: draft.seq });
         await patchOriginal(switchHighCostConfirmPanel({
@@ -1126,6 +1138,7 @@ export async function handleDiscordInteraction({
           draft,
           catalog: view.catalog,
           highCostWarning: view.highCostWarning,
+          confirmState: view.confirmState,
           readiness: view.readiness,
         }));
         if (parsedAction === 'step2') store?.recordMetric?.('slash_ok', 1);

@@ -395,7 +395,11 @@ export function switchDraftPanel({
   readiness,
   compat,
   highCostWarning = '',
+  confirmState = null,
 }) {
+  const confirm = confirmState || (highCostWarning
+    ? { requiresConfirm: true, isHighCost: true, level: 'high_cost', reason: highCostWarning }
+    : { requiresConfirm: false, isHighCost: false, level: 'none', reason: '' });
   const labels = resolveSwitchEngineLabels(cfg, [clone.runtime_agent, ...targets]);
   const target = summarizeSwitchTarget(draft, catalog, cfg, labels);
   const engineChanged = draft.engine !== clone.runtime_agent;
@@ -466,8 +470,10 @@ export function switchDraftPanel({
   if (busy && dirty) {
     lines.push('', '⏳ **忙时保护**：不会中断当前轮次，应用后将记入本轮结束自动切换。');
   }
-  if (dirty && highCostWarning) {
-    lines.push('', `💸 **高耗额提醒**：${highCostWarning}（需下一步独立确认）`);
+  if (dirty && confirm.isHighCost) {
+    lines.push('', `💸 **高耗额提醒**：${confirm.reason}（需下一步独立确认）`);
+  } else if (dirty && confirm.requiresConfirm) {
+    lines.push('', `🧩 **确认编排配置**：${confirm.reason}`);
   }
 
   const seq = Number(draft.seq || 1);
@@ -519,7 +525,13 @@ export function switchDraftPanel({
     const effortItems = efforts.map(e => {
       const tags = [];
       if (e === target.entry?.defaultEffort) tags.push('默认');
-      if (getHighCostWarning({ effort: e })) tags.push('高耗');
+      const variantId = orchestrated ? planner?.variants?.find(v => v.effort === e)?.id : '';
+      if (getHighCostWarning({
+        model: orchestrated ? planner?.model || '' : '',
+        effort: orchestrated ? '' : e,
+        orchestratorPlanner: variantId,
+        agentCfg: cfg?.agents?.[draft.engine],
+      })) tags.push('高耗');
       return option(`${EFFORT_LABELS[e] || e}${tags.length ? `·${tags.join('/')}` : ''}`, e);
     });
     components.push(menu(
@@ -534,8 +546,10 @@ export function switchDraftPanel({
 
   const blocked = !dirty || !compat?.ok || (engineChanged && !readiness?.ready);
   const actions = [];
-  if (highCostWarning) {
+  if (confirm.isHighCost) {
     actions.push(button(`relay:switch:step2:${draft.draftId}:${seq}`, '⚠️ 下一步：确认高耗额', 1, blocked));
+  } else if (confirm.requiresConfirm) {
+    actions.push(button(`relay:switch:step2:${draft.draftId}:${seq}`, '下一步：确认编排配置', 1, blocked));
   } else {
     actions.push(button(
       `relay:switch:apply:${draft.draftId}:${seq}`,
@@ -557,7 +571,7 @@ export function switchDraftPanel({
     embeds: [{
       title: '🎛️ 调整当前任务引擎与模型',
       description: lines.join('\n').slice(0, 3900),
-      color: blocked && dirty ? 0xe74c3c : highCostWarning ? 0xe67e22 : 0x3498db,
+      color: blocked && dirty ? 0xe74c3c : confirm.isHighCost ? 0xe67e22 : 0x3498db,
     }],
     components,
   };
@@ -569,9 +583,13 @@ export function switchHighCostConfirmPanel({
   clone,
   draft,
   catalog,
-  highCostWarning,
+  highCostWarning = '',
+  confirmState = null,
   readiness,
 }) {
+  const confirm = confirmState || (highCostWarning
+    ? { requiresConfirm: true, isHighCost: true, level: 'high_cost', reason: highCostWarning }
+    : { requiresConfirm: true, isHighCost: false, level: 'confirm_orchestrator', reason: '启用自动编排前需确认编排配置。' });
   const labels = resolveSwitchEngineLabels(cfg, [clone.runtime_agent, draft.engine]);
   const target = summarizeSwitchTarget(draft, catalog, cfg, labels);
   const crossEngine = draft.engine !== clone.runtime_agent;
@@ -581,7 +599,7 @@ export function switchHighCostConfirmPanel({
     '',
     `目标配置：**${target.engineText}** · **${target.modelText}** · **${target.effortText}**`,
     ...(draft.orchestratorPlanner ? ['Planner 主模型：' + draft.orchestratorPlanner + ' · Executor 自动'] : []),
-    `💸 ${highCostWarning}`,
+    `${confirm.isHighCost ? '💸' : '🧩'} ${confirm.reason}`,
   ];
   if (crossEngine) {
     lines.push(readiness?.requiresInference
@@ -593,12 +611,18 @@ export function switchHighCostConfirmPanel({
   }
   return {
     embeds: [{
-      title: '⚠️ 确认启用高耗额配置？',
+      title: confirm.isHighCost ? '⚠️ 确认启用高耗额配置？' : '🧩 确认编排配置',
       description: lines.join('\n').slice(0, 3900),
-      color: 0xe67e22,
+      color: confirm.isHighCost ? 0xe67e22 : 0x3498db,
     }],
     components: [row(
-      button(`relay:switch:confirm:${draft.draftId}:${Number(draft.seq || 1)}`, busy ? '⚠️ 确认预约高耗额' : '⚠️ 确认启用高耗额', 4),
+      button(
+        `relay:switch:confirm:${draft.draftId}:${Number(draft.seq || 1)}`,
+        confirm.isHighCost
+          ? (busy ? '⚠️ 确认预约高耗额' : '⚠️ 确认启用高耗额')
+          : (busy ? '✅ 确认预约编排配置' : '✅ 确认编排配置'),
+        confirm.isHighCost ? 4 : 1
+      ),
       button(`relay:switch:back:${draft.draftId}:${Number(draft.seq || 1)}`, '⬅️ 返回调整', 2),
       button(`relay:switch:cancel:${draft.draftId}`, '❌ 取消', 2),
     )],

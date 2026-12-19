@@ -19,6 +19,7 @@ import {
 import { RelayStateStore } from '../src/core/state.mjs';
 import {
   buildAgySwitchPresentation,
+  classifySwitchConfirmation,
   DEFAULT_AGY_CROSS_MODEL,
   DEFAULT_AGY_CROSS_PLANNER,
   inferAgyOrchestratorModelId,
@@ -983,7 +984,8 @@ test('AGY menus group exact variants, filter planners, and cancel without mutati
   let card = await invoke();
   const pick = async (action, value) => card = await invoke(control(card, action).custom_id, value);
   const models = control(card, 'mod').options;
-  assert.equal(models.filter(o => /Orchestrator.*高耗/.test(o.label)).length, 1);
+  assert.equal(models.filter(o => /Orchestrator/.test(o.label)).length, 1);
+  assert.equal(models.filter(o => /Orchestrator.*高耗/.test(o.label)).length, 0);
   assert.ok(models.some(o => o.value === 'standalone'));
   await pick('mod', 'claude-sonnet-5-5');
   await pick('eff', 'high');
@@ -1358,4 +1360,116 @@ test('cross-engine into AGY CLI defaults to Orchestrator Neon High (no --effort)
   let dedCard = await invokeWith(cfgDedicated, null, 'thr-ded');
   dedCard = await invokeWith(cfgDedicated, null, 'thr-ded', control(dedCard, 'eng').custom_id, ['agy-dedicated']);
   assert.match(dedCard.embeds[0].description, /・模型：GPT-6\.3-Astra（默认） → \*\*Claude Sonnet 5\.5 \(Medium\)\*\*/);
+});
+
+test('Orchestrator distinguishes neutral confirmation from known high-cost across planner levels and blocks stale confirmation reuse', async t => {
+  // 1. Unit classification matrix
+  for (const level of ['low', 'medium', 'high']) {
+    for (const model of ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator']) {
+      const planner = (model === 'gemini-pro-orchestrator-neon' ? 'gemini-4-neon-' : 'gemini-4-carbon-') + level;
+      const c = classifySwitchConfirmation({ model, orchestratorPlanner: planner });
+      assert.equal(c.requiresConfirm, true);
+      assert.equal(c.isHighCost, false);
+      assert.equal(c.level, 'confirm_orchestrator');
+      assert.match(c.reason, /确认编排配置/);
+      assert.doesNotMatch(c.reason, /显著更高|高耗|低耗/);
+      assert.equal(getHighCostWarning({ model, orchestratorPlanner: planner }), '');
+    }
+  }
+  const xh = classifySwitchConfirmation({ model: 'gemini-pro-orchestrator-neon', orchestratorPlanner: 'gemini-4-neon-xhigh' });
+  assert.equal(xh.requiresConfirm, true);
+  assert.equal(xh.isHighCost, true);
+  assert.match(xh.reason, /高强度推理.*xhigh/);
+
+  // Unknown / missing planner requires neutral confirmation without promising high or low cost
+  for (const unknownPlanner of ['', 'custom-planner']) {
+    const unk = classifySwitchConfirmation({ model: 'gemini-pro-orchestrator-neon', orchestratorPlanner: unknownPlanner });
+    assert.equal(unk.requiresConfirm, true);
+    assert.equal(unk.isHighCost, false);
+    assert.match(unk.reason, /确认编排配置/);
+    assert.doesNotMatch(unk.reason, /显著更高/);
+  }
+  assert.equal(classifySwitchConfirmation({ model: '__orchestrator__' }).isHighCost, false);
+  // Explicit high_cost_models policy still alerts even on low planner
+  const policyFlagged = classifySwitchConfirmation({
+    model: 'gemini-pro-orchestrator-neon',
+    orchestratorPlanner: 'gemini-4-neon-low',
+    agentCfg: { runtime_options: { high_cost_models: ['gemini-pro-orchestrator-neon'] } },
+  });
+  assert.equal(policyFlagged.isHighCost, true);
+  assert.match(policyFlagged.reason, /高耗额模型/);
+
+  // 2. End-to-end Discord toggle back & forth + forged apply + stale confirm rejection
+  const { store, invoke, initConfig, catalog } = switchFixture(t);
+  catalog.models.push({ id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (low)', efforts: [], defaultEffort: '', embeddedEffort: 'low', isDefault: false });
+  await store.upsertClone({ ...task, model: medium });
+  let card = await invoke();
+  const click = async (action, value) => card = await invoke(control(card, action).custom_id, value);
+
+  // Generic Orchestrator menu item has NO 高耗 tag
+  const modOpts = control(card, 'mod').options;
+  const orchOpt = modOpts.find(o => /Orchestrator/.test(o.label));
+  assert.ok(orchOpt);
+  assert.doesNotMatch(orchOpt.label, /高耗/);
+
+  await click('mod', '__orchestrator__');
+  // Planner effort menu marks ONLY xhigh as 高耗
+  const planeOpts = control(card, 'plane').options;
+  assert.equal(planeOpts.filter(o => /高耗/.test(o.label)).length, 1);
+  assert.match(planeOpts.find(o => /xhigh/.test(o.value)).label, /高耗/);
+  for (const lv of ['low', 'medium', 'high']) {
+    assert.doesNotMatch(planeOpts.find(o => o.value === lv).label, /高耗/);
+  }
+
+  // Default Neon medium/high/low -> neutral copy, no 显著更高/高耗额提醒
+  for (const lv of ['high', 'low', 'medium']) {
+    await click('plane', lv);
+    assert.match(card.embeds[0].description, /🧩 \*\*确认编排配置\*\*：/);
+    assert.doesNotMatch(card.embeds[0].description, /高耗额提醒|显著更高/);
+    assert.equal(control(card, 'step2').label, '下一步：确认编排配置');
+  }
+
+  // Back to low -> unconfirmed confirm returns neutral error; forged apply enters neutral Step 2 (cannot bypass)
+  await click('plane', 'low');
+  const unconfirmedNeutral = await invoke(control(card, 'step2').custom_id.replace(':step2:', ':confirm:'));
+  assert.equal(unconfirmedNeutral.flags, 64);
+  assert.match(unconfirmedNeutral.content, /确认编排配置.*二次确认/);
+  assert.doesNotMatch(unconfirmedNeutral.content, /高耗额/);
+
+  const neutralStep2FromApply = await invoke(control(card, 'step2').custom_id.replace(':step2:', ':apply:'));
+  assert.equal(neutralStep2FromApply.embeds[0].title, '🧩 确认编排配置');
+  assert.doesNotMatch(neutralStep2FromApply.embeds[0].description, /显著更高|高耗额/);
+  assert.equal(control(neutralStep2FromApply, 'confirm').label, '✅ 确认编排配置');
+  const staleConfirmLowId = control(neutralStep2FromApply, 'confirm').custom_id;
+
+  // Go back and switch to xhigh -> stale low confirm CANNOT be reused; xhigh restores high-cost warning
+  card = await invoke(control(neutralStep2FromApply, 'back').custom_id);
+  await click('plane', 'xhigh');
+  assert.match(card.embeds[0].description, /💸 \*\*高耗额提醒\*\*：.*显著更高/);
+  assert.equal(control(card, 'step2').label, '⚠️ 下一步：确认高耗额');
+  const staleReuseLow = await invoke(staleConfirmLowId);
+  assert.equal(staleReuseLow.flags, 64);
+  assert.match(staleReuseLow.content, /已更新|已过期/);
+
+  const unconfirmedHigh = await invoke(control(card, 'step2').custom_id.replace(':step2:', ':confirm:'));
+  assert.match(unconfirmedHigh.content, /高耗额二次确认/);
+
+  // Enter Step 2 on xhigh, capture confirm id, return and drop back to low -> stale xhigh confirm CANNOT be reused
+  const highStep2 = await invoke(control(card, 'step2').custom_id);
+  assert.equal(highStep2.embeds[0].title, '⚠️ 确认启用高耗额配置？');
+  const staleConfirmXhighId = control(highStep2, 'confirm').custom_id;
+  card = await invoke(control(highStep2, 'back').custom_id);
+  await click('plane', 'low');
+  const staleReuseHigh = await invoke(staleConfirmXhighId);
+  assert.equal(staleReuseHigh.flags, 64);
+  assert.match(staleReuseHigh.content, /已更新|已过期/);
+
+  // Fresh Step 2 -> Confirm on low persists Neon Low cleanly
+  const freshLowStep2 = await invoke(control(card, 'step2').custom_id);
+  assert.equal(freshLowStep2.embeds[0].title, '🧩 确认编排配置');
+  const appliedLow = await invoke(control(freshLowStep2, 'confirm').custom_id);
+  assert.match(appliedLow.embeds[0].title, /已更新任务配置/);
+  assert.equal(getClone(store, task.clone_id).model, neon);
+  assert.equal(getClone(store, task.clone_id).orchestrator_planner, 'gemini-4-neon-low');
+  assert.equal(initConfig.agents.worker.runtime, 'agy-cli');
 });

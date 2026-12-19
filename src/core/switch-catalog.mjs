@@ -442,22 +442,67 @@ export function checkSameEngineOverrideCompatibility(runtimeName, { model = '', 
   return { ok: true };
 }
 
-export function getHighCostWarning({ model = '', effort = '', agentCfg = null } = {}) {
-  const embedded = detectEmbeddedEffort(model);
-  const effectiveEffort = (embedded || String(effort || '').trim()).toLowerCase();
+export function classifySwitchConfirmation({
+  model = '',
+  effort = '',
+  orchestratorPlanner = '',
+  agentCfg = null,
+} = {}) {
+  const modelStr = String(model || '').trim();
+  const plannerStr = String(orchestratorPlanner || '').trim();
+  const orchestrated = isAgyOrchestratorModel(modelStr);
+  const isVirtualOrchestrator = modelStr === AGY_ORCHESTRATOR_VIRTUAL_ID;
   const extraHighModels = Array.isArray(agentCfg?.runtime_options?.high_cost_models)
     ? agentCfg.runtime_options.high_cost_models
     : [];
+  const effectiveEffort = (
+    orchestrated
+      ? (detectEmbeddedEffort(plannerStr) || String(effort || '').trim())
+      : (detectEmbeddedEffort(modelStr) || String(effort || '').trim())
+  ).toLowerCase();
+
   const reasons = [];
   if (HIGH_COST_EFFORTS.has(effectiveEffort)) {
     reasons.push(`高强度推理（${EFFORT_LABELS[effectiveEffort] || effectiveEffort}）`);
   }
-  if (/(?:^|[-_])(opus|orchestrator|ultra|max)(?:$|[-_])/i.test(String(model || ''))
-    || extraHighModels.some((pat) => matchesModelPattern(model, pat))) {
-    reasons.push(`高耗额模型（${model}）`);
+  const highCostNameRe = /(?:^|[-_])(opus|ultra|max)(?:$|[-_])/i;
+  if (!isVirtualOrchestrator) {
+    if ((!orchestrated && highCostNameRe.test(modelStr))
+      || (modelStr && extraHighModels.some((pat) => matchesModelPattern(modelStr, pat)))) {
+      reasons.push(`高耗额模型（${modelStr}）`);
+    }
+    if (orchestrated && plannerStr
+      && (highCostNameRe.test(plannerStr) || extraHighModels.some((pat) => matchesModelPattern(plannerStr, pat)))) {
+      reasons.push(`高耗额模型（${plannerStr}）`);
+    }
   }
-  if (!reasons.length) return '';
-  return `所选配置包含${reasons.join('、')}，额度消耗显著更高。`;
+  if (reasons.length > 0) {
+    return {
+      requiresConfirm: true,
+      isHighCost: true,
+      level: 'high_cost',
+      reason: `所选配置包含${reasons.join('、')}，额度消耗显著更高。`,
+    };
+  }
+  if (orchestrated) {
+    return {
+      requiresConfirm: true,
+      isHighCost: false,
+      level: 'confirm_orchestrator',
+      reason: '自动编排的 Executor 模型由系统自动路由且不单独回传，额度占用取决于实际路由与执行轮次；启用前请确认编排配置。',
+    };
+  }
+  return {
+    requiresConfirm: false,
+    isHighCost: false,
+    level: 'none',
+    reason: '',
+  };
+}
+
+export function getHighCostWarning({ model = '', effort = '', orchestratorPlanner = '', agentCfg = null } = {}) {
+  const res = classifySwitchConfirmation({ model, effort, orchestratorPlanner, agentCfg });
+  return res.isHighCost ? res.reason : '';
 }
 
 export const AGY_ORCHESTRATOR_VIRTUAL_ID = '__orchestrator__';

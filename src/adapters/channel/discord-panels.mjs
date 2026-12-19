@@ -134,9 +134,10 @@ export function paginateSelectOptions(items, page, pinned, selected) {
   return options.map(o => ({ ...o, default: o.value === selected }));
 }
 
-function menu(custom_id, placeholder, items, page, pinned, selected) {
+function menu(custom_id, placeholder, items, page, pinned, selected, disabled = false) {
   return row({ type: 3, custom_id, placeholder: short(placeholder),
-    options: paginateSelectOptions(items, page, pinned, selected) });
+    options: paginateSelectOptions(items, page, pinned, selected),
+    ...(disabled ? { disabled: true } : {}) });
 }
 
 const TASK_STATES = {
@@ -360,6 +361,14 @@ function formatEngineModelLines(agentLabel, modelLabel, effortLabel) {
 }
 
 function summarizeSwitchTarget(draft, catalog, cfg, labels) {
+  if (!draft.model && cfg?.agents?.[draft.engine]?.runtime === 'agy-cli') {
+    return {
+      engineText: labels(draft.engine),
+      modelText: '未选择（请先手选模型）',
+      effortText: '待选择模型',
+      entry: null,
+    };
+  }
   const entry = catalog?.models?.find(m => m.id === draft.model) || null;
   const modelText = entry?.label || draft.model || '默认模型';
   const effortText = draft.orchestratorPlanner ? EFFORT_LABELS[detectEmbeddedEffort(draft.orchestratorPlanner)]
@@ -439,6 +448,9 @@ export function switchDraftPanel({
 
   if (dirty && !compat?.ok) {
     lines.push('', `🚫 **兼容拦截**：${compat.reason}`);
+    if (engineChanged && !readiness?.ready) {
+      lines.push('', `⛔ **暂不可跨引擎切换**：${readiness?.reason || '缺少有效交接上下文，拒绝静默空白切换。'}`);
+    }
   } else if (dirty && !engineChanged) {
     lines.push('', '🔒 **同引擎原地续接**：仅更新此分身持久偏好（重启保留），沿用现有会话上下文，不清空、不触发摘要。');
   } else if (dirty && engineChanged) {
@@ -458,13 +470,14 @@ export function switchDraftPanel({
     lines.push('', `💸 **高耗额提醒**：${highCostWarning}（需下一步独立确认）`);
   }
 
+  const seq = Number(draft.seq || 1);
   const components = [];
   const engineItems = targets.map(id => option(
     `${labels(id)}${id === clone.runtime_agent ? '（当前）' : ''}`,
     id
   ));
   components.push(menu(
-    `relay:switch:eng:${draft.draftId}:${draft.engPage}`,
+    `relay:switch:eng:${draft.draftId}:${draft.engPage}:${seq}`,
     '选择执行引擎',
     engineItems,
     draft.engPage,
@@ -484,8 +497,8 @@ export function switchDraftPanel({
       return option(`${m.label || m.id}${suffix}`, m.id);
     });
     components.push(menu(
-      `relay:switch:mod:${draft.draftId}:${draft.modPage}`,
-      '选择模型',
+      `relay:switch:mod:${draft.draftId}:${draft.modPage}:${seq}`,
+      !draft.model && agy ? '请先选择目标模型（必选）' : '选择模型',
       modelItems,
       draft.modPage,
       null,
@@ -494,11 +507,12 @@ export function switchDraftPanel({
   }
 
   if (orchestrated && agy.planners.length) {
-    components.push(menu(`relay:switch:planm:${draft.draftId}`, 'Planner 主模型',
+    components.push(menu(`relay:switch:planm:${draft.draftId}:${seq}`, 'Planner 主模型',
       agy.planners.map(p => option(`${p.name}（Gemini ${p.name}）`, p.family)),
       1, null, planner ? tokenFor(planner.family) : ''));
   }
-  const efforts = orchestrated ? planner?.efforts || []
+  const efforts = (!draft.model && agy) ? []
+    : orchestrated ? planner?.efforts || []
     : group?.variants ? group.efforts
     : target.entry?.embeddedEffort ? [] : target.entry?.efforts || [];
   if (efforts.length > 0) {
@@ -509,7 +523,7 @@ export function switchDraftPanel({
       return option(`${EFFORT_LABELS[e] || e}${tags.length ? `·${tags.join('/')}` : ''}`, e);
     });
     components.push(menu(
-      `relay:switch:${orchestrated ? 'plane' : 'eff'}:${draft.draftId}`,
+      `relay:switch:${orchestrated ? 'plane' : 'eff'}:${draft.draftId}:${seq}`,
       orchestrated ? 'Planner 思考强度' : '选择思考强度',
       effortItems,
       1,
@@ -519,7 +533,6 @@ export function switchDraftPanel({
   }
 
   const blocked = !dirty || !compat?.ok || (engineChanged && !readiness?.ready);
-  const seq = Number(draft.seq || 1);
   const actions = [];
   if (highCostWarning) {
     actions.push(button(`relay:switch:step2:${draft.draftId}:${seq}`, '⚠️ 下一步：确认高耗额', 1, blocked));
@@ -586,8 +599,77 @@ export function switchHighCostConfirmPanel({
     }],
     components: [row(
       button(`relay:switch:confirm:${draft.draftId}:${Number(draft.seq || 1)}`, busy ? '⚠️ 确认预约高耗额' : '⚠️ 确认启用高耗额', 4),
-      button(`relay:switch:back:${draft.draftId}`, '⬅️ 返回调整', 2),
+      button(`relay:switch:back:${draft.draftId}:${Number(draft.seq || 1)}`, '⬅️ 返回调整', 2),
       button(`relay:switch:cancel:${draft.draftId}`, '❌ 取消', 2),
+    )],
+  };
+}
+
+export function switchEngineLoadingPanel({ cfg, channel, clone, targets, draft, targetEngine }) {
+  const seq = Number(draft.seq || 1);
+  const labels = resolveSwitchEngineLabels(cfg, [clone.runtime_agent, ...targets]);
+  const engineItems = targets.map(id => option(
+    `${labels(id)}${id === clone.runtime_agent ? '（当前）' : ''}`,
+    id
+  ));
+  return {
+    embeds: [{
+      title: '🎛️ 调整当前任务引擎与模型',
+      description: [
+        `<#${channel}>`,
+        '',
+        `⏳ 正在切换至 **${labels(targetEngine)}** 并加载模型目录…`,
+        '旧引擎的模型、思考强度与应用按钮已临时禁用，请稍候。',
+      ].join('\n'),
+      color: 0x3498db,
+    }],
+    components: [
+      menu(
+        `relay:switch:eng:${draft.draftId}:${draft.engPage || 1}:${seq}`,
+        '选择执行引擎',
+        engineItems,
+        draft.engPage || 1,
+        null,
+        tokenFor(targetEngine)
+      ),
+      menu(
+        `relay:switch:mod:${draft.draftId}:1:${seq}`,
+        '⏳ 正在加载新引擎模型目录…',
+        [option('⏳ 正在加载新引擎模型目录…', '__loading__')],
+        1,
+        null,
+        '',
+        true
+      ),
+      menu(
+        `relay:switch:eff:${draft.draftId}:${seq}`,
+        '⏳ 等待模型目录加载…',
+        [option('⏳ 等待模型目录加载…', '__loading__')],
+        1,
+        null,
+        '',
+        true
+      ),
+      row(
+        button(`relay:switch:apply:${draft.draftId}:${seq}`, '⏳ 正在加载…', 3, true),
+        button(`relay:switch:cancel:${draft.draftId}`, '❌ 取消', 2)
+      ),
+    ],
+  };
+}
+
+export function switchErrorRecoveryPanel({ channel, draftId, seq, message, canReturn = false }) {
+  const desc = [
+    `<#${channel}>`,
+    String(message || '未知错误').slice(0, 500),
+    ...(canReturn ? ['', '已保留原预览配置，可返回继续调整或重新打开。'] : []),
+  ].join('\n');
+  return {
+    embeds: [{ title: '⚠️ 切换操作失败', description: desc, color: 0xe74c3c }],
+    components: [row(
+      ...(canReturn ? [button(`relay:switch:back:${draftId}:${seq}`, '⬅️ 返回当前预览', 1)] : []),
+      button('relay:switch:reopen', '🔄 重新打开切换面板', 2),
+      ...(canReturn ? [button(`relay:switch:cancel:${draftId}`, '❌ 取消', 2)] : []),
     )],
   };
 }

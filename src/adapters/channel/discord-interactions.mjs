@@ -9,11 +9,15 @@ import { authorizeHumanSender } from '../../core/policy.mjs';
 import {
   AGY_ORCHESTRATOR_VIRTUAL_ID,
   buildAgySwitchPresentation,
+  DEFAULT_AGY_CROSS_MODEL,
+  DEFAULT_AGY_CROSS_PLANNER,
   isAgyOrchestratorModel,
   checkSameEngineOverrideCompatibility,
   getEngineCatalog,
   getHighCostWarning,
   listSwitchableAgents,
+  peekCachedEngineCatalog,
+  pickCrossEngineDefaultSelection,
   resolveEffectiveCloneSettings,
 } from '../../core/switch-catalog.mjs';
 
@@ -22,7 +26,8 @@ import { discordRest, trackedRest } from './discord-rest.mjs';
 
 import {
   digest, tokenFor, resolveToken, flowModel, flowPanel, taskPanel,
-  switchDesktopReadOnlyPanel, switchDraftPanel, switchHighCostConfirmPanel, switchAppliedPanel, switchRestoredPanel, switchReopenRow,
+  switchDesktopReadOnlyPanel, switchDraftPanel, switchEngineLoadingPanel, switchErrorRecoveryPanel,
+  switchHighCostConfirmPanel, switchAppliedPanel, switchRestoredPanel, switchReopenRow,
   statusPanel, buildQuotaEmbed, buildQuotaButtons,
 } from './discord-panels.mjs';
 export { buildStatusEmbed, buildQuotaEmbed } from './discord-panels.mjs';
@@ -366,8 +371,14 @@ function selectAgyOption(draft, catalog, opts, action, token) {
     const id = pick(models.map(m => m.id));
     if (id === AGY_ORCHESTRATOR_VIRTUAL_ID) {
       const prior = draft.orchestratorPlanner || draft.model;
-      const planner = current || planners.find(p => p.variants.some(v => v.id === prior)) || planners[0];
-      setPlanner(planner, planner.variants.find(v => v.id === prior) || planner.variants[0]);
+      const neonPlanner = planners.find(p => p.model === DEFAULT_AGY_CROSS_MODEL);
+      const neonHigh = neonPlanner?.variants?.find(v => v.id === DEFAULT_AGY_CROSS_PLANNER);
+      const matchedPrior = planners.find(p => p.variants.some(v => v.id === prior));
+      const planner = current || matchedPrior || neonPlanner || planners[0];
+      const variant = planner.variants.find(v => v.id === prior)
+        || (planner === neonPlanner ? neonHigh : null)
+        || planner.variants[0];
+      setPlanner(planner, variant);
     } else {
       const entry = models.find(m => m.id === id);
       draft.orchestratorPlanner = '';
@@ -380,12 +391,8 @@ function selectAgyOption(draft, catalog, opts, action, token) {
   }
 }
 
-async function prepareSwitchView({ cfg, store, clone, draft, getCatalogFn, channel }) {
+function buildSwitchViewFromCatalogs({ cfg, store, clone, draft, catalog, curCatalog, channel }) {
   const targets = listSwitchableAgents(cfg, clone, draft.userId, { isOwner: draft.isOwner });
-  const catalog = await getCatalogFn(draft.engine, cfg.agents[draft.engine], { config: cfg });
-  const curCatalog = draft.engine === clone.runtime_agent
-    ? catalog
-    : await getCatalogFn(clone.runtime_agent, cfg.agents[clone.runtime_agent], { config: cfg });
   const currentEffective = resolveEffectiveCloneSettings(clone, cfg.agents[clone.runtime_agent], curCatalog);
   const crossEngine = draft.engine !== clone.runtime_agent;
   const readiness = crossEngine ? inspectHandoffReadiness({ config: cfg, store, clone }) : { ready: true };
@@ -423,6 +430,69 @@ async function prepareSwitchView({ cfg, store, clone, draft, getCatalogFn, chann
       highCostWarning,
     }),
   };
+}
+
+async function prepareSwitchView({ cfg, store, clone, draft, getCatalogFn, channel }) {
+  const catalog = await getCatalogFn(draft.engine, cfg.agents[draft.engine], { config: cfg });
+  const curCatalog = draft.engine === clone.runtime_agent
+    ? catalog
+    : await getCatalogFn(clone.runtime_agent, cfg.agents[clone.runtime_agent], { config: cfg });
+  return buildSwitchViewFromCatalogs({ cfg, store, clone, draft, catalog, curCatalog, channel });
+}
+
+function applySwitchEditSelection({ action, values, cfg, clone, draft, targets, cat }) {
+  const nav = /^__opt(?:prev|next):(\d+)$/.exec(values[0]);
+  if (action === 'eng') {
+    if (nav) {
+      draft.engPage = Number(nav[1]);
+    } else {
+      const nextEngine = resolveToken(targets, values[0]);
+      if (nextEngine !== draft.engine) {
+        draft.engine = nextEngine;
+        draft.modPage = 1;
+        if (nextEngine === clone.runtime_agent) {
+          const eff = resolveEffectiveCloneSettings(clone, cfg.agents[nextEngine], cat);
+          draft.model = eff.model.value;
+          draft.orchestratorPlanner = eff.orchestratorPlanner;
+          draft.effort = eff.modelEntry?.embeddedEffort ? '' : eff.effort.value;
+        } else {
+          const picked = pickCrossEngineDefaultSelection(cfg.agents[nextEngine], cat);
+          draft.model = picked.model;
+          draft.orchestratorPlanner = picked.orchestratorPlanner;
+          draft.effort = picked.effort;
+        }
+      }
+    }
+    return;
+  }
+  if (cfg.agents[draft.engine]?.runtime === 'agy-cli') {
+    if (nav && action === 'mod') draft.modPage = Number(nav[1]);
+    else selectAgyOption(draft, cat, cfg.agents[draft.engine]?.runtime_options, action, values[0]);
+    return;
+  }
+  if (action === 'mod') {
+    if (nav) {
+      draft.modPage = Number(nav[1]);
+    } else {
+      const nextModel = resolveToken(cat.models.map(m => m.id), values[0]);
+      draft.model = nextModel;
+      const entry = cat.models.find(m => m.id === nextModel);
+      if (entry?.embeddedEffort) {
+        draft.effort = '';
+      } else if (entry?.efforts?.length > 0) {
+        if (!entry.efforts.includes(draft.effort)) {
+          draft.effort = entry.defaultEffort || entry.efforts[0] || '';
+        }
+      } else {
+        draft.effort = '';
+      }
+    }
+    return;
+  }
+  requireValid(action === 'eff');
+  const entry = cat.models.find(m => m.id === draft.model);
+  const allowedEff = entry && !entry.embeddedEffort ? (entry.efforts || []) : [];
+  draft.effort = resolveToken(allowedEff, values[0]);
 }
 
 export async function syncGuildCommands({
@@ -733,9 +803,12 @@ export async function handleDiscordInteraction({
 
     let parsedAction = '';
     let draft = null;
+    let prevDraft = null;
     let opSeq = 0;
     let holdsApplyLock = false;
+    let immediateLoadingPanel = null;
     const isFreshOpen = !id || id === 'relay:switch:reopen';
+    const isMenuEdit = act => ['eng', 'mod', 'eff', 'planm', 'plane'].includes(act);
     const currentConfigVersion = computeSwitchConfigVersion(liveCfg, clone, userId, owner);
     const targets = listSwitchableAgents(liveCfg, clone, userId, { isOwner: owner });
 
@@ -767,11 +840,21 @@ export async function handleDiscordInteraction({
       latestSwitchOpSeq.set(draftId, 1);
       saveSwitchDraft({ store, switchDrafts, draft, now });
     } else {
-      const m = /^relay:switch:(eng|mod|eff|planm|plane|apply|step2|confirm|back|restore|unqueue|cancel):([a-f0-9]{12})(?::([1-9]\d*))?$/.exec(id);
+      const m = /^relay:switch:(eng|mod|eff|planm|plane|apply|step2|confirm|back|restore|unqueue|cancel):([a-f0-9]{12})(?::([1-9]\d*))?(?::([1-9]\d*))?$/.exec(id);
       if (!m) return problemWithReopen(expired);
       parsedAction = m[1];
       const draftId = m[2];
-      const buttonSeq = m[3] ? Number(m[3]) : 0;
+      const staleNotice = '⚠️ 预览状态已更新，当前控件已过期，请以最新卡片为准或点击下方按钮重新打开。';
+      let controlSeq = 0;
+      if (parsedAction === 'eng' || parsedAction === 'mod') {
+        if (!m[3] || !m[4]) return problemWithReopen(staleNotice);
+        controlSeq = Number(m[4]);
+      } else if (['eff', 'planm', 'plane', 'apply', 'step2', 'confirm', 'back'].includes(parsedAction)) {
+        if (!m[3] || m[4]) return problemWithReopen(staleNotice);
+        controlSeq = Number(m[3]);
+      } else if (m[3] || m[4]) {
+        return problemWithReopen(staleNotice);
+      }
       const now = Date.now();
       draft = loadSwitchDraft({ store, switchDrafts, draftId });
 
@@ -825,16 +908,95 @@ export async function handleDiscordInteraction({
         return problemWithReopen('⚠️ 目标引擎已失效或无权限，请点击下方按钮重新打开安全预览。');
       }
       const draftSeq = Number(draft.seq || 1);
-      if (['apply', 'step2', 'confirm'].includes(parsedAction) && buttonSeq !== draftSeq) {
-        return problemWithReopen('⚠️ 预览状态已更新，当前按钮已过期，请以最新卡片为准或点击下方按钮重新打开。');
+      if (controlSeq && controlSeq !== draftSeq) {
+        return problemWithReopen(staleNotice);
       }
       if (parsedAction === 'confirm' && Number(draft.confirmedStep2Seq || 0) !== draftSeq) {
         return problemWithReopen('⚠️ 尚未完成当前配置的高耗额二次确认，请重新执行确认或重开面板。');
       }
-      if (['eng', 'mod', 'eff', 'planm', 'plane', 'back'].includes(parsedAction)) {
+      const isDraftEdit = ['eng', 'mod', 'eff', 'planm', 'plane', 'back'].includes(parsedAction);
+      let nextEnginePrecheck = draft.engine;
+      let isNavPrecheck = false;
+      if (isMenuEdit(parsedAction)) {
+        const values = interaction.data?.values;
+        if (!Array.isArray(values) || values.length !== 1) return problemWithReopen(expired);
+        isNavPrecheck = /^__opt(?:prev|next):(\d+)$/.test(values[0]);
+        if (parsedAction === 'eng' && !isNavPrecheck) {
+          try {
+            nextEnginePrecheck = resolveToken(targets, values[0]);
+          } catch {
+            return problemWithReopen(expired);
+          }
+        }
+      }
+      if (isDraftEdit) {
+        prevDraft = { ...draft };
         opSeq = Math.max(draftSeq, Number(latestSwitchOpSeq.get(draftId) || 0)) + 1;
         latestSwitchOpSeq.set(draftId, opSeq);
         draft = { ...draft, seq: opSeq, confirmedStep2Seq: 0, isOwner: owner, updatedAt: now };
+
+        if (getCatalogFn === getEngineCatalog) {
+          const cachedTargetCat = peekCachedEngineCatalog(nextEnginePrecheck, liveCfg.agents[nextEnginePrecheck], { config: liveCfg });
+          const cachedCurCat = nextEnginePrecheck === clone.runtime_agent
+            ? cachedTargetCat
+            : peekCachedEngineCatalog(clone.runtime_agent, liveCfg.agents[clone.runtime_agent], { config: liveCfg });
+          if (cachedTargetCat && cachedCurCat) {
+            try {
+              if (parsedAction !== 'back') {
+                applySwitchEditSelection({
+                  action: parsedAction,
+                  values: interaction.data.values,
+                  cfg: liveCfg,
+                  clone,
+                  draft,
+                  targets,
+                  cat: cachedTargetCat,
+                });
+              }
+              const view = buildSwitchViewFromCatalogs({
+                cfg: liveCfg,
+                store,
+                clone,
+                draft,
+                catalog: cachedTargetCat,
+                curCatalog: cachedCurCat,
+                channel: channelId,
+              });
+              if (latestSwitchOpSeq.get(draftId) !== opSeq) return result;
+              const saved = saveSwitchDraft({ store, switchDrafts, draft, minSeq: opSeq, now });
+              if (!saved || latestSwitchOpSeq.get(draftId) !== opSeq) return result;
+              await respondCallback({
+                type: INTERACTION_CALLBACK_UPDATE_MESSAGE,
+                data: { ...view.panel, allowed_mentions: { parse: [] } },
+              });
+              store?.recordMetric?.('slash_ok', 1);
+              return result;
+            } catch {
+              // Restore op sequence guard cleanly on malformed cached interaction and reject
+              saveSwitchDraft({ store, switchDrafts, draft: { ...prevDraft, seq: opSeq, isOwner: owner, updatedAt: now }, minSeq: opSeq, now });
+              return problemWithReopen(expired);
+            }
+          }
+        }
+
+        // Persist bumped seq while retaining last known valid engine/model on disk until async catalog resolves
+        saveSwitchDraft({
+          store,
+          switchDrafts,
+          draft: { ...prevDraft, seq: opSeq, confirmedStep2Seq: 0, isOwner: owner, updatedAt: now },
+          minSeq: opSeq,
+          now,
+        });
+        if (parsedAction === 'eng' && !isNavPrecheck && nextEnginePrecheck !== prevDraft.engine) {
+          immediateLoadingPanel = switchEngineLoadingPanel({
+            cfg: liveCfg,
+            channel: channelId,
+            clone,
+            targets,
+            draft,
+            targetEngine: nextEnginePrecheck,
+          });
+        }
       } else {
         opSeq = draftSeq;
         draft = { ...draft, isOwner: owner };
@@ -846,8 +1008,11 @@ export async function handleDiscordInteraction({
       }
     }
 
-    await respondCallback(component ? { type: INTERACTION_CALLBACK_DEFERRED_UPDATE_MESSAGE }
-      : { type: INTERACTION_CALLBACK_DEFERRED_CHANNEL_MESSAGE, data: { flags: EPHEMERAL_FLAG } });
+    await respondCallback(immediateLoadingPanel
+      ? { type: INTERACTION_CALLBACK_UPDATE_MESSAGE, data: { ...immediateLoadingPanel, allowed_mentions: { parse: [] } } }
+      : component
+        ? { type: INTERACTION_CALLBACK_DEFERRED_UPDATE_MESSAGE }
+        : { type: INTERACTION_CALLBACK_DEFERRED_CHANNEL_MESSAGE, data: { flags: EPHEMERAL_FLAG } });
 
     const appId = String(interaction.application_id || '');
     const patchOriginal = async (payload) => {
@@ -903,61 +1068,22 @@ export async function handleDiscordInteraction({
         const values = interaction.data?.values;
         if (!Array.isArray(values) || values.length !== 1) throw new Error('invalid switch selection');
         const nav = /^__opt(?:prev|next):(\d+)$/.exec(values[0]);
-        if (parsedAction === 'eng') {
-          if (nav) {
-            draft.engPage = Number(nav[1]);
-          } else {
-            const nextEngine = resolveToken(targets, values[0]);
-            if (nextEngine !== draft.engine) {
-              draft.engine = nextEngine;
-              draft.modPage = 1;
-              const nextCat = await getCatalogFn(nextEngine, liveCfg.agents[nextEngine], { config: liveCfg });
-              if (nextEngine === liveClone.runtime_agent) {
-                const eff = resolveEffectiveCloneSettings(liveClone, liveCfg.agents[nextEngine], nextCat);
-                draft.model = eff.model.value;
-                draft.orchestratorPlanner = eff.orchestratorPlanner;
-                draft.effort = eff.modelEntry?.embeddedEffort ? '' : eff.effort.value;
-              } else {
-                const m = nextCat.models.find(x => x.id === nextCat.defaultModel) || nextCat.models[0];
-                draft.model = m?.id || '';
-                draft.orchestratorPlanner = isAgyOrchestratorModel(draft.model)
-                  ? liveCfg.agents[nextEngine].runtime_options?.orchestrator_planner || '' : '';
-                const cfgEff = String(liveCfg.agents[nextEngine]?.runtime_options?.reasoning_effort || '').trim().toLowerCase();
-                draft.effort = m?.embeddedEffort || isAgyOrchestratorModel(draft.model) ? '' : (cfgEff && m?.efforts?.includes(cfgEff) ? cfgEff : (m?.defaultEffort || ''));
-              }
-            }
-          }
-        } else if (liveCfg.agents[draft.engine].runtime === 'agy-cli') {
-          if (nav && parsedAction === 'mod') draft.modPage = Number(nav[1]);
-          else {
-            const cat = await getCatalogFn(draft.engine, liveCfg.agents[draft.engine], { config: liveCfg });
-            selectAgyOption(draft, cat, liveCfg.agents[draft.engine].runtime_options, parsedAction, values[0]);
-          }
-        } else if (parsedAction === 'mod') {
-          if (nav) {
-            draft.modPage = Number(nav[1]);
-          } else {
-            const cat = await getCatalogFn(draft.engine, liveCfg.agents[draft.engine], { config: liveCfg });
-            const nextModel = resolveToken(cat.models.map(m => m.id), values[0]);
-            draft.model = nextModel;
-            const entry = cat.models.find(m => m.id === nextModel);
-            if (entry?.embeddedEffort) {
-              draft.effort = '';
-            } else if (entry?.efforts?.length > 0) {
-              if (!entry.efforts.includes(draft.effort)) {
-                draft.effort = entry.defaultEffort || entry.efforts[0] || '';
-              }
-            } else {
-              draft.effort = '';
-            }
-          }
+        let cat;
+        if (parsedAction === 'eng' && !nav) {
+          const nextEngine = resolveToken(targets, values[0]);
+          cat = await getCatalogFn(nextEngine, liveCfg.agents[nextEngine], { config: liveCfg });
         } else {
-          const cat = await getCatalogFn(draft.engine, liveCfg.agents[draft.engine], { config: liveCfg });
-          requireValid(parsedAction === 'eff');
-          const entry = cat.models.find(m => m.id === draft.model);
-          const allowedEff = entry && !entry.embeddedEffort ? (entry.efforts || []) : [];
-          draft.effort = resolveToken(allowedEff, values[0]);
+          cat = await getCatalogFn(draft.engine, liveCfg.agents[draft.engine], { config: liveCfg });
         }
+        applySwitchEditSelection({
+          action: parsedAction,
+          values,
+          cfg: liveCfg,
+          clone: liveClone,
+          draft,
+          targets,
+          cat,
+        });
         if (latestSwitchOpSeq.get(draft.draftId) !== opSeq) return result;
         const view = await prepareSwitchView({ cfg: liveCfg, store, clone: liveClone, draft, getCatalogFn, channel: channelId });
         if (latestSwitchOpSeq.get(draft.draftId) !== opSeq) return result;
@@ -1106,10 +1232,28 @@ export async function handleDiscordInteraction({
       store?.recordMetric?.('slash_ok', 1);
       return result;
     } catch (err) {
-      await patchOriginal({
-        embeds: [{ title: '⚠️ 切换操作失败', description: String(err?.message || err).slice(0, 500), color: 0xe74c3c }],
-        components: [],
-      }).catch(() => {});
+      if (prevDraft && draft?.draftId) {
+        if (latestSwitchOpSeq.get(draft.draftId) !== opSeq) {
+          return { handled: true, type: component ? 'component' : 'command', name: 'switch', superseded: true };
+        }
+        const recovered = { ...prevDraft, seq: opSeq, confirmedStep2Seq: 0, isOwner: owner, updatedAt: Date.now() };
+        saveSwitchDraft({ store, switchDrafts, draft: recovered, minSeq: opSeq });
+        await patchOriginal(switchErrorRecoveryPanel({
+          channel: channelId,
+          draftId: draft.draftId,
+          seq: opSeq,
+          message: err?.message || err,
+          canReturn: true,
+        })).catch(() => {});
+      } else {
+        await patchOriginal(switchErrorRecoveryPanel({
+          channel: channelId,
+          draftId: draft?.draftId || '',
+          seq: opSeq,
+          message: err?.message || err,
+          canReturn: false,
+        })).catch(() => {});
+      }
       store?.recordMetric?.('slash_err', 1);
       return { handled: true, type: component ? 'component' : 'command', name: 'switch', error: err?.message || String(err) };
     } finally {

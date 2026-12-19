@@ -19,6 +19,8 @@ import {
 import { RelayStateStore } from '../src/core/state.mjs';
 import {
   buildAgySwitchPresentation,
+  DEFAULT_AGY_CROSS_MODEL,
+  DEFAULT_AGY_CROSS_PLANNER,
   inferAgyOrchestratorModelId,
   resolveAgyPlannerFamily,
   checkSameEngineOverrideCompatibility,
@@ -767,9 +769,11 @@ test('switch draft recovers across daemon reload, renews sliding 15m TTL, invali
   assert.match(cfgInvalid.body.content, /配置已在重载后变更/);
   assert.equal(cfgInvalid.body.components[0].components[0].custom_id, 'relay:switch:reopen');
 
-  // 6. Fast consecutive clicks with slow older catalog vs fast newer catalog: older response must NOT overwrite newer preview or disk
+  // 6. Slow engine switch immediately disables stale controls with loading panel, rejects stale clicks, and fast click on latest card supersedes cleanly
   const pRace = await runOnProcess({ store: storeC, switchDrafts: new Map(), cfg: cfg1, name: 'switch' });
   const engRace = pRace.body.components[0].components[0].custom_id;
+  const oldModRace = pRace.body.components[1].components[0].custom_id;
+  const oldApplyRace = pRace.body.components.flatMap(r => r.components).find(b => b.custom_id?.startsWith('relay:switch:apply:')).custom_id;
   const raceDraftId = /relay:switch:eng:([a-f0-9]{12}):/.exec(engRace)[1];
   const draftsRace = new Map();
   const slowClick = runOnProcess({
@@ -777,11 +781,25 @@ test('switch draft recovers across daemon reload, renews sliding 15m TTL, invali
     delays: { 'agy-claude': 120 },
   });
   await new Promise(r => setTimeout(r, 15));
+  // Stale seq=1 model/engine/apply controls are immediately rejected while new engine loads
+  const staleModClick = await runOnProcess({ store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: oldModRace, values: ['gpt-6.4-sol'] });
+  assert.equal(staleModClick.body.flags, 64);
+  assert.match(staleModClick.body.content, /已更新|已过期/);
+  const staleApplyClick = await runOnProcess({ store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: oldApplyRace });
+  assert.equal(staleApplyClick.body.flags, 64);
+  assert.match(staleApplyClick.body.content, /已更新|已过期/);
+  // Fast click arrives via loading card's seq=2 engine menu
   const fastClick = runOnProcess({
-    store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: engRace, values: ['grok-worker'],
+    store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: `relay:switch:eng:${raceDraftId}:1:2`, values: ['grok-worker'],
     delays: { 'grok-worker': 5 },
   });
   const [slowOut, fastOut] = await Promise.all([slowClick, fastClick]);
+  const loadingAck = slowOut.calls[0]?.body;
+  assert.equal(loadingAck.type, 7);
+  assert.equal(loadingAck.data.components[0].components[0].disabled, undefined);
+  assert.equal(loadingAck.data.components[1].components[0].disabled, true);
+  assert.equal(loadingAck.data.components[2].components[0].disabled, true);
+  assert.equal(loadingAck.data.components[3].components[0].disabled, true);
   assert.equal(slowOut.patch, null, 'superseded slow click must skip PATCH @original');
   assert.ok(fastOut.patch, 'latest fast click updates card cleanly');
   assert.match(fastOut.body.embeds[0].description, /Grok Build/);
@@ -1070,7 +1088,7 @@ test('planner families require both allowed entries, and pagination stays inside
   const second = await invoke(control(next, 'mod').custom_id, '__optnext:2');
   assert.equal(second.components.length, 5);
   assert.ok(control(second, 'mod').options.length <= 25);
-  assert.match(control(second, 'mod').custom_id, /:2$/);
+  assert.match(control(second, 'mod').custom_id, /:2:\d+$/);
   assert.equal(control(second, 'plane').options.find(o => o.default).value, 'medium');
 });
 
@@ -1091,4 +1109,253 @@ test('immediate planner confirmation persists only on the selected clone and cle
   await click('apply');
   assert.equal(getClone(store, task.clone_id).model, medium);
   assert.equal(getClone(store, task.clone_id).orchestrator_planner, '');
+});
+
+test('switch engine lock: cache-hit instant type-7 update, failure recovery with back button, and superseded failure isolation', async t => {
+  clearSwitchCatalogCache();
+  t.after(() => clearSwitchCatalogCache());
+  const binDir = makeFakeBinDir(t);
+  const codexBin = makeExecutable(binDir, 'codex', `#!/usr/bin/env node
+const rl = require('node:readline').createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.id === 1) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }) + '\\n');
+  if (m.id === 2) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 2, result: { data: [
+    { id: 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+  ] } }) + '\\n');
+});
+`);
+  const grokBin = makeExecutable(binDir, 'grok', `#!/usr/bin/env node
+if (process.argv[2] === 'models') process.stdout.write('Default model: grok-4.7\\n* grok-4.7 (default)\\n');
+`);
+  const { store } = makeTempStore(t, 'relay-switch-cache-');
+  const cfg = {
+    users: { owner1: { role: 'owner', allowed_agents: ['*'] } },
+    channels: { discord: { bindings: [{ agent: 'main-lead', channel_id: 'ch-1', bot_token_ref: 'tok-1' }] } },
+    agents: {
+      'main-lead': { runtime: 'wait-queue', trust_domain: 'work' },
+      'codex-astra': { runtime: 'codex-exec', trust_domain: 'work', runtime_options: { command: codexBin, model: 'gpt-6.3-astra', reasoning_effort: 'medium' } },
+      'grok-worker': { runtime: 'grok-cli', trust_domain: 'work', runtime_options: { command: grokBin, model: 'grok-4.7' } },
+    },
+  };
+  await store.upsertClone({ clone_id: 'main-lead/cache-1', owner: 'main-lead', runtime_agent: 'codex-astra', thread_id: 'thr-cache', channel_id: 'thr-cache', trust_domain: 'work', status: 'waiting' });
+
+  // Warm catalog cache for both engines cleanly
+  await getEngineCatalog('codex-astra', cfg.agents['codex-astra'], { config: cfg });
+  await getEngineCatalog('grok-worker', cfg.agents['grok-worker'], { config: cfg });
+
+  const drafts = new Map();
+  const fireReal = async (actionOrCmd, value) => {
+    const calls = [];
+    const comp = actionOrCmd !== 'switch';
+    await handleDiscordInteraction({
+      initConfig: cfg, store, botBindings: [{ agent: 'main-lead' }], switchDrafts: drafts,
+      interaction: {
+        id: 'ix-' + Math.random().toString(36).slice(2, 7),
+        application_id: 'app1', token: 'tok1', user: { id: 'owner1' }, channel_id: 'thr-cache',
+        type: comp ? 3 : 2, data: comp ? { custom_id: actionOrCmd, values: value ? [value] : undefined } : { name: 'switch' },
+      },
+      rest: async (method, route, _t, body) => { calls.push({ method, route, body }); return { ok: true }; },
+    });
+    const patch = calls.findLast(c => c.method === 'PATCH');
+    return { calls, ack: calls[0]?.body, body: patch ? patch.body : calls[0]?.body?.data };
+  };
+
+  const openRes = await fireReal('switch');
+  const engId = openRes.body.components[0].components[0].custom_id;
+  // Cache-hit engine switch responds in 1 round-trip with type 7 and full panel (0 PATCH calls)
+  const hitRes = await fireReal(engId, 'grok-worker');
+  assert.equal(hitRes.calls.length, 1);
+  assert.equal(hitRes.ack.type, 7);
+  assert.match(hitRes.body.embeds[0].description, /Codex → \*\*Grok Build\*\*/);
+  assert.match(hitRes.body.components[0].components[0].custom_id, /:2$/);
+
+  // Failure recovery & superseded error isolation with custom catalog fn
+  const runFailingSwitch = async (mode, overrides = {}) => {
+    const calls = [];
+    const comp = overrides.name !== 'switch';
+    await handleDiscordInteraction({
+      initConfig: cfg, store, botBindings: [{ agent: 'main-lead' }], switchDrafts: drafts,
+      getCatalogFn: async (agentId) => {
+        if (mode === 'fail-grok' && agentId === 'grok-worker') throw new Error('probe timeout');
+        if (mode === 'slow-fail-grok' && agentId === 'grok-worker') {
+          await new Promise(r => setTimeout(r, 80));
+          throw new Error('slow probe boom');
+        }
+        if (mode === 'slow-fail-grok' && agentId === 'codex-astra') {
+          await new Promise(r => setTimeout(r, 10));
+        }
+        return agentId === 'codex-astra'
+          ? { agentId, runtime: 'codex-exec', defaultModel: 'gpt-6.3-astra', models: [{ id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: ['medium'], defaultEffort: 'medium', embeddedEffort: '', isDefault: true }] }
+          : { agentId, runtime: 'grok-cli', defaultModel: 'grok-4.7', models: [{ id: 'grok-4.7', label: 'grok-4.7', efforts: [], embeddedEffort: '', isDefault: true }] };
+      },
+      interaction: {
+        id: 'ix-' + Math.random().toString(36).slice(2, 7),
+        application_id: 'app1', token: 'tok1', user: { id: 'owner1' }, channel_id: 'thr-cache',
+        type: comp ? 3 : 2, data: comp ? { custom_id: overrides.name, values: overrides.values } : { name: 'switch' },
+      },
+      rest: async (method, route, _t, body) => { calls.push({ method, route, body }); return { ok: true }; },
+    });
+    const patch = calls.findLast(c => c.method === 'PATCH');
+    return { calls, patch: patch?.body || null, body: patch ? patch.body : calls[0]?.body?.data };
+  };
+
+  const openFail = await runFailingSwitch('ok', { name: 'switch' });
+  const failEng = openFail.body.components[0].components[0].custom_id;
+  const failed = await runFailingSwitch('fail-grok', { name: failEng, values: ['grok-worker'] });
+  assert.match(failed.body.embeds[0].title, /切换操作失败/);
+  const backBtn = failed.body.components[0].components.find(b => b.custom_id.startsWith('relay:switch:back:'));
+  assert.ok(backBtn);
+  const recovered = await runFailingSwitch('ok', { name: backBtn.custom_id });
+  assert.match(recovered.body.embeds[0].description, /当前配置.*Codex/s);
+
+  // Slow failing engine switch superseded by fast healthy selection must not overwrite with error
+  const openSup = await runFailingSwitch('ok', { name: 'switch' });
+  const supEng1 = openSup.body.components[0].components[0].custom_id;
+  const supDraftId = /relay:switch:eng:([a-f0-9]{12}):/.exec(supEng1)[1];
+  const pSlowFail = runFailingSwitch('slow-fail-grok', { name: supEng1, values: ['grok-worker'] });
+  await new Promise(r => setTimeout(r, 15));
+  const pFastOk = runFailingSwitch('ok', { name: `relay:switch:eng:${supDraftId}:1:2`, values: ['codex-astra'] });
+  const [outSlowFail, outFastOk] = await Promise.all([pSlowFail, pFastOk]);
+  assert.equal(outSlowFail.patch, null);
+  assert.match(outFastOk.body.embeds[0].description, /Codex/);
+});
+
+test('cross-engine into AGY CLI defaults to Orchestrator Neon High (no --effort) and rejects Opus fallback when unavailable', async t => {
+  const { store } = makeTempStore(t, 'relay-agy-cross-default-');
+  const fullAgyCatalog = {
+    agentId: 'agy-claude', runtime: 'agy-cli', source: 'cli:agy models', defaultModel: 'claude-sonnet-5-5-medium',
+    models: parseAgyModelsOutput([
+      'gemini-4-neon-high\tGemini Neon (High)',
+      'gemini-4-neon-xhigh\tGemini Neon (XHigh)',
+      'gemini-4-neon-medium\tGemini Neon (Medium)',
+      'gemini-4-neon-low\tGemini Neon (Low)',
+      'gemini-pro-orchestrator-neon\tOrchestrator (Neon)',
+      'gemini-pro-orchestrator\tOrchestrator (Carbon)',
+      'gemini-4-carbon-medium\tGemini Carbon (Medium)',
+      'claude-opus-5-5-high\tClaude Opus 5.5 (High)',
+      'claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)',
+    ].join('\n')),
+  };
+  fullAgyCatalog.defaultModel = 'claude-sonnet-5-5-medium';
+  const makeCfg = (agyOpts = { model: 'claude-sonnet-5-5-medium' }, extraAgents = {}) => ({
+    users: { owner1: { role: 'owner', allowed_agents: ['*'] } },
+    channels: { discord: { bindings: [{ agent: 'main-lead', channel_id: 'ch-1', bot_token_ref: 'tok-1' }] } },
+    agents: {
+      'main-lead': { runtime: 'wait-queue', trust_domain: 'work' },
+      'codex-astra': { runtime: 'codex-exec', trust_domain: 'work', runtime_options: { model: 'gpt-6.3-astra', reasoning_effort: 'medium' } },
+      'agy-claude': { runtime: 'agy-cli', trust_domain: 'work', runtime_options: agyOpts },
+      ...extraAgents,
+    },
+  });
+  await store.upsertClone({ clone_id: 'main-lead/t1', owner: 'main-lead', runtime_agent: 'codex-astra', thread_id: 'thr-1', channel_id: 'thr-1', trust_domain: 'work', status: 'waiting' });
+  await store.upsertClone({ clone_id: 'main-lead/existing-agy', owner: 'main-lead', runtime_agent: 'agy-claude', model: 'claude-sonnet-5-5-medium', thread_id: 'thr-agy', channel_id: 'thr-agy', trust_domain: 'work', status: 'waiting' });
+  await store.writeListenerState('codex-astra', { thread_sessions: { 'thr-1': { session_id: 'sess-c' } } });
+
+  const invokeWith = async (cfg, catalogOverride, channel_id, name = 'switch', values) => {
+    const calls = [];
+    const comp = name !== 'switch';
+    await handleDiscordInteraction({
+      initConfig: cfg, store, botBindings: [{ agent: 'main-lead' }], switchDrafts: new Map(),
+      getCatalogFn: async (agentId) => {
+        if (agentId === 'codex-astra') {
+          return { agentId, runtime: 'codex-exec', defaultModel: 'gpt-6.3-astra', models: [{ id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: ['medium'], defaultEffort: 'medium', embeddedEffort: '', isDefault: true }] };
+        }
+        if (typeof catalogOverride === 'function') return catalogOverride(agentId);
+        return catalogOverride || fullAgyCatalog;
+      },
+      buildHandoffFn: async ({ store: s, clone }) => {
+        fs.mkdirSync(s.managedHandoffsDir(), { recursive: true });
+        const hp = path.join(s.managedHandoffsDir(), 'handoff-agy.md');
+        fs.writeFileSync(hp, '<!-- AGENT_RELAY_HANDOFF ' + JSON.stringify({ clone_id: clone.clone_id, thread_id: clone.thread_id, trust_domain: 'work' }) + ' -->\n交接摘要：测试。\n');
+        return { ok: true, handoffPath: hp, managed: true, mode: 'session_summary', bytes: 64 };
+      },
+      interaction: {
+        id: 'ix-' + Math.random().toString(36).slice(2, 7),
+        application_id: 'app1', token: 'tok1', user: { id: 'owner1' }, channel_id,
+        type: comp ? 3 : 2, data: comp ? { custom_id: name, values } : { name: 'switch' },
+      },
+      rest: async (method, route, _t, body) => { calls.push({ method, route, body }); return { ok: true }; },
+    });
+    const patch = calls.findLast(c => c.method === 'PATCH');
+    return patch ? patch.body : calls[0]?.body?.data;
+  };
+
+  // 1. Codex -> generic AGY CLI defaults to Orchestrator Neon + Planner Neon High (even though pool model is claude-sonnet-5-5-medium)
+  const cfgDefault = makeCfg({ model: 'claude-sonnet-5-5-medium' });
+  let card = await invokeWith(cfgDefault, null, 'thr-1');
+  card = await invokeWith(cfgDefault, null, 'thr-1', control(card, 'eng').custom_id, ['agy-claude']);
+  assert.match(card.embeds[0].description, /Codex → \*\*AGY CLI\*\*/);
+  assert.match(card.embeds[0].description, /编排模式：Orchestrator.*Planner 主模型：Neon（高（high） · gemini-4-neon-high）.*Executor 执行模型：自动/s);
+  assert.equal(control(card, 'mod').options.find(o => o.default)?.value, '__orchestrator__');
+  assert.equal(control(card, 'planm').options.find(o => o.default)?.value, 'neon');
+  assert.equal(control(card, 'plane').options.find(o => o.default)?.value, 'high');
+  assert.equal(getClone(store, 'main-lead/t1').runtime_agent, 'codex-astra');
+  assert.ok(control(card, 'step2'), 'orchestrator selection must require step2 high-cost confirmation');
+
+  // Complete step2 -> confirm and verify persisted state, reopen card, and exact built agy CLI args (no --effort)
+  card = await invokeWith(cfgDefault, null, 'thr-1', control(card, 'step2').custom_id);
+  const applied = await invokeWith(cfgDefault, null, 'thr-1', control(card, 'confirm').custom_id);
+  assert.match(applied.embeds[0].title, /已更新任务配置/);
+  const updated = getClone(store, 'main-lead/t1');
+  assert.equal(updated.runtime_agent, 'agy-claude');
+  assert.equal(updated.model, DEFAULT_AGY_CROSS_MODEL);
+  assert.equal(updated.orchestrator_planner, DEFAULT_AGY_CROSS_PLANNER);
+  assert.equal(updated.reasoning_effort, '');
+
+  const reopened = await invokeWith(cfgDefault, null, 'thr-1');
+  assert.match(reopened.embeds[0].description, /・引擎：AGY CLI.*・模型：Orchestrator \(Neon\).*・Planner：gemini-4-neon-high/s);
+  const built = await new AgyCliRuntimeAdapter().buildCommand({
+    agentCfg: cfgDefault.agents['agy-claude'],
+    prompt: 'hello',
+    items: [{ meta: { runtime_overrides: { model: updated.model, orchestrator_planner: updated.orchestrator_planner } } }],
+  });
+  assert.ok(built.args.includes('--model') && built.args[built.args.indexOf('--model') + 1] === DEFAULT_AGY_CROSS_MODEL);
+  assert.ok(built.args.includes('--settings'));
+  assert.deepEqual(JSON.parse(built.args[built.args.indexOf('--settings') + 1]), { orchestrator: { planner: DEFAULT_AGY_CROSS_PLANNER } });
+  assert.ok(!built.args.some(a => a === '--effort' || a.startsWith('--effort=')));
+
+  // 2. When Neon High Orchestrator is disallowed/unavailable, must require explicit choice and NEVER fall back to Opus/Claude/XHigh
+  for (const agyOpts of [
+    { allowed_models: ['claude-opus-5-5-high', 'claude-sonnet-5-5-medium'] },
+    { allowed_models: [neon, high, medium], allowed_efforts: ['medium'] },
+    { allowed_models: [neon, 'gemini-4-neon-xhigh'] },
+  ]) {
+    const cloneId = 'main-lead/disallowed-' + Math.random().toString(36).slice(2, 6);
+    const thrId = 'thr-' + cloneId;
+    await store.upsertClone({ clone_id: cloneId, owner: 'main-lead', runtime_agent: 'codex-astra', thread_id: thrId, channel_id: thrId, trust_domain: 'work', status: 'waiting' });
+    await store.writeListenerState('codex-astra', { thread_sessions: { ...(store.readListenerState('codex-astra')?.thread_sessions || {}), [thrId]: { session_id: 'sess-d' } } });
+    const cfgLimited = makeCfg(agyOpts);
+    const limitedCatalog = {
+      ...fullAgyCatalog,
+      models: fullAgyCatalog.models.filter(m => (!agyOpts.allowed_models || agyOpts.allowed_models.includes(m.id)) && (!agyOpts.allowed_efforts || !m.embeddedEffort || agyOpts.allowed_efforts.includes(m.embeddedEffort))),
+    };
+    let c = await invokeWith(cfgLimited, limitedCatalog, thrId);
+    c = await invokeWith(cfgLimited, limitedCatalog, thrId, control(c, 'eng').custom_id, ['agy-claude']);
+    assert.match(c.embeds[0].description, /未选择（请先手选模型）.*默认推荐组合不可用，请先在下方手选可用的 AGY 模型/s);
+    assert.equal(control(c, 'mod').options.some(o => o.default), false);
+    assert.equal(control(c, 'apply')?.disabled, true);
+    assert.doesNotMatch(c.embeds[0].description, /・模型：.*Claude|・模型：.*Opus|・模型：.*XHigh/);
+    // User explicitly choosing an authorized option unlocks apply
+    const pickTarget = control(c, 'mod').options[0].value;
+    c = await invokeWith(cfgLimited, limitedCatalog, thrId, control(c, 'mod').custom_id, [pickTarget]);
+    const actionBtn = control(c, 'apply') || control(c, 'step2');
+    assert.equal(actionBtn.disabled, false);
+  }
+
+  // 3. Existing AGY clone preserves its own config; dedicated pool (system_prompt_file) preserves its own configured model
+  const existingCard = await invokeWith(cfgDefault, null, 'thr-agy');
+  assert.match(existingCard.embeds[0].description, /・引擎：AGY CLI.*・模型：Claude Sonnet 5\.5 \(Medium\)/s);
+
+  await store.upsertClone({ clone_id: 'main-lead/ded-src', owner: 'main-lead', runtime_agent: 'codex-astra', thread_id: 'thr-ded', channel_id: 'thr-ded', trust_domain: 'work', status: 'waiting' });
+  await store.writeListenerState('codex-astra', { thread_sessions: { ...(store.readListenerState('codex-astra')?.thread_sessions || {}), 'thr-ded': { session_id: 'sess-ded' } } });
+  const cfgDedicated = makeCfg({ model: 'claude-sonnet-5-5-medium' }, {
+    'agy-dedicated': {
+      runtime: 'agy-cli', switchable: true, trust_domain: 'work',
+      runtime_options: { system_prompt_file: '/tmp/rules.md', model: 'claude-sonnet-5-5-medium' },
+    },
+  });
+  let dedCard = await invokeWith(cfgDedicated, null, 'thr-ded');
+  dedCard = await invokeWith(cfgDedicated, null, 'thr-ded', control(dedCard, 'eng').custom_id, ['agy-dedicated']);
+  assert.match(dedCard.embeds[0].description, /・模型：GPT-6\.3-Astra（默认） → \*\*Claude Sonnet 5\.5 \(Medium\)\*\*/);
 });

@@ -18,6 +18,9 @@ import {
 } from '../src/core/handoff.mjs';
 import { RelayStateStore } from '../src/core/state.mjs';
 import {
+  buildAgySwitchPresentation,
+  inferAgyOrchestratorModelId,
+  resolveAgyPlannerFamily,
   checkSameEngineOverrideCompatibility,
   clearSwitchCatalogCache,
   getEngineCatalog,
@@ -558,7 +561,7 @@ test('busy pending_switch applies cleanly post-turn and migrates queued items ac
     status: 'waiting',
   });
   await store.writeListenerState('codex-astra', { thread_sessions: { 'thr-q1': { session_id: 'sess-q1' } } });
-  await store.setPendingCloneSwitch(cloneId, { kind: 'cross_engine', toRuntime: 'agy-claude', model: 'gemini-4-carbon-medium', reasoning_effort: '' });
+  await store.setPendingCloneSwitch(cloneId, { kind: 'cross_engine', toRuntime: 'agy-claude', model: neon, orchestrator_planner: high, reasoning_effort: '' });
 
   let switchedHookCount = 0;
   class BusyRunAdapter extends PushRuntimeAdapter {
@@ -610,7 +613,8 @@ test('busy pending_switch applies cleanly post-turn and migrates queued items ac
   assert.equal(switchedHookCount, 1);
   const updatedClone = getClone(store, cloneId);
   assert.equal(updatedClone.runtime_agent, 'agy-claude');
-  assert.equal(updatedClone.model, 'gemini-4-carbon-medium');
+  assert.equal(updatedClone.model, neon);
+  assert.equal(updatedClone.orchestrator_planner, high);
   assert.equal(updatedClone.pending_switch, null);
   assert.equal(store.isManagedHandoffPath(updatedClone.handoff_path), true);
 
@@ -790,4 +794,191 @@ test('switch draft recovers across daemon reload, renews sliding 15m TTL, invali
   const okSwitch = await runOnProcess({ store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: latestApplyBtn });
   assert.match(okSwitch.body.embeds[0].title, /已更新任务配置/);
   assert.equal(storeC.findCloneByThread('thr-live').runtime_agent, 'grok-worker');
+});
+
+const neon = 'gemini-pro-orchestrator-neon';
+const medium = 'gemini-4-neon-medium';
+const high = 'gemini-4-neon-high';
+
+function switchFixture(t) {
+  const { store, stateDir } = makeTempStore(t);
+  const binding = { agent: 'desktop', channel_id: 'main', bot_token_ref: 'test' };
+  const initConfig = {
+    users: { admin: { role: 'Owner', allowed_agents: ['*'] }, reader: { allowed_agents: ['*'] } },
+    channels: { discord: { bindings: [binding], slash_commands: { owner_users: ['admin'] } } },
+    agents: {
+      desktop: { runtime: 'wait-queue', name: 'Desktop', conversation_id: 'ref-test', trust_domain: 'default' },
+      worker: { runtime: 'agy-cli' },
+    },
+  };
+  const catalog = { runtime: 'agy-cli', defaultModel: medium, models: parseAgyModelsOutput([
+    neon, 'gemini-pro-orchestrator', medium, high, 'gemini-4-neon-xhigh',
+    'gemini-4-carbon-low', 'claude-sonnet-5-5-low', 'claude-sonnet-5-5-high', 'standalone',
+  ].map(id => id + '\t' + id).join('\n')) };
+  const invoke = async (name = 'switch', value, channel_id = 'task', user = 'admin', active = binding) => {
+    const calls = [];
+    const component = name !== 'switch';
+    await handleDiscordInteraction({
+      initConfig, store, botBindings: [active], switchDrafts: new Map(), getCatalogFn: async () => catalog,
+      interaction: {
+        id: 'ix', application_id: 'app', token: 'tok', user: { id: user }, channel_id,
+        type: component ? 3 : 2, data: component ? { custom_id: name, values: value ? [value] : undefined } : { name },
+      },
+      rest: async (method, route, token, body) => { calls.push(body); return { ok: true }; },
+    });
+    return calls.at(-1).data || calls.at(-1);
+  };
+  return { store, stateDir, invoke, initConfig, catalog, binding };
+}
+
+const control = (card, action) => card.components.flatMap(row => row.components)
+  .find(c => c.custom_id.startsWith('relay:switch:' + action + ':'));
+const task = { clone_id: 'worker/a', owner: 'worker', runtime_agent: 'worker', channel_id: 'task', thread_id: 'task', status: 'waiting' };
+
+test('desktop switch is private, read-only and scoped to the active bot', async t => {
+  const { invoke, binding } = switchFixture(t);
+  const card = await invoke('switch', null, 'main');
+  assert.equal(card.flags, 64);
+  assert.equal(card.components, undefined);
+  assert.match(card.embeds[0].title, /只读/);
+  assert.match(card.embeds[0].description, /wait-queue.*ref-test.*模型未知.*不猜测/s);
+  assert.match((await invoke('switch', null, 'main', 'reader')).content, /仅 Owner/);
+  assert.match((await invoke('switch', null, 'other')).content, /未绑定/);
+  assert.match((await invoke('switch', null, 'main', 'admin', { ...binding, bot_token_ref: 'other' })).content, /未绑定/);
+  binding.enabled = false;
+  assert.match((await invoke('switch', null, 'main')).content, /未绑定/);
+});
+
+test('AGY menus group exact variants, filter planners, and cancel without mutation', async t => {
+  const { store, invoke, initConfig, catalog } = switchFixture(t);
+  await store.upsertClone({ ...task, model: medium });
+  let card = await invoke();
+  const pick = async (action, value) => card = await invoke(control(card, action).custom_id, value);
+  const models = control(card, 'mod').options;
+  assert.equal(models.filter(o => /Orchestrator.*高耗/.test(o.label)).length, 1);
+  assert.ok(models.some(o => o.value === 'standalone'));
+  await pick('mod', 'claude-sonnet-5-5');
+  await pick('eff', 'high');
+  assert.match(card.embeds[0].description, /claude-sonnet-5-5-high/);
+  await pick('mod', '__orchestrator__');
+  assert.equal(card.components.length, 5);
+  assert.match(card.embeds[0].description, /配置期望.*Planner 主模型.*Executor 执行模型：自动.*实际运行回执/s);
+  assert.deepEqual(control(card, 'planm').options.map(o => o.value), ['neon', 'carbon']);
+  await pick('planm', 'carbon');
+  assert.deepEqual(control(card, 'plane').options.map(o => o.value), ['low']);
+  await pick('cancel');
+  assert.equal(getClone(store, task.clone_id).model, medium);
+  const agentCfg = initConfig.agents.worker;
+  agentCfg.runtime_options = { allowed_models: [neon, medium, high, 'gemini-pro-orchestrator'], allowed_efforts: ['medium'] };
+  card = await invoke();
+  await pick('mod', '__orchestrator__');
+  assert.deepEqual(control(card, 'planm').options.map(o => o.value), ['neon']);
+  assert.deepEqual(control(card, 'plane').options.map(o => o.value), ['medium']);
+  assert.equal(checkSameEngineOverrideCompatibility('agy-cli', {
+    model: neon, orchestratorPlanner: high, agentCfg, catalog,
+  }).ok, false);
+});
+
+test('planner-only edits survive draft reload, require fresh confirmation, queue, apply and restore in isolation', async t => {
+  const { store, invoke, initConfig, stateDir } = switchFixture(t);
+  await store.upsertClone({ ...task, model: neon, orchestrator_planner: medium, status: 'running' });
+  await store.upsertClone({ ...task, clone_id: 'worker/b', thread_id: 'other', channel_id: 'other', model: 'standalone' });
+  const sibling = getClone(store, 'worker/b');
+  let card = await invoke();
+  const click = async (action, value) => card = await invoke(control(card, action).custom_id, value);
+  assert.ok(control(card, 'step2').disabled);
+  await click('plane', 'high');
+  assert.ok(!control(card, 'step2').disabled);
+  const menu = control(card, 'plane').custom_id;
+  await click('step2');
+  const stale = control(card, 'confirm').custom_id;
+  card = await invoke(menu, 'xhigh');
+  assert.match((await invoke(stale)).content, /过期/);
+  await click('plane', 'high');
+  assert.match((await invoke(control(card, 'step2').custom_id.replace(':step2:', ':confirm:'))).content, /二次确认/);
+  await click('step2');
+  await click('confirm');
+  const clone = () => getClone(store, task.clone_id);
+  assert.equal(clone().pending_switch.orchestrator_planner, high);
+  card = await invoke();
+  await click('unqueue');
+  assert.equal(clone().pending_switch, null);
+  card = await invoke();
+  await click('plane', 'high');
+  await click('step2');
+  await click('confirm');
+  class Fake extends PushRuntimeAdapter {
+    async buildCommand({ items }) {
+      assert.equal(items[0].meta.runtime_overrides.orchestrator_planner, medium);
+      return { bin: process.execPath, args: ['-e', 'console.log("ok")'] };
+    }
+  }
+  await new Fake('agy-cli').deliver('worker', initConfig.agents.worker,
+    { id: 'turn', from: 'user', target: 'worker', channel: 'discord:task', thread_id: 'task', body: 'test' },
+    store, { awaitCompletion: true, config: initConfig });
+  assert.equal(clone().pending_switch, null);
+  assert.equal(getClone(new RelayStateStore({ stateDir }), task.clone_id).orchestrator_planner, high);
+  await store.switchCloneRuntime(task.clone_id, { toRuntime: 'next', mode: 'fresh', preserveSourceSession: true });
+  assert.equal(clone().handoff_source_orchestrator_planner, high);
+  assert.equal(clone().orchestrator_planner, '');
+  await store.restoreCloneFromFailedHandoff(task.clone_id);
+  assert.equal(clone().orchestrator_planner, high);
+  assert.deepEqual(getClone(store, 'worker/b'), sibling);
+});
+
+test('AGY planner uses inline settings without effort or file mutation and rejects invalid IDs', async t => {
+  const { stateDir } = makeTempStore(t);
+  const adapter = new AgyCliRuntimeAdapter();
+  const build = (planner, settings) => adapter.buildCommand({
+    agentCfg: { runtime_options: { model: neon, effort: 'high', settings, allowed_models: [neon, high] } },
+    items: [{ meta: { runtime_overrides: { orchestrator_planner: planner } } }], prompt: 'test',
+  });
+  assert.deepEqual((await build(high)).args, ['--model', neon, '--settings', JSON.stringify({ orchestrator: { planner: high } }), '-p=test']);
+  const file = path.join(stateDir, 'settings.json');
+  const json = '{"other":true,"orchestrator":{"existing":1}}';
+  fs.writeFileSync(file, json);
+  for (const settings of [file, json]) {
+    assert.deepEqual(JSON.parse((await build(high, settings)).args[3]), { other: true, orchestrator: { existing: 1, planner: high } });
+  }
+  assert.equal(fs.readFileSync(file, 'utf8'), json);
+  for (const bad of [medium, neon, '../bad']) await assert.rejects(build(bad), /orchestrator_planner/);
+});
+
+test('planner families require both allowed entries, and pagination stays inside the model row', async t => {
+  const { catalog, invoke, store } = switchFixture(t);
+  assert.equal(inferAgyOrchestratorModelId(high), neon);
+  assert.equal(inferAgyOrchestratorModelId('carbon'), 'gemini-pro-orchestrator');
+  assert.equal(resolveAgyPlannerFamily(neon.toUpperCase()), 'neon');
+  assert.equal(resolveAgyPlannerFamily('standalone'), '');
+  const hidden = buildAgySwitchPresentation(catalog, { allowed_models: [neon, 'gemini-4-carbon-low'] });
+  assert.deepEqual(hidden.planners, []);
+  assert.deepEqual(hidden.models.map(m => m.id), ['gemini-4-carbon']);
+  catalog.models.push(...Array.from({ length: 30 }, (_, i) => ({ id: 'extra-' + i })));
+  await store.upsertClone({ ...task, model: medium });
+  const initial = control(await invoke(), 'mod');
+  const next = await invoke(initial.custom_id, '__orchestrator__');
+  const second = await invoke(control(next, 'mod').custom_id, '__optnext:2');
+  assert.equal(second.components.length, 5);
+  assert.ok(control(second, 'mod').options.length <= 25);
+  assert.match(control(second, 'mod').custom_id, /:2$/);
+  assert.equal(control(second, 'plane').options.find(o => o.default).value, 'medium');
+});
+
+test('immediate planner confirmation persists only on the selected clone and clears on normal selection', async t => {
+  const { store, invoke } = switchFixture(t);
+  await store.upsertClone({ ...task, model: medium });
+  let card = await invoke();
+  const click = async (action, value) => card = await invoke(control(card, action).custom_id, value);
+  await click('mod', '__orchestrator__');
+  await click('plane', 'high');
+  await click('step2');
+  assert.equal(getClone(store, task.clone_id).model, medium);
+  await click('confirm');
+  assert.equal(getClone(store, task.clone_id).orchestrator_planner, high);
+  card = await invoke();
+  await click('mod', 'gemini-4-neon');
+  await click('eff', 'medium');
+  await click('apply');
+  assert.equal(getClone(store, task.clone_id).model, medium);
+  assert.equal(getClone(store, task.clone_id).orchestrator_planner, '');
 });

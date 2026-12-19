@@ -85,6 +85,7 @@ async function defaultGenerateSummary({ config, store, clone, readiness, timeout
       auto_reply: false,
       ...(clone.model ? { model: clone.model } : {}),
       ...(clone.reasoning_effort ? { reasoning_effort: clone.reasoning_effort } : {}),
+      ...(clone.orchestrator_planner ? { orchestrator_planner: clone.orchestrator_planner } : {}),
     },
   };
   const fakeItem = {
@@ -255,6 +256,7 @@ export async function applyPendingCrossEngineSwitch({
     handoffPath: hRes.handoffPath,
     model: pendingSwitch.model ?? '',
     reasoningEffort: pendingSwitch.reasoning_effort ?? '',
+    orchestratorPlanner: pendingSwitch.orchestrator_planner ?? '',
     managedHandoff: true,
     preserveSourceSession: true,
   });

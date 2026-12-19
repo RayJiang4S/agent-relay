@@ -52,10 +52,12 @@ export function normalizeClone(record, existing = []) {
     handoff_source_runtime: text(record.handoff_source_runtime),
     handoff_source_model: text(record.handoff_source_model),
     handoff_source_effort: text(record.handoff_source_effort),
+    handoff_source_orchestrator_planner: text(record.handoff_source_orchestrator_planner),
     model: text(record.model),
     reasoning_effort: text(record.reasoning_effort),
+    orchestrator_planner: text(record.orchestrator_planner),
     pending_switch: record.pending_switch && typeof record.pending_switch === 'object' && !Array.isArray(record.pending_switch)
-      ? { ...record.pending_switch }
+      ? { ...record.pending_switch, orchestrator_planner: text(record.pending_switch.orchestrator_planner) }
       : null,
     status, trust_domain: text(record.trust_domain),
     allow_peer_to: record.allow_peer_to ?? [], deny_peer_to: record.deny_peer_to ?? [],

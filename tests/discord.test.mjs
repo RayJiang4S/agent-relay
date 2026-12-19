@@ -2382,14 +2382,14 @@ test('switch, archive confirm and flow hide technical IDs and disambiguate dupli
 
   const preview = patched(await invoke('switch'));
   const menu = controls(preview)[0];
-  assert.deepEqual(menu.options.map(o => o.label), ['Codex · ⚡ 极速助手（当前）', 'AGY', 'Codex · 通用专家']);
+  assert.deepEqual(menu.options.map(o => o.label), ['Codex · ⚡ 极速助手（当前）', 'AGY CLI', 'Codex · 通用专家']);
   assert.match(preview.data.embeds[0].description, /・引擎：Codex · ⚡ 极速助手/);
   assert.doesNotMatch(preview.data.embeds[0].description, /codex-main/);
 
   const picked = patched(await invoke(menu.custom_id, { values: [menu.options[1].value] }));
-  assert.match(picked.data.embeds[0].description, /・引擎：Codex · ⚡ 极速助手 → \*\*AGY\*\*/);
+  assert.match(picked.data.embeds[0].description, /・引擎：Codex · ⚡ 极速助手 → \*\*AGY CLI\*\*/);
   const ok = patched(await invoke(findId(picked, '应用更改')));
-  assert.match(ok.data.embeds[0].description, /Codex → \*\*AGY\*\*/);
+  assert.match(ok.data.embeds[0].description, /Codex → \*\*AGY CLI\*\*/);
   assert.doesNotMatch(ok.data.embeds[0].description, /codex-main|agy-dup/);
 
   const taskCard = await invoke('task');

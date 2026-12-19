@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import {
   detectEmbeddedEffort,
+  isAgyOrchestratorModel,
   isEffortAllowed,
   isModelAllowed,
   matchesModelPattern,
@@ -9,7 +10,7 @@ import { getRuntimeAdapter } from '../adapters/runtime/registry.mjs';
 import { expandPath } from './config.mjs';
 import { killProcessGroup, resolveQuotaBins, runSingleFlight, stripAnsiForTui } from './quota.mjs';
 
-export { detectEmbeddedEffort, isEffortAllowed, isModelAllowed };
+export { detectEmbeddedEffort, isAgyOrchestratorModel, isEffortAllowed, isModelAllowed };
 export const CODEX_VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 export const HIGH_COST_EFFORTS = new Set(['xhigh', 'max', 'ultra', 'persistent']);
 const CATALOG_TTL_MS = 5 * 60 * 1000;
@@ -325,6 +326,7 @@ export async function getEngineCatalog(agentId, agentCfg, {
     }, ...models];
   }
 
+  if (runtime === 'agy-cli') models = models.filter(m => isEffortAllowed(m.embeddedEffort, allowedEfforts));
   const defaultModel = configuredModel || models.find((m) => m.isDefault)?.id || models[0]?.id || '';
   return {
     agentId,
@@ -355,7 +357,9 @@ export function resolveEffectiveCloneSettings(clone, agentCfg, catalog) {
   const modelDefaultEffort = String(entry?.defaultEffort || '').trim().toLowerCase();
 
   let effort;
-  if (embedded) {
+  if (isAgyOrchestratorModel(modelValue)) {
+    effort = { value: '', source: 'planner', label: '由 Planner 决定' };
+  } else if (embedded) {
     effort = { value: embedded, source: 'embedded', label: `${EFFORT_LABELS[embedded] || embedded}（模型内置）` };
   } else if (cloneEffort) {
     effort = { value: cloneEffort, source: 'clone', label: EFFORT_LABELS[cloneEffort] || cloneEffort };
@@ -372,16 +376,32 @@ export function resolveEffectiveCloneSettings(clone, agentCfg, catalog) {
   return {
     model: { value: modelValue, source: modelSource, label: modelLabel },
     effort,
+    orchestratorPlanner: isAgyOrchestratorModel(modelValue)
+      ? String(clone?.orchestrator_planner || opts.orchestrator_planner || '').trim() : '',
     modelEntry: entry,
   };
 }
 
-export function checkSameEngineOverrideCompatibility(runtimeName, { model = '', effort = '', catalog = null, agentCfg = null } = {}) {
+export function checkSameEngineOverrideCompatibility(runtimeName, { model = '', effort = '', orchestratorPlanner = '', catalog = null, agentCfg = null } = {}) {
   const opts = agentCfg?.runtime_options || {};
   if (model && !isModelAllowed(model, opts.allowed_models)) {
     return { ok: false, reason: `模型 \`${model}\` 不在当前 Relay 白名单（allowed_models）内。` };
   }
   const embedded = detectEmbeddedEffort(model);
+  if (runtimeName === 'agy-cli') {
+    if (!model && catalog && (opts.model || opts.allowed_models)) {
+      return { ok: false, reason: '未找到可用的 AGY 模型。' };
+    }
+    if (isAgyOrchestratorModel(model)) {
+      const planner = catalog && buildAgySwitchPresentation(catalog, opts).planners.find(p => p.model === model);
+      if (effort || !planner?.variants.some(v => v.id === orchestratorPlanner)) {
+        return { ok: false, reason: 'Planner 与编排模型不匹配或不在可用目录内，请重新选择。' };
+      }
+    } else if (orchestratorPlanner || (model && catalog && !catalog.models.some(m => m.id === model))
+      || !isEffortAllowed(embedded, opts.allowed_efforts) || (embedded && effort && effort !== embedded)) {
+      return { ok: false, reason: '模型与强度组合不可用，请重新选择。' };
+    }
+  }
   if (!embedded && effort && !isEffortAllowed(effort, opts.allowed_efforts)) {
     return { ok: false, reason: `强度 \`${effort}\` 不在当前 Relay 白名单（allowed_efforts）内。` };
   }
@@ -416,4 +436,59 @@ export function getHighCostWarning({ model = '', effort = '', agentCfg = null } 
   }
   if (!reasons.length) return '';
   return `所选配置包含${reasons.join('、')}，额度消耗显著更高。`;
+}
+
+export const AGY_ORCHESTRATOR_VIRTUAL_ID = '__orchestrator__';
+
+export function resolveAgyPlannerFamily(model) {
+  if (!isAgyOrchestratorModel(model)) return '';
+  return /-neon$/i.test(model) ? 'neon' : 'carbon';
+}
+
+export function inferAgyOrchestratorModelId(plannerModel) {
+  const family = /^(?:gemini-4-)?(neon|carbon)(?:-|$)/i.exec(plannerModel)?.[1]?.toLowerCase();
+  if (!family) return '';
+  return family === 'neon' ? 'gemini-pro-orchestrator-neon' : 'gemini-pro-orchestrator';
+}
+
+// Menu keys never leave the UI. Keep the original catalogue IDs for execution.
+export function buildAgySwitchPresentation(catalog, opts = {}) {
+  const groups = new Map();
+  const orchestrators = [];
+  const ids = new Set(catalog.models.map(m => m.id));
+  for (const entry of catalog.models) {
+    const effort = detectEmbeddedEffort(entry.id);
+    if (!isModelAllowed(entry.id, opts.allowed_models)
+      || !isEffortAllowed(effort || entry.embeddedEffort, opts.allowed_efforts)) continue;
+    if (isAgyOrchestratorModel(entry.id)) {
+      orchestrators.push(entry);
+      continue;
+    }
+    if (!effort) {
+      groups.set(entry.id, entry);
+      continue;
+    }
+    const base = entry.id.slice(0, -effort.length - 1);
+    const id = ids.has(base) ? base + ':variants' : base;
+    const label = { 'gemini-4-neon': 'Gemini Neon', 'gemini-4-carbon': 'Gemini Carbon' }[base]
+      || (entry.label || base).replace(/\s*\([^()]+\)$/, '').replace(/-(low|medium|high|xhigh|max|none)$/i, '');
+    const group = groups.get(id) || { id, label, variants: [], efforts: [] };
+    group.variants.push({ id: entry.id, effort });
+    group.efforts.push(effort);
+    if (entry.isDefault || entry.id === catalog.defaultModel) group.isDefault = true;
+    groups.set(id, group);
+  }
+  const models = [...groups.values()];
+  const planners = [];
+  for (const entry of orchestrators) {
+    const family = resolveAgyPlannerFamily(entry.id);
+    const base = 'gemini-4-' + family;
+    const group = groups.get(base + ':variants') || groups.get(base);
+    if (group?.variants) planners.push({ ...group, family, model: entry.id, name: family === 'neon' ? 'Neon' : 'Carbon' });
+  }
+  if (planners.length) models.unshift({ id: AGY_ORCHESTRATOR_VIRTUAL_ID, label: '🎭 Orchestrator（自动编排）' });
+  const selected = model => isAgyOrchestratorModel(model)
+    ? models.find(m => m.id === AGY_ORCHESTRATOR_VIRTUAL_ID)
+    : models.find(m => m.id === model || m.variants?.some(v => v.id === model));
+  return { models, planners, selected };
 }

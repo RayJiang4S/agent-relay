@@ -646,6 +646,7 @@ export class RelayStateStore {
     handoffPath = '',
     model = undefined,
     reasoningEffort = undefined,
+    orchestratorPlanner = undefined,
     managedHandoff = false,
     preserveSourceSession = false,
   }) {
@@ -677,12 +678,14 @@ export class RelayStateStore {
         agent: toRuntime,
         model: model !== undefined ? String(model).trim() : '',
         reasoning_effort: reasoningEffort !== undefined ? String(reasoningEffort).trim() : '',
+        orchestrator_planner: orchestratorPlanner !== undefined ? String(orchestratorPlanner).trim() : '',
         handoff_path: handoff,
         pending_handoff: Boolean(handoff),
         handoff_managed: Boolean(managedHandoff && handoff),
         handoff_source_runtime: preserveSourceSession ? old.runtime_agent : '',
         handoff_source_model: preserveSourceSession ? (old.model || '') : '',
         handoff_source_effort: preserveSourceSession ? (old.reasoning_effort || '') : '',
+        handoff_source_orchestrator_planner: preserveSourceSession ? (old.orchestrator_planner || '') : '',
         pending_switch: null,
         last_error: '',
         status: old.status === 'failed' ? 'waiting' : old.status,
@@ -723,7 +726,7 @@ export class RelayStateStore {
     }
   }
 
-  async updateClonePreferences(cloneId, { model, reasoning_effort, clearPending = true } = {}) {
+  async updateClonePreferences(cloneId, { model, reasoning_effort, orchestrator_planner, clearPending = true } = {}) {
     if (!cloneId) throw new Error('missing_clone_id');
     return this._updateDynamicBindings(({ bindings }) => {
       const old = bindings.find(c => c.clone_id === cloneId);
@@ -733,6 +736,7 @@ export class RelayStateStore {
         ...old,
         ...(model !== undefined ? { model: String(model).trim() } : {}),
         ...(reasoning_effort !== undefined ? { reasoning_effort: String(reasoning_effort).trim() } : {}),
+        ...(orchestrator_planner !== undefined ? { orchestrator_planner: String(orchestrator_planner).trim() } : {}),
         ...(clearPending ? { pending_switch: null } : {}),
         updated_at: Date.now(),
       });
@@ -775,12 +779,14 @@ export class RelayStateStore {
         agent: old.handoff_source_runtime,
         model: old.handoff_source_model || '',
         reasoning_effort: old.handoff_source_effort || '',
+        orchestrator_planner: old.handoff_source_orchestrator_planner || '',
         handoff_path: '',
         pending_handoff: false,
         handoff_managed: false,
         handoff_source_runtime: '',
         handoff_source_model: '',
         handoff_source_effort: '',
+        handoff_source_orchestrator_planner: '',
         pending_switch: null,
         last_error: '',
         status: 'waiting',

@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import { EFFORT_LABELS, getHighCostWarning } from '../../core/switch-catalog.mjs';
+import {
+  buildAgySwitchPresentation, detectEmbeddedEffort, EFFORT_LABELS, getHighCostWarning, isAgyOrchestratorModel,
+} from '../../core/switch-catalog.mjs';
 
 const BJT_OFFSET_MS = 8 * 3600_000;
 const WEEKDAYS_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -164,7 +166,7 @@ function taskEngine(agent, id) {
 function switchEngineBaseName(agent, id) {
   const runtime = String(agent?.runtime || '').trim();
   if (runtime.startsWith('codex')) return 'Codex';
-  if (runtime.startsWith('agy')) return 'AGY';
+  if (runtime.startsWith('agy')) return 'AGY CLI';
   if (runtime.startsWith('grok')) return 'Grok Build';
   return taskEngine(agent, id);
 }
@@ -303,6 +305,22 @@ export function taskPanel(cfg, clones, scope, archived, team, group, channel, wa
   return { embeds: [buildTaskEmbed(visible, scope, cfg, archived, waitingPeers)], components };
 }
 
+export function switchDesktopReadOnlyPanel(agentId, agent, status) {
+  const ref = agent.link || agent.conversation_id || agent.runtime_options?.conversation_id;
+  const lines = [
+    '本尊：' + (agent.name || agentId),
+    '运行方式：AGY Desktop · wait-queue',
+    '监听状态：' + (status?.alive ? '在线' : status ? '离线' : '未知')
+      + (status?.mode ? ' · ' + status.mode : '') + (status?.pid ? ' · PID ' + status.pid : ''),
+    ...(ref ? ['会话引用：' + ref] : []),
+    '安全域：' + (agent.trust_domain || 'default'),
+    '',
+    '当前桌面端实际选用模型未知（不猜测），暂不开放桌面端与无头引擎互切。',
+    '如需多引擎独立调度，请在 Thread 任务分身内使用 /switch。',
+  ];
+  return { embeds: [{ title: '🖥️ 当前主频道运行环境（只读）', description: lines.join('\n') }] };
+}
+
 function formatEngineModelLines(agentLabel, modelLabel, effortLabel) {
   return [
     `・引擎：${agentLabel}`,
@@ -314,7 +332,8 @@ function formatEngineModelLines(agentLabel, modelLabel, effortLabel) {
 function summarizeSwitchTarget(draft, catalog, cfg, labels) {
   const entry = catalog?.models?.find(m => m.id === draft.model) || null;
   const modelText = entry?.label || draft.model || '默认模型';
-  const effortText = entry?.embeddedEffort
+  const effortText = draft.orchestratorPlanner ? EFFORT_LABELS[detectEmbeddedEffort(draft.orchestratorPlanner)]
+    : entry?.embeddedEffort
     ? `${EFFORT_LABELS[entry.embeddedEffort] || entry.embeddedEffort}（模型内置）`
     : draft.effort
       ? (EFFORT_LABELS[draft.effort] || draft.effort)
@@ -345,19 +364,29 @@ export function switchDraftPanel({
   const nextEffortComparable = target.entry?.embeddedEffort ? '' : draft.effort;
   const modelChanged = draft.model !== currentEffective.model.value;
   const effortChanged = nextEffortComparable !== currentEffortComparable;
-  const dirty = engineChanged || modelChanged || effortChanged;
+  const plannerChanged = draft.orchestratorPlanner !== currentEffective.orchestratorPlanner;
+  const dirty = engineChanged || modelChanged || effortChanged || plannerChanged;
+  const agy = cfg.agents[draft.engine]?.runtime === 'agy-cli'
+    ? buildAgySwitchPresentation(catalog, cfg.agents[draft.engine].runtime_options) : null;
+  const orchestrated = agy && isAgyOrchestratorModel(draft.model);
+  const planner = agy?.planners.find(p => p.model === draft.model);
+  const group = agy?.selected(draft.model);
+  const selectedEffort = orchestrated ? detectEmbeddedEffort(draft.orchestratorPlanner)
+    : group?.variants ? detectEmbeddedEffort(draft.model) : draft.effort;
   const busy = clone.status === 'running';
 
   const lines = [`<#${channel}>${busy ? ' · ⏳ **当前正在执行中**' : ''}`];
   lines.push('', '**当前配置**');
   lines.push(...formatEngineModelLines(labels(clone.runtime_agent), currentEffective.model.label, currentEffective.effort.label));
 
+  if (currentEffective.orchestratorPlanner) lines.push('・Planner：' + currentEffective.orchestratorPlanner);
   if (clone.pending_switch) {
     const ps = clone.pending_switch;
     const psLabel = ps.kind === 'cross_engine'
       ? `切换至 ${labels(ps.toRuntime)}${ps.model ? ` / ${ps.model}` : ''}`
       : `调整为 ${ps.model || currentEffective.model.value}${ps.reasoning_effort ? `（${ps.reasoning_effort}）` : ''}`;
     lines.push('', `⏳ **已预约本轮结束后生效**：${psLabel}`);
+    if (ps.orchestrator_planner) lines.push('・Planner：' + ps.orchestrator_planner);
   }
   if (clone.handoff_source_runtime && clone.status !== 'running') {
     lines.push('', `🛟 **交接保护**：若目标引擎未能接续，可点下方「恢复原会话」无损退回 **${labels(clone.handoff_source_runtime)}**。`);
@@ -371,7 +400,12 @@ export function switchDraftPanel({
   lines.push('', `**调整预览（${modeTag}）**`);
   lines.push(`・引擎：${engineChanged ? `${labels(clone.runtime_agent)} → **${target.engineText}**` : target.engineText}`);
   lines.push(`・模型：${modelChanged ? `${currentEffective.model.label} → **${target.modelText}**` : target.modelText}`);
-  lines.push(`・强度：${effortChanged ? `${currentEffective.effort.label} → **${target.effortText}**` : target.effortText}`);
+  if (orchestrated) {
+    lines.push('**配置期望**', '・编排模式：Orchestrator',
+      `・Planner 主模型：${planner?.name || '不可用'}（${EFFORT_LABELS[selectedEffort] || '未选择'} · ${draft.orchestratorPlanner || '未设置'}）`,
+      '・Executor 执行模型：自动（仅开放可验证配置；CLI 回执暂不单独暴露实际命中模型）',
+      '**实际运行回执**：暂无独立模型回执');
+  } else lines.push(`・强度：${effortChanged ? `${currentEffective.effort.label} → **${target.effortText}**` : target.effortText}`);
 
   if (dirty && !compat?.ok) {
     lines.push('', `🚫 **兼容拦截**：${compat.reason}`);
@@ -408,11 +442,12 @@ export function switchDraftPanel({
     tokenFor(draft.engine)
   ));
 
-  const models = Array.isArray(catalog?.models) ? catalog.models : [];
+  const models = agy?.models || catalog?.models || [];
   if (models.length > 0) {
+    const currentId = agy?.selected(currentEffective.model.value)?.id || currentEffective.model.value;
     const modelItems = models.map(m => {
       const tags = [];
-      if (m.id === currentEffective.model.value && draft.engine === clone.runtime_agent) tags.push('当前');
+      if (m.id === currentId && draft.engine === clone.runtime_agent) tags.push('当前');
       else if (m.isDefault) tags.push('默认');
       if (getHighCostWarning({ model: m.id, agentCfg: cfg?.agents?.[draft.engine] })) tags.push('高耗');
       const suffix = tags.length ? `（${tags.join('·')}）` : '';
@@ -424,25 +459,32 @@ export function switchDraftPanel({
       modelItems,
       draft.modPage,
       null,
-      draft.model ? tokenFor(draft.model) : ''
+      draft.model ? tokenFor(group?.id || draft.model) : ''
     ));
   }
 
-  const efforts = target.entry && !target.entry.embeddedEffort ? (target.entry.efforts || []) : [];
+  if (orchestrated && agy.planners.length) {
+    components.push(menu(`relay:switch:planm:${draft.draftId}`, 'Planner 主模型',
+      agy.planners.map(p => option(`${p.name}（Gemini ${p.name}）`, p.family)),
+      1, null, planner ? tokenFor(planner.family) : ''));
+  }
+  const efforts = orchestrated ? planner?.efforts || []
+    : group?.variants ? group.efforts
+    : target.entry?.embeddedEffort ? [] : target.entry?.efforts || [];
   if (efforts.length > 0) {
     const effortItems = efforts.map(e => {
       const tags = [];
-      if (e === target.entry.defaultEffort) tags.push('默认');
+      if (e === target.entry?.defaultEffort) tags.push('默认');
       if (getHighCostWarning({ effort: e })) tags.push('高耗');
       return option(`${EFFORT_LABELS[e] || e}${tags.length ? `·${tags.join('/')}` : ''}`, e);
     });
     components.push(menu(
-      `relay:switch:eff:${draft.draftId}`,
-      '选择思考强度',
+      `relay:switch:${orchestrated ? 'plane' : 'eff'}:${draft.draftId}`,
+      orchestrated ? 'Planner 思考强度' : '选择思考强度',
       effortItems,
       1,
       null,
-      draft.effort ? tokenFor(draft.effort) : ''
+      selectedEffort ? tokenFor(selectedEffort) : ''
     ));
   }
 
@@ -495,6 +537,7 @@ export function switchHighCostConfirmPanel({
     `<#${channel}>`,
     '',
     `目标配置：**${target.engineText}** · **${target.modelText}** · **${target.effortText}**`,
+    ...(draft.orchestratorPlanner ? ['Planner 主模型：' + draft.orchestratorPlanner + ' · Executor 自动'] : []),
     `💸 ${highCostWarning}`,
   ];
   if (crossEngine) {
@@ -532,6 +575,7 @@ export function switchAppliedPanel({
   toModel,
   fromEffort,
   toEffort,
+  toPlanner,
   queued = false,
   crossEngine = false,
   handoffDetail = '',
@@ -541,6 +585,7 @@ export function switchAppliedPanel({
     `<#${channel}>`,
     `・引擎：${crossEngine ? `${labels(fromRuntime)} → **${labels(toRuntime)}**` : labels(toRuntime)}`,
     `・模型：${fromModel && fromModel !== toModel ? `${fromModel} → **${toModel || '默认'}**` : (toModel || '默认')}`,
+    ...(toPlanner ? ['・Planner 配置：' + toPlanner] : []),
     ...(toEffort || fromEffort ? [`・强度：${fromEffort !== toEffort ? `${fromEffort || '默认'} → **${toEffort || '默认'}**` : (toEffort || '默认')}`] : []),
     '',
     queued
@@ -559,12 +604,13 @@ export function switchAppliedPanel({
   };
 }
 
-export function switchRestoredPanel({ cfg, channel, restoredRuntime, restoredModel, restoredEffort }) {
+export function switchRestoredPanel({ cfg, channel, restoredRuntime, restoredModel, restoredEffort, restoredPlanner }) {
   const labels = resolveSwitchEngineLabels(cfg, [restoredRuntime]);
   const lines = [
     `<#${channel}>`,
     `・引擎：**${labels(restoredRuntime)}**`,
     ...(restoredModel ? [`・模型：${restoredModel}`] : []),
+    ...(restoredPlanner ? ['・Planner 配置：' + restoredPlanner] : []),
     ...(restoredEffort ? [`・强度：${EFFORT_LABELS[restoredEffort] || restoredEffort}`] : []),
     '',
     '🛟 已清理临时交接副本并无损切回原引擎与原会话。',

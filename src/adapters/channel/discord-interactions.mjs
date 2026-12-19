@@ -6,6 +6,9 @@ import { buildManagedHandoff, inspectHandoffReadiness } from '../../core/handoff
 import { collectQuota, resolveQuotaBins } from '../../core/quota.mjs';
 import { collectStatusSummary } from '../../core/status.mjs';
 import {
+  AGY_ORCHESTRATOR_VIRTUAL_ID,
+  buildAgySwitchPresentation,
+  isAgyOrchestratorModel,
   checkSameEngineOverrideCompatibility,
   getEngineCatalog,
   getHighCostWarning,
@@ -17,7 +20,7 @@ import { trackedRest } from './discord-rest.mjs';
 
 import {
   digest, tokenFor, resolveToken, flowModel, flowPanel, taskPanel,
-  switchDraftPanel, switchHighCostConfirmPanel, switchAppliedPanel, switchRestoredPanel, switchReopenRow,
+  switchDesktopReadOnlyPanel, switchDraftPanel, switchHighCostConfirmPanel, switchAppliedPanel, switchRestoredPanel, switchReopenRow,
   statusPanel, buildQuotaEmbed, buildQuotaButtons,
 } from './discord-panels.mjs';
 export { buildStatusEmbed, buildQuotaEmbed } from './discord-panels.mjs';
@@ -170,6 +173,7 @@ function serializeSwitchDraft(draft) {
     originRuntime: String(draft.originRuntime || ''),
     engine: String(draft.engine || ''),
     model: String(draft.model || ''),
+    orchestratorPlanner: String(draft.orchestratorPlanner || '').trim(),
     effort: String(draft.effort || ''),
     engPage: Number(draft.engPage || 1),
     modPage: Number(draft.modPage || 1),
@@ -198,6 +202,7 @@ function computeSwitchConfigVersion(cfg, clone, userId, isOwner) {
         model: o.model || '',
         effort: o.reasoning_effort ?? o.effort ?? '',
         allowed_models: o.allowed_models ?? null,
+        orchestrator_planner: o.orchestrator_planner ?? '',
         allowed_efforts: o.allowed_efforts ?? null,
         supported_efforts: o.supported_efforts ?? null,
         model_efforts: o.model_efforts ?? null,
@@ -228,6 +233,7 @@ function loadSwitchDraft({ store, switchDrafts, draftId }) {
   const picked = disk && (!mem || Number(disk.seq || 1) >= Number(mem.seq || 1))
     ? { ...disk, ...(mem?.applying ? { applying: true } : {}) }
     : mem ? { ...mem } : null;
+  if (picked) picked.orchestratorPlanner = String(picked.orchestratorPlanner || '').trim();
   return picked;
 }
 
@@ -329,6 +335,49 @@ async function routeTask({ interaction, cfg, store, id, scope }) {
   return render(filter, 1);
 }
 
+function selectAgyOption(draft, catalog, opts, action, token) {
+  const { models, planners, selected } = buildAgySwitchPresentation(catalog, opts);
+  const pick = ids => resolveToken(ids, token);
+  const current = planners.find(p => p.model === draft.model);
+  const group = selected(draft.model);
+  const setPlanner = (planner, variant) => {
+    requireValid(planner && variant);
+    draft.model = planner.model;
+    draft.orchestratorPlanner = variant.id;
+    draft.effort = '';
+  };
+  if (action === 'planm') {
+    requireValid(isAgyOrchestratorModel(draft.model));
+    const family = pick(planners.map(p => p.family));
+    const planner = planners.find(p => p.family === family);
+    setPlanner(planner, planner.variants.find(v => v.id === draft.orchestratorPlanner) || planner.variants[0]);
+  } else if (action === 'plane') {
+    requireValid(current);
+    const effort = pick(current.efforts);
+    setPlanner(current, current.variants.find(v => v.effort === effort));
+  } else if (action === 'eff') {
+    requireValid(group && !isAgyOrchestratorModel(draft.model));
+    const effort = pick(group.efforts || []);
+    if (group.variants) draft.model = group.variants.find(v => v.effort === effort).id;
+    else draft.effort = effort;
+  } else {
+    const id = pick(models.map(m => m.id));
+    if (id === AGY_ORCHESTRATOR_VIRTUAL_ID) {
+      const prior = draft.orchestratorPlanner || draft.model;
+      const planner = current || planners.find(p => p.variants.some(v => v.id === prior)) || planners[0];
+      setPlanner(planner, planner.variants.find(v => v.id === prior) || planner.variants[0]);
+    } else {
+      const entry = models.find(m => m.id === id);
+      draft.orchestratorPlanner = '';
+      draft.model = entry.variants?.find(v => v.id === draft.model)?.id
+        || entry.variants?.find(v => v.id === catalog.defaultModel)?.id
+        || entry.variants?.[0].id || id;
+      draft.effort = entry.variants || entry.embeddedEffort ? ''
+        : entry.efforts?.includes(draft.effort) ? draft.effort : entry.defaultEffort || entry.efforts?.[0] || '';
+    }
+  }
+}
+
 async function prepareSwitchView({ cfg, store, clone, draft, getCatalogFn, channel }) {
   const targets = listSwitchableAgents(cfg, clone, draft.userId, { isOwner: draft.isOwner });
   const catalog = await getCatalogFn(draft.engine, cfg.agents[draft.engine], { config: cfg });
@@ -343,6 +392,7 @@ async function prepareSwitchView({ cfg, store, clone, draft, getCatalogFn, chann
   const compat = checkSameEngineOverrideCompatibility(cfg.agents[draft.engine]?.runtime, {
     model: draft.model,
     effort: effortToCheck,
+    orchestratorPlanner: draft.orchestratorPlanner,
     catalog,
     agentCfg: cfg.agents[draft.engine],
   });
@@ -516,7 +566,7 @@ export async function handleDiscordInteraction({
       const scoped = /^relay:task:(?:view|refresh|archno|arch:(?:h:[a-f0-9]{12}|[^:]+)):[01]:(.+)$/.exec(customId);
       if (scoped && scoped[1] !== tokenFor(bindings[0])) return problem('⛔ 此机器人只能查看所属本尊的任务。', true);
     }
-    const select = /^relay:(flow:filter|task:owner|switch:(?:eng|mod|eff|rt)):/.test(customId);
+    const select = /^relay:(flow:filter|task:owner|switch:(?:eng|mod|eff|planm|plane|rt)):/.test(customId);
     const { component_type, values } = interaction.data;
     if (customId.length > 100 || (component_type != null && component_type !== (select ? 3 : 2)) ||
         (!select && values !== undefined)) return problem(expired);
@@ -611,6 +661,20 @@ export async function handleDiscordInteraction({
       return { handled: true, authorized: true, error: content };
     };
     const clone = channelId && store?.findCloneByThread?.(channelId);
+    if (!clone && !id && channelId) {
+      const binding = liveCfg.channels?.discord?.bindings?.find(b =>
+        b?.enabled !== false && String(b?.channel_id) === channelId &&
+        liveCfg.agents?.[b.agent]?.runtime === 'wait-queue' &&
+        botBindings.some(active => active.enabled !== false && active.agent === b.agent &&
+          String(active.channel_id) === channelId && active.bot_token_ref === b.bot_token_ref));
+      if (binding) {
+        const card = switchDesktopReadOnlyPanel(binding.agent, liveCfg.agents[binding.agent],
+          store?.getListenerStatus?.(binding.agent));
+        await respondCallback({ type: INTERACTION_CALLBACK_CHANNEL_MESSAGE,
+          data: { ...card, flags: EPHEMERAL_FLAG, allowed_mentions: { parse: [] } } });
+        return result;
+      }
+    }
     if (!clone || clone.status === 'archived') {
       return problem(id ? expired : '⚠️ 此频道未绑定活跃任务分身，请在任务 Thread 内使用 /switch。');
     }
@@ -654,7 +718,7 @@ export async function handleDiscordInteraction({
       latestSwitchOpSeq.set(draftId, 1);
       saveSwitchDraft({ store, switchDrafts, draft, now });
     } else {
-      const m = /^relay:switch:(eng|mod|eff|apply|step2|confirm|back|restore|unqueue|cancel):([a-f0-9]{12})(?::([1-9]\d*))?$/.exec(id);
+      const m = /^relay:switch:(eng|mod|eff|planm|plane|apply|step2|confirm|back|restore|unqueue|cancel):([a-f0-9]{12})(?::([1-9]\d*))?$/.exec(id);
       if (!m) return problemWithReopen(expired);
       parsedAction = m[1];
       const draftId = m[2];
@@ -706,7 +770,7 @@ export async function handleDiscordInteraction({
         deleteSwitchDraft({ store, switchDrafts, draftId, now });
         return problemWithReopen('⚠️ 该分身的执行引擎已发生变化，原切换草稿已安全作废，请点击下方按钮重新打开安全预览。');
       }
-      if (['mod', 'eff', 'step2', 'apply', 'confirm'].includes(parsedAction)
+      if (['mod', 'eff', 'planm', 'plane', 'step2', 'apply', 'confirm'].includes(parsedAction)
         && (!liveCfg.agents?.[draft.engine] || !targets.includes(draft.engine))) {
         deleteSwitchDraft({ store, switchDrafts, draftId, now });
         return problemWithReopen('⚠️ 目标引擎已失效或无权限，请点击下方按钮重新打开安全预览。');
@@ -718,7 +782,7 @@ export async function handleDiscordInteraction({
       if (parsedAction === 'confirm' && Number(draft.confirmedStep2Seq || 0) !== draftSeq) {
         return problemWithReopen('⚠️ 尚未完成当前配置的高耗额二次确认，请重新执行确认或重开面板。');
       }
-      if (['eng', 'mod', 'eff', 'back'].includes(parsedAction)) {
+      if (['eng', 'mod', 'eff', 'planm', 'plane', 'back'].includes(parsedAction)) {
         opSeq = Math.max(draftSeq, Number(latestSwitchOpSeq.get(draftId) || 0)) + 1;
         latestSwitchOpSeq.set(draftId, opSeq);
         draft = { ...draft, seq: opSeq, confirmedStep2Seq: 0, isOwner: owner, updatedAt: now };
@@ -760,6 +824,7 @@ export async function handleDiscordInteraction({
         const curCat = await getCatalogFn(draft.engine, liveCfg.agents[draft.engine], { config: liveCfg });
         const curEff = resolveEffectiveCloneSettings(liveClone, liveCfg.agents[liveClone.runtime_agent], curCat);
         draft.model = curEff.model.value;
+        draft.orchestratorPlanner = curEff.orchestratorPlanner;
         draft.effort = curEff.modelEntry?.embeddedEffort ? '' : curEff.effort.value;
         if (Number(latestSwitchOpSeq.get(draft.draftId) || 1) === opSeq) {
           saveSwitchDraft({ store, switchDrafts, draft, minSeq: opSeq });
@@ -779,12 +844,13 @@ export async function handleDiscordInteraction({
           restoredRuntime: restored.runtime_agent,
           restoredModel: restored.model,
           restoredEffort: restored.reasoning_effort,
+          restoredPlanner: restored.orchestrator_planner,
         }));
         store?.recordMetric?.('slash_ok', 1);
         return result;
       }
 
-      if (parsedAction === 'eng' || parsedAction === 'mod' || parsedAction === 'eff') {
+      if (['eng', 'mod', 'eff', 'planm', 'plane'].includes(parsedAction)) {
         const values = interaction.data?.values;
         if (!Array.isArray(values) || values.length !== 1) throw new Error('invalid switch selection');
         const nav = /^__opt(?:prev|next):(\d+)$/.exec(values[0]);
@@ -800,14 +866,23 @@ export async function handleDiscordInteraction({
               if (nextEngine === liveClone.runtime_agent) {
                 const eff = resolveEffectiveCloneSettings(liveClone, liveCfg.agents[nextEngine], nextCat);
                 draft.model = eff.model.value;
+                draft.orchestratorPlanner = eff.orchestratorPlanner;
                 draft.effort = eff.modelEntry?.embeddedEffort ? '' : eff.effort.value;
               } else {
                 const m = nextCat.models.find(x => x.id === nextCat.defaultModel) || nextCat.models[0];
                 draft.model = m?.id || '';
+                draft.orchestratorPlanner = isAgyOrchestratorModel(draft.model)
+                  ? liveCfg.agents[nextEngine].runtime_options?.orchestrator_planner || '' : '';
                 const cfgEff = String(liveCfg.agents[nextEngine]?.runtime_options?.reasoning_effort || '').trim().toLowerCase();
-                draft.effort = m?.embeddedEffort ? '' : (cfgEff && m?.efforts?.includes(cfgEff) ? cfgEff : (m?.defaultEffort || ''));
+                draft.effort = m?.embeddedEffort || isAgyOrchestratorModel(draft.model) ? '' : (cfgEff && m?.efforts?.includes(cfgEff) ? cfgEff : (m?.defaultEffort || ''));
               }
             }
+          }
+        } else if (liveCfg.agents[draft.engine].runtime === 'agy-cli') {
+          if (nav && parsedAction === 'mod') draft.modPage = Number(nav[1]);
+          else {
+            const cat = await getCatalogFn(draft.engine, liveCfg.agents[draft.engine], { config: liveCfg });
+            selectAgyOption(draft, cat, liveCfg.agents[draft.engine].runtime_options, parsedAction, values[0]);
           }
         } else if (parsedAction === 'mod') {
           if (nav) {
@@ -829,6 +904,7 @@ export async function handleDiscordInteraction({
           }
         } else {
           const cat = await getCatalogFn(draft.engine, liveCfg.agents[draft.engine], { config: liveCfg });
+          requireValid(parsedAction === 'eff');
           const entry = cat.models.find(m => m.id === draft.model);
           const allowedEff = entry && !entry.embeddedEffort ? (entry.efforts || []) : [];
           draft.effort = resolveToken(allowedEff, values[0]);
@@ -858,7 +934,8 @@ export async function handleDiscordInteraction({
       const crossEngine = draft.engine !== liveClone.runtime_agent;
       const curEffVal = view.currentEffective.modelEntry?.embeddedEffort ? '' : view.currentEffective.effort.value;
       const nextEffVal = view.catalog.models.find(m => m.id === draft.model)?.embeddedEffort ? '' : draft.effort;
-      const dirty = crossEngine || draft.model !== view.currentEffective.model.value || nextEffVal !== curEffVal;
+      const dirty = crossEngine || draft.model !== view.currentEffective.model.value || nextEffVal !== curEffVal
+        || draft.orchestratorPlanner !== view.currentEffective.orchestratorPlanner;
       if (!dirty || !view.compat.ok || (crossEngine && !view.readiness.ready)) {
         await patchOriginal(view.panel);
         return result;
@@ -882,30 +959,11 @@ export async function handleDiscordInteraction({
 
       // Apply / Confirm
       if (liveClone.status === 'running') {
-        await store.setPendingCloneSwitch(liveClone.clone_id, crossEngine
-          ? { kind: 'cross_engine', toRuntime: draft.engine, model: draft.model, reasoning_effort: nextEffVal }
-          : { kind: 'same_engine', model: draft.model, reasoning_effort: nextEffVal });
-        deleteSwitchDraft({ store, switchDrafts, draftId: draft.draftId });
-        await patchOriginal(switchAppliedPanel({
-          cfg: liveCfg,
-          channel: channelId,
-          fromRuntime: liveClone.runtime_agent,
-          toRuntime: draft.engine,
-          fromModel: view.currentEffective.model.value,
-          toModel: draft.model,
-          fromEffort: curEffVal,
-          toEffort: nextEffVal,
-          queued: true,
-          crossEngine,
-        }));
-        store?.recordMetric?.('slash_ok', 1);
-        return result;
-      }
-
-      if (!crossEngine) {
-        await store.updateClonePreferences(liveClone.clone_id, {
+        await store.setPendingCloneSwitch(liveClone.clone_id, {
+          ...(crossEngine ? { kind: 'cross_engine', toRuntime: draft.engine } : { kind: 'same_engine' }),
           model: draft.model,
           reasoning_effort: nextEffVal,
+          orchestrator_planner: draft.orchestratorPlanner,
         });
         deleteSwitchDraft({ store, switchDrafts, draftId: draft.draftId });
         await patchOriginal(switchAppliedPanel({
@@ -917,6 +975,31 @@ export async function handleDiscordInteraction({
           toModel: draft.model,
           fromEffort: curEffVal,
           toEffort: nextEffVal,
+          toPlanner: draft.orchestratorPlanner,
+          queued: true,
+          crossEngine,
+        }));
+        store?.recordMetric?.('slash_ok', 1);
+        return result;
+      }
+
+      if (!crossEngine) {
+        await store.updateClonePreferences(liveClone.clone_id, {
+          model: draft.model,
+          reasoning_effort: nextEffVal,
+          orchestrator_planner: draft.orchestratorPlanner,
+        });
+        deleteSwitchDraft({ store, switchDrafts, draftId: draft.draftId });
+        await patchOriginal(switchAppliedPanel({
+          cfg: liveCfg,
+          channel: channelId,
+          fromRuntime: liveClone.runtime_agent,
+          toRuntime: draft.engine,
+          fromModel: view.currentEffective.model.value,
+          toModel: draft.model,
+          fromEffort: curEffVal,
+          toEffort: nextEffVal,
+          toPlanner: draft.orchestratorPlanner,
           queued: false,
           crossEngine: false,
         }));
@@ -950,6 +1033,7 @@ export async function handleDiscordInteraction({
         handoffPath: handoffRes.handoffPath,
         model: draft.model,
         reasoningEffort: nextEffVal,
+        orchestratorPlanner: draft.orchestratorPlanner,
         managedHandoff: true,
         preserveSourceSession: true,
       });
@@ -963,6 +1047,7 @@ export async function handleDiscordInteraction({
         toModel: draft.model,
         fromEffort: curEffVal,
         toEffort: nextEffVal,
+        toPlanner: draft.orchestratorPlanner,
         queued: false,
         crossEngine: true,
         handoffDetail: handoffRes.mode === 'copy_user_handoff'

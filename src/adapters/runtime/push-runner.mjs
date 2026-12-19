@@ -9,6 +9,10 @@ import { readValidatedManagedHandoff } from '../../core/handoff.mjs';
 import { isPidAlive } from '../../core/proc.mjs';
 import { RuntimeAdapter } from '../interfaces.mjs';
 
+export function isAgyOrchestratorModel(model) {
+  return /^gemini-pro-orchestrator(?:-neon)?$/i.test(model);
+}
+
 export function detectEmbeddedEffort(modelId, label = '') {
   const idMatch = String(modelId || '').trim().match(/-(none|low|medium|high|xhigh|max)$/i);
   if (idMatch) return idMatch[1].toLowerCase();
@@ -943,6 +947,7 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
               Object.assign(patch, {
                 model: cur.pending_switch.model ?? cur.model,
                 reasoning_effort: cur.pending_switch.reasoning_effort ?? cur.reasoning_effort,
+                orchestrator_planner: cur.pending_switch.orchestrator_planner ?? cur.orchestrator_planner,
                 pending_switch: null,
               });
             }
@@ -962,11 +967,13 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
               patch.handoff_source_runtime = '';
               patch.handoff_source_model = '';
               patch.handoff_source_effort = '';
+              patch.handoff_source_orchestrator_planner = '';
             }
           }
           if (cur.pending_switch?.kind === 'same_engine') {
             patch.model = cur.pending_switch.model ?? cur.model;
             patch.reasoning_effort = cur.pending_switch.reasoning_effort ?? cur.reasoning_effort;
+            patch.orchestrator_planner = cur.pending_switch.orchestrator_planner ?? cur.orchestrator_planner;
             patch.pending_switch = null;
           } else if (!aborted && cur.pending_switch?.kind === 'cross_engine') {
             pendingSwitch = cur.pending_switch;
@@ -1019,10 +1026,11 @@ export class PushRuntimeAdapter extends RuntimeAdapter {
         const clonePrefs = {};
         if (clone?.model) clonePrefs.model = clone.model;
         if (clone?.reasoning_effort) clonePrefs.reasoning_effort = clone.reasoning_effort;
+        if (clone?.orchestrator_planner) clonePrefs.orchestrator_planner = clone.orchestrator_planner;
         let buildItems = items;
         if (Object.keys(clonePrefs).length > 0 && items.length > 0) {
-          let ovIdx = items.findLastIndex((it) => it?.meta?.runtime_overrides && typeof it.meta.runtime_overrides === 'object' && !Array.isArray(it.meta.runtime_overrides));
-          if (ovIdx < 0) ovIdx = items.length - 1;
+          let ovIdx = items.findLastIndex((it) => it?.thread_id?.trim() === lastThreadId && it?.meta?.runtime_overrides && typeof it.meta.runtime_overrides === 'object' && !Array.isArray(it.meta.runtime_overrides));
+          if (ovIdx < 0) ovIdx = items.findLastIndex(it => it.thread_id?.trim() === lastThreadId);
           buildItems = items.map((it, idx) => idx !== ovIdx ? it : {
             ...it,
             meta: {

@@ -1,7 +1,9 @@
+import { readFile } from 'node:fs/promises';
 import { expandPath } from '../../core/config.mjs';
 import {
   canonicalPath,
   detectEmbeddedEffort,
+  isAgyOrchestratorModel,
   isEffortAllowed,
   isModelAllowed,
   latestThreadId,
@@ -94,7 +96,19 @@ export function resolveAgyCliOverrides(agentCfg, items = []) {
     }
     effort = reqEffort;
   }
-  if (detectEmbeddedEffort(model)) {
+  const orchestrated = isAgyOrchestratorModel(model);
+  const rawPlanner = orchestrated ? (overrides.orchestrator_planner ?? opts.orchestrator_planner ?? '') : '';
+  const planner = typeof rawPlanner === 'string' ? rawPlanner.trim() : null;
+  if (planner === null || (planner && (
+    !/^[a-z0-9][a-z0-9._-]+$/i.test(planner) || isAgyOrchestratorModel(planner)
+    || !isModelAllowed(planner, opts.allowed_models)
+    || !isEffortAllowed(detectEmbeddedEffort(planner), opts.allowed_efforts)
+  ))) throw new Error('agy-cli override rejected: invalid or disallowed orchestrator_planner');
+  const embedded = detectEmbeddedEffort(model);
+  if (embedded && !isEffortAllowed(embedded, opts.allowed_efforts)) {
+    throw new Error('agy-cli override rejected: embedded effort is not in allowed_efforts');
+  }
+  if (orchestrated || embedded) {
     effort = '';
   } else if (effort && !isEffortAllowed(effort, opts.allowed_efforts)) {
     throw new Error(`agy-cli override rejected: effort "${effort}" is not in allowed_efforts`);
@@ -126,6 +140,7 @@ export function resolveAgyCliOverrides(agentCfg, items = []) {
     add_dirs: addDirs,
     model,
     effort,
+    orchestrator_planner: planner,
     ephemeral,
     timeout_ms: timeoutMs,
   };
@@ -190,7 +205,17 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
     if (opts.project) {
       args.push('--project', String(opts.project));
     }
-    if (opts.settings) {
+    if (effective.orchestrator_planner) {
+      const raw = String(opts.settings || '{}').trim();
+      const settings = JSON.parse(raw.startsWith('{') ? raw : await readFile(expandPath(raw), 'utf8'));
+      const object = value => value && typeof value === 'object' && !Array.isArray(value);
+      if (!object(settings) || ('orchestrator' in settings && !object(settings.orchestrator))) {
+        throw new Error('agy-cli config error: expected object settings and orchestrator');
+      }
+      args.push('--settings', JSON.stringify({
+        ...settings, orchestrator: { ...settings.orchestrator, planner: effective.orchestrator_planner },
+      }));
+    } else if (opts.settings) {
       args.push('--settings', String(opts.settings));
     }
     if (opts.print_timeout) {
@@ -204,6 +229,9 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
     }
     if (Array.isArray(opts.extra_args)) {
       for (const a of opts.extra_args) {
+        if (isAgyOrchestratorModel(effective.model) && /^--effort(?:=|$)/.test(a)) {
+          throw new Error('agy-cli config error: Orchestrator does not support --effort');
+        }
         if (a !== undefined && a !== null) args.push(String(a));
       }
     }

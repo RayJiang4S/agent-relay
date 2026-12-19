@@ -19,6 +19,9 @@ import {
 import { RelayStateStore } from '../src/core/state.mjs';
 import {
   buildAgySwitchPresentation,
+  classifySwitchConfirmation,
+  DEFAULT_AGY_CROSS_MODEL,
+  DEFAULT_AGY_CROSS_PLANNER,
   inferAgyOrchestratorModelId,
   resolveAgyPlannerFamily,
   checkSameEngineOverrideCompatibility,
@@ -767,9 +770,11 @@ test('switch draft recovers across daemon reload, renews sliding 15m TTL, invali
   assert.match(cfgInvalid.body.content, /配置已在重载后变更/);
   assert.equal(cfgInvalid.body.components[0].components[0].custom_id, 'relay:switch:reopen');
 
-  // 6. Fast consecutive clicks with slow older catalog vs fast newer catalog: older response must NOT overwrite newer preview or disk
+  // 6. Slow engine switch immediately disables stale controls with loading panel, rejects stale clicks, and fast click on latest card supersedes cleanly
   const pRace = await runOnProcess({ store: storeC, switchDrafts: new Map(), cfg: cfg1, name: 'switch' });
   const engRace = pRace.body.components[0].components[0].custom_id;
+  const oldModRace = pRace.body.components[1].components[0].custom_id;
+  const oldApplyRace = pRace.body.components.flatMap(r => r.components).find(b => b.custom_id?.startsWith('relay:switch:apply:')).custom_id;
   const raceDraftId = /relay:switch:eng:([a-f0-9]{12}):/.exec(engRace)[1];
   const draftsRace = new Map();
   const slowClick = runOnProcess({
@@ -777,11 +782,25 @@ test('switch draft recovers across daemon reload, renews sliding 15m TTL, invali
     delays: { 'agy-claude': 120 },
   });
   await new Promise(r => setTimeout(r, 15));
+  // Stale seq=1 model/engine/apply controls are immediately rejected while new engine loads
+  const staleModClick = await runOnProcess({ store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: oldModRace, values: ['gpt-6.4-sol'] });
+  assert.equal(staleModClick.body.flags, 64);
+  assert.match(staleModClick.body.content, /已更新|已过期/);
+  const staleApplyClick = await runOnProcess({ store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: oldApplyRace });
+  assert.equal(staleApplyClick.body.flags, 64);
+  assert.match(staleApplyClick.body.content, /已更新|已过期/);
+  // Fast click arrives via loading card's seq=2 engine menu
   const fastClick = runOnProcess({
-    store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: engRace, values: ['grok-worker'],
+    store: storeC, switchDrafts: draftsRace, cfg: cfg1, name: `relay:switch:eng:${raceDraftId}:1:2`, values: ['grok-worker'],
     delays: { 'grok-worker': 5 },
   });
   const [slowOut, fastOut] = await Promise.all([slowClick, fastClick]);
+  const loadingAck = slowOut.calls[0]?.body;
+  assert.equal(loadingAck.type, 7);
+  assert.equal(loadingAck.data.components[0].components[0].disabled, undefined);
+  assert.equal(loadingAck.data.components[1].components[0].disabled, true);
+  assert.equal(loadingAck.data.components[2].components[0].disabled, true);
+  assert.equal(loadingAck.data.components[3].components[0].disabled, true);
   assert.equal(slowOut.patch, null, 'superseded slow click must skip PATCH @original');
   assert.ok(fastOut.patch, 'latest fast click updates card cleanly');
   assert.match(fastOut.body.embeds[0].description, /Grok Build/);
@@ -836,12 +855,25 @@ const control = (card, action) => card.components.flatMap(row => row.components)
 const task = { clone_id: 'worker/a', owner: 'worker', runtime_agent: 'worker', channel_id: 'task', thread_id: 'task', status: 'waiting' };
 
 test('desktop switch is private, read-only and scoped to the active bot', async t => {
-  const { invoke, binding } = switchFixture(t);
+  const { store, invoke, binding } = switchFixture(t);
+  const techLeakRe = /PID|wait-queue|listening|busy_grace|conversation:\/\/|ref-test|安全域|trust_domain/i;
+  await store.writeListenerState('desktop', { pid: process.pid, armed_at: Date.now() });
   const card = await invoke('switch', null, 'main');
   assert.equal(card.flags, 64);
   assert.equal(card.components, undefined);
-  assert.match(card.embeds[0].title, /只读/);
-  assert.match(card.embeds[0].description, /wait-queue.*ref-test.*模型未知.*不猜测/s);
+  assert.equal(card.embeds[0].title, 'Desktop 主频道 · 只读');
+  assert.match(card.embeds[0].description, /Desktop · AGY 桌面版 · 在线.*当前模型请在 AGY 桌面端查看或切换.*要单独调整分身，请在任务 Thread 中使用 \/switch/s);
+  assert.doesNotMatch(card.embeds[0].title + '\n' + card.embeds[0].description, techLeakRe);
+
+  await store.writeListenerState('desktop', { busy_until: Date.now() + 30_000 });
+  const busyCard = await invoke('switch', null, 'main');
+  assert.match(busyCard.embeds[0].description, /AGY 桌面版 · 处理中/);
+  assert.doesNotMatch(busyCard.embeds[0].description, techLeakRe);
+
+  await store.writeListenerState('desktop', { busy_until: Date.now() - 1000 });
+  const offlineCard = await invoke('switch', null, 'main');
+  assert.match(offlineCard.embeds[0].description, /AGY 桌面版 · 离线/);
+
   assert.match((await invoke('switch', null, 'main', 'reader')).content, /仅 Owner/);
   assert.match((await invoke('switch', null, 'other')).content, /未绑定/);
   assert.match((await invoke('switch', null, 'main', 'admin', { ...binding, bot_token_ref: 'other' })).content, /未绑定/);
@@ -867,7 +899,7 @@ test('coordinator bot /switch reads peer desktop and CLI main channels safely wi
   ];
   initConfig.agents = {
     coord: { runtime: 'wait-queue', name: '协调员', trust_domain: 'personal' },
-    'desktop-b': { runtime: 'wait-queue', name: '桌面成员B', trust_domain: 'personal' },
+    'desktop-b': { runtime: 'wait-queue', name: '🧪 桌面成员B', trust_domain: 'personal' },
     desktop: { runtime: 'wait-queue', name: '桌面成员A', trust_domain: 'personal' },
     'cli-fixed': { runtime: 'agy-cli', name: 'CLI固定', trust_domain: 'personal', runtime_options: { model: 'gemini-4-neon-high', reasoning_effort: 'high' } },
     'cli-unfixed': { runtime: 'agy-cli', name: 'CLI未固定', trust_domain: 'family_restricted' },
@@ -896,19 +928,24 @@ test('coordinator bot /switch reads peer desktop and CLI main channels safely wi
     return { res, body: calls.at(-1)?.data || calls.at(-1) };
   };
 
+  const forbiddenDetails = /PID|wait-queue|listening|conversation:\/\/|安全域|agy-cli/i;
   for (const ch of ['ch-coord', 'ch-b', 'ch-cli-fixed', 'ch-cli-unfixed']) {
     const out = await call({ channel_id: ch });
     assert.equal(out.res.handled, true);
     assert.equal(out.body.flags, 64);
     assert.equal(out.body.components, undefined);
-    assert.match(out.body.embeds[0].title, /只读/);
+    assert.match(out.body.embeds[0].title, /主频道 · 只读$/);
+    assert.doesNotMatch(out.body.embeds[0].title + '\n' + out.body.embeds[0].description, forbiddenDetails);
   }
   const bCard = await call({ channel_id: 'ch-b' });
-  assert.match(bCard.body.embeds[0].description, /桌面成员B.*AGY Desktop · wait-queue.*模型未知.*不猜测/s);
+  assert.equal(bCard.body.embeds[0].title, '🧪 桌面成员B 主频道 · 只读');
+  assert.match(bCard.body.embeds[0].description, /🧪 桌面成员B · AGY 桌面版 · (在线|离线|处理中|状态未知).*当前模型请在 AGY 桌面端查看或切换.*要单独调整分身，请在任务 Thread 中使用 \/switch/s);
   const fixedCard = await call({ channel_id: 'ch-cli-fixed' });
-  assert.match(fixedCard.body.embeds[0].description, /CLI固定.*gemini-4-neon-high.*不允许从主频道修改配置或切换引擎/s);
+  assert.equal(fixedCard.body.embeds[0].title, 'CLI固定 主频道 · 只读');
+  assert.match(fixedCard.body.embeds[0].description, /CLI固定 · AGY CLI · 就绪.*默认模型：gemini-4-neon-high（仅配置默认值，非实际运行回执）.*默认思考强度：高（high）（仅配置默认值）.*要单独调整分身，请在任务 Thread 中使用 \/switch/s);
   const unfixedCard = await call({ channel_id: 'ch-cli-unfixed' });
-  assert.match(unfixedCard.body.embeds[0].description, /CLI未固定.*未固定（实际运行模型未知，不猜测）.*仅 Thread 任务分身内可执行 \/switch/s);
+  assert.equal(unfixedCard.body.embeds[0].title, 'CLI未固定 主频道 · 只读');
+  assert.match(unfixedCard.body.embeds[0].description, /CLI未固定 · AGY CLI · 就绪.*默认模型：未固定（实际运行模型未单独回传，不猜测）.*要单独调整分身，请在任务 Thread 中使用 \/switch/s);
 
   // Rejections: non-coordinator bot, non-owner, DM, cross-guild, unmapped channel, ambiguous, disabled, denied target, forged button
   assert.match((await call({ channel_id: 'ch-b', botBindings: [cliFixedBinding] })).body.content, /未绑定/);
@@ -930,7 +967,7 @@ test('coordinator bot /switch reads peer desktop and CLI main channels safely wi
   };
   const partialOk = await call({ channel_id: 'ch-b', map: partialGuilds, resolveChannelGuildFn: resolveMock });
   assert.equal(partialOk.body.flags, 64);
-  assert.match(partialOk.body.embeds[0].description, /桌面成员B/);
+  assert.match(partialOk.body.embeds[0].description, /🧪 桌面成员B/);
   assert.equal(verifiedCalls.length, 1);
   assert.deepEqual(verifiedCalls[0], { agent: 'desktop-b', token: 'tok-b', channelId: 'ch-b' });
   // Second call hits cached partialGuilds without re-querying
@@ -947,7 +984,8 @@ test('AGY menus group exact variants, filter planners, and cancel without mutati
   let card = await invoke();
   const pick = async (action, value) => card = await invoke(control(card, action).custom_id, value);
   const models = control(card, 'mod').options;
-  assert.equal(models.filter(o => /Orchestrator.*高耗/.test(o.label)).length, 1);
+  assert.equal(models.filter(o => /Orchestrator/.test(o.label)).length, 1);
+  assert.equal(models.filter(o => /Orchestrator.*高耗/.test(o.label)).length, 0);
   assert.ok(models.some(o => o.value === 'standalone'));
   await pick('mod', 'claude-sonnet-5-5');
   await pick('eff', 'high');
@@ -1056,7 +1094,7 @@ test('planner families require both allowed entries, and pagination stays inside
   const second = await invoke(control(next, 'mod').custom_id, '__optnext:2');
   assert.equal(second.components.length, 5);
   assert.ok(control(second, 'mod').options.length <= 25);
-  assert.match(control(second, 'mod').custom_id, /:2$/);
+  assert.match(control(second, 'mod').custom_id, /:2:\d+$/);
   assert.equal(control(second, 'plane').options.find(o => o.default).value, 'medium');
 });
 
@@ -1077,4 +1115,365 @@ test('immediate planner confirmation persists only on the selected clone and cle
   await click('apply');
   assert.equal(getClone(store, task.clone_id).model, medium);
   assert.equal(getClone(store, task.clone_id).orchestrator_planner, '');
+});
+
+test('switch engine lock: cache-hit instant type-7 update, failure recovery with back button, and superseded failure isolation', async t => {
+  clearSwitchCatalogCache();
+  t.after(() => clearSwitchCatalogCache());
+  const binDir = makeFakeBinDir(t);
+  const codexBin = makeExecutable(binDir, 'codex', `#!/usr/bin/env node
+const rl = require('node:readline').createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.id === 1) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }) + '\\n');
+  if (m.id === 2) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 2, result: { data: [
+    { id: 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra', isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+  ] } }) + '\\n');
+});
+`);
+  const grokBin = makeExecutable(binDir, 'grok', `#!/usr/bin/env node
+if (process.argv[2] === 'models') process.stdout.write('Default model: grok-4.7\\n* grok-4.7 (default)\\n');
+`);
+  const { store } = makeTempStore(t, 'relay-switch-cache-');
+  const cfg = {
+    users: { owner1: { role: 'owner', allowed_agents: ['*'] } },
+    channels: { discord: { bindings: [{ agent: 'main-lead', channel_id: 'ch-1', bot_token_ref: 'tok-1' }] } },
+    agents: {
+      'main-lead': { runtime: 'wait-queue', trust_domain: 'work' },
+      'codex-astra': { runtime: 'codex-exec', trust_domain: 'work', runtime_options: { command: codexBin, model: 'gpt-6.3-astra', reasoning_effort: 'medium' } },
+      'grok-worker': { runtime: 'grok-cli', trust_domain: 'work', runtime_options: { command: grokBin, model: 'grok-4.7' } },
+    },
+  };
+  await store.upsertClone({ clone_id: 'main-lead/cache-1', owner: 'main-lead', runtime_agent: 'codex-astra', thread_id: 'thr-cache', channel_id: 'thr-cache', trust_domain: 'work', status: 'waiting' });
+
+  // Warm catalog cache for both engines cleanly
+  await getEngineCatalog('codex-astra', cfg.agents['codex-astra'], { config: cfg });
+  await getEngineCatalog('grok-worker', cfg.agents['grok-worker'], { config: cfg });
+
+  const drafts = new Map();
+  const fireReal = async (actionOrCmd, value) => {
+    const calls = [];
+    const comp = actionOrCmd !== 'switch';
+    await handleDiscordInteraction({
+      initConfig: cfg, store, botBindings: [{ agent: 'main-lead' }], switchDrafts: drafts,
+      interaction: {
+        id: 'ix-' + Math.random().toString(36).slice(2, 7),
+        application_id: 'app1', token: 'tok1', user: { id: 'owner1' }, channel_id: 'thr-cache',
+        type: comp ? 3 : 2, data: comp ? { custom_id: actionOrCmd, values: value ? [value] : undefined } : { name: 'switch' },
+      },
+      rest: async (method, route, _t, body) => { calls.push({ method, route, body }); return { ok: true }; },
+    });
+    const patch = calls.findLast(c => c.method === 'PATCH');
+    return { calls, ack: calls[0]?.body, body: patch ? patch.body : calls[0]?.body?.data };
+  };
+
+  const openRes = await fireReal('switch');
+  const engId = openRes.body.components[0].components[0].custom_id;
+  // Cache-hit engine switch responds in 1 round-trip with type 7 and full panel (0 PATCH calls)
+  const hitRes = await fireReal(engId, 'grok-worker');
+  assert.equal(hitRes.calls.length, 1);
+  assert.equal(hitRes.ack.type, 7);
+  assert.match(hitRes.body.embeds[0].description, /Codex → \*\*Grok Build\*\*/);
+  assert.match(hitRes.body.components[0].components[0].custom_id, /:2$/);
+
+  // Failure recovery & superseded error isolation with custom catalog fn
+  const runFailingSwitch = async (mode, overrides = {}) => {
+    const calls = [];
+    const comp = overrides.name !== 'switch';
+    await handleDiscordInteraction({
+      initConfig: cfg, store, botBindings: [{ agent: 'main-lead' }], switchDrafts: drafts,
+      getCatalogFn: async (agentId) => {
+        if (mode === 'fail-grok' && agentId === 'grok-worker') throw new Error('probe timeout');
+        if (mode === 'slow-fail-grok' && agentId === 'grok-worker') {
+          await new Promise(r => setTimeout(r, 80));
+          throw new Error('slow probe boom');
+        }
+        if (mode === 'slow-fail-grok' && agentId === 'codex-astra') {
+          await new Promise(r => setTimeout(r, 10));
+        }
+        return agentId === 'codex-astra'
+          ? { agentId, runtime: 'codex-exec', defaultModel: 'gpt-6.3-astra', models: [{ id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: ['medium'], defaultEffort: 'medium', embeddedEffort: '', isDefault: true }] }
+          : { agentId, runtime: 'grok-cli', defaultModel: 'grok-4.7', models: [{ id: 'grok-4.7', label: 'grok-4.7', efforts: [], embeddedEffort: '', isDefault: true }] };
+      },
+      interaction: {
+        id: 'ix-' + Math.random().toString(36).slice(2, 7),
+        application_id: 'app1', token: 'tok1', user: { id: 'owner1' }, channel_id: 'thr-cache',
+        type: comp ? 3 : 2, data: comp ? { custom_id: overrides.name, values: overrides.values } : { name: 'switch' },
+      },
+      rest: async (method, route, _t, body) => { calls.push({ method, route, body }); return { ok: true }; },
+    });
+    const patch = calls.findLast(c => c.method === 'PATCH');
+    return { calls, patch: patch?.body || null, body: patch ? patch.body : calls[0]?.body?.data };
+  };
+
+  const openFail = await runFailingSwitch('ok', { name: 'switch' });
+  const failEng = openFail.body.components[0].components[0].custom_id;
+  const failed = await runFailingSwitch('fail-grok', { name: failEng, values: ['grok-worker'] });
+  assert.match(failed.body.embeds[0].title, /切换操作失败/);
+  const backBtn = failed.body.components[0].components.find(b => b.custom_id.startsWith('relay:switch:back:'));
+  assert.ok(backBtn);
+  const recovered = await runFailingSwitch('ok', { name: backBtn.custom_id });
+  assert.match(recovered.body.embeds[0].description, /当前配置.*Codex/s);
+
+  // Slow failing engine switch superseded by fast healthy selection must not overwrite with error
+  const openSup = await runFailingSwitch('ok', { name: 'switch' });
+  const supEng1 = openSup.body.components[0].components[0].custom_id;
+  const supDraftId = /relay:switch:eng:([a-f0-9]{12}):/.exec(supEng1)[1];
+  const pSlowFail = runFailingSwitch('slow-fail-grok', { name: supEng1, values: ['grok-worker'] });
+  await new Promise(r => setTimeout(r, 15));
+  const pFastOk = runFailingSwitch('ok', { name: `relay:switch:eng:${supDraftId}:1:2`, values: ['codex-astra'] });
+  const [outSlowFail, outFastOk] = await Promise.all([pSlowFail, pFastOk]);
+  assert.equal(outSlowFail.patch, null);
+  assert.match(outFastOk.body.embeds[0].description, /Codex/);
+});
+
+test('cross-engine into AGY CLI defaults to Orchestrator Neon High (no --effort) and rejects Opus fallback when unavailable', async t => {
+  const { store } = makeTempStore(t, 'relay-agy-cross-default-');
+  const fullAgyCatalog = {
+    agentId: 'agy-claude', runtime: 'agy-cli', source: 'cli:agy models', defaultModel: 'claude-sonnet-5-5-medium',
+    models: parseAgyModelsOutput([
+      'gemini-4-neon-high\tGemini Neon (High)',
+      'gemini-4-neon-xhigh\tGemini Neon (XHigh)',
+      'gemini-4-neon-medium\tGemini Neon (Medium)',
+      'gemini-4-neon-low\tGemini Neon (Low)',
+      'gemini-pro-orchestrator-neon\tOrchestrator (Neon)',
+      'gemini-pro-orchestrator\tOrchestrator (Carbon)',
+      'gemini-4-carbon-medium\tGemini Carbon (Medium)',
+      'claude-opus-5-5-high\tClaude Opus 5.5 (High)',
+      'claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)',
+    ].join('\n')),
+  };
+  fullAgyCatalog.defaultModel = 'claude-sonnet-5-5-medium';
+  const makeCfg = (agyOpts = { model: 'claude-sonnet-5-5-medium' }, extraAgents = {}) => ({
+    users: { owner1: { role: 'owner', allowed_agents: ['*'] } },
+    channels: { discord: { bindings: [{ agent: 'main-lead', channel_id: 'ch-1', bot_token_ref: 'tok-1' }] } },
+    agents: {
+      'main-lead': { runtime: 'wait-queue', trust_domain: 'work' },
+      'codex-astra': { runtime: 'codex-exec', trust_domain: 'work', runtime_options: { model: 'gpt-6.3-astra', reasoning_effort: 'medium' } },
+      'agy-claude': { runtime: 'agy-cli', trust_domain: 'work', runtime_options: agyOpts },
+      ...extraAgents,
+    },
+  });
+  await store.upsertClone({ clone_id: 'main-lead/t1', owner: 'main-lead', runtime_agent: 'codex-astra', thread_id: 'thr-1', channel_id: 'thr-1', trust_domain: 'work', status: 'waiting' });
+  await store.upsertClone({ clone_id: 'main-lead/existing-agy', owner: 'main-lead', runtime_agent: 'agy-claude', model: 'claude-sonnet-5-5-medium', thread_id: 'thr-agy', channel_id: 'thr-agy', trust_domain: 'work', status: 'waiting' });
+  await store.writeListenerState('codex-astra', { thread_sessions: { 'thr-1': { session_id: 'sess-c' } } });
+
+  const invokeWith = async (cfg, catalogOverride, channel_id, name = 'switch', values) => {
+    const calls = [];
+    const comp = name !== 'switch';
+    await handleDiscordInteraction({
+      initConfig: cfg, store, botBindings: [{ agent: 'main-lead' }], switchDrafts: new Map(),
+      getCatalogFn: async (agentId) => {
+        if (agentId === 'codex-astra') {
+          return { agentId, runtime: 'codex-exec', defaultModel: 'gpt-6.3-astra', models: [{ id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: ['medium'], defaultEffort: 'medium', embeddedEffort: '', isDefault: true }] };
+        }
+        if (typeof catalogOverride === 'function') return catalogOverride(agentId);
+        return catalogOverride || fullAgyCatalog;
+      },
+      buildHandoffFn: async ({ store: s, clone }) => {
+        fs.mkdirSync(s.managedHandoffsDir(), { recursive: true });
+        const hp = path.join(s.managedHandoffsDir(), 'handoff-agy.md');
+        fs.writeFileSync(hp, '<!-- AGENT_RELAY_HANDOFF ' + JSON.stringify({ clone_id: clone.clone_id, thread_id: clone.thread_id, trust_domain: 'work' }) + ' -->\n交接摘要：测试。\n');
+        return { ok: true, handoffPath: hp, managed: true, mode: 'session_summary', bytes: 64 };
+      },
+      interaction: {
+        id: 'ix-' + Math.random().toString(36).slice(2, 7),
+        application_id: 'app1', token: 'tok1', user: { id: 'owner1' }, channel_id,
+        type: comp ? 3 : 2, data: comp ? { custom_id: name, values } : { name: 'switch' },
+      },
+      rest: async (method, route, _t, body) => { calls.push({ method, route, body }); return { ok: true }; },
+    });
+    const patch = calls.findLast(c => c.method === 'PATCH');
+    return patch ? patch.body : calls[0]?.body?.data;
+  };
+
+  // 1. Codex -> generic AGY CLI defaults to Orchestrator Neon + Planner Neon High (even though pool model is claude-sonnet-5-5-medium)
+  const cfgDefault = makeCfg({ model: 'claude-sonnet-5-5-medium' });
+  let card = await invokeWith(cfgDefault, null, 'thr-1');
+  card = await invokeWith(cfgDefault, null, 'thr-1', control(card, 'eng').custom_id, ['agy-claude']);
+  assert.match(card.embeds[0].description, /Codex → \*\*AGY CLI\*\*/);
+  assert.match(card.embeds[0].description, /编排模式：Orchestrator.*Planner 主模型：Neon（高（high） · gemini-4-neon-high）.*Executor 执行模型：自动/s);
+  assert.equal(control(card, 'mod').options.find(o => o.default)?.value, '__orchestrator__');
+  assert.equal(control(card, 'planm').options.find(o => o.default)?.value, 'neon');
+  assert.equal(control(card, 'plane').options.find(o => o.default)?.value, 'high');
+  assert.equal(getClone(store, 'main-lead/t1').runtime_agent, 'codex-astra');
+  assert.ok(control(card, 'step2'), 'orchestrator selection must require step2 high-cost confirmation');
+
+  // Complete step2 -> confirm and verify persisted state, reopen card, and exact built agy CLI args (no --effort)
+  card = await invokeWith(cfgDefault, null, 'thr-1', control(card, 'step2').custom_id);
+  const applied = await invokeWith(cfgDefault, null, 'thr-1', control(card, 'confirm').custom_id);
+  assert.match(applied.embeds[0].title, /已更新任务配置/);
+  const updated = getClone(store, 'main-lead/t1');
+  assert.equal(updated.runtime_agent, 'agy-claude');
+  assert.equal(updated.model, DEFAULT_AGY_CROSS_MODEL);
+  assert.equal(updated.orchestrator_planner, DEFAULT_AGY_CROSS_PLANNER);
+  assert.equal(updated.reasoning_effort, '');
+
+  const reopened = await invokeWith(cfgDefault, null, 'thr-1');
+  assert.match(reopened.embeds[0].description, /・引擎：AGY CLI.*・模型：Orchestrator \(Neon\).*・Planner：gemini-4-neon-high/s);
+  const built = await new AgyCliRuntimeAdapter().buildCommand({
+    agentCfg: cfgDefault.agents['agy-claude'],
+    prompt: 'hello',
+    items: [{ meta: { runtime_overrides: { model: updated.model, orchestrator_planner: updated.orchestrator_planner } } }],
+  });
+  assert.ok(built.args.includes('--model') && built.args[built.args.indexOf('--model') + 1] === DEFAULT_AGY_CROSS_MODEL);
+  assert.ok(built.args.includes('--settings'));
+  assert.deepEqual(JSON.parse(built.args[built.args.indexOf('--settings') + 1]), { orchestrator: { planner: DEFAULT_AGY_CROSS_PLANNER } });
+  assert.ok(!built.args.some(a => a === '--effort' || a.startsWith('--effort=')));
+
+  // 2. When Neon High Orchestrator is disallowed/unavailable, must require explicit choice and NEVER fall back to Opus/Claude/XHigh
+  for (const agyOpts of [
+    { allowed_models: ['claude-opus-5-5-high', 'claude-sonnet-5-5-medium'] },
+    { allowed_models: [neon, high, medium], allowed_efforts: ['medium'] },
+    { allowed_models: [neon, 'gemini-4-neon-xhigh'] },
+  ]) {
+    const cloneId = 'main-lead/disallowed-' + Math.random().toString(36).slice(2, 6);
+    const thrId = 'thr-' + cloneId;
+    await store.upsertClone({ clone_id: cloneId, owner: 'main-lead', runtime_agent: 'codex-astra', thread_id: thrId, channel_id: thrId, trust_domain: 'work', status: 'waiting' });
+    await store.writeListenerState('codex-astra', { thread_sessions: { ...(store.readListenerState('codex-astra')?.thread_sessions || {}), [thrId]: { session_id: 'sess-d' } } });
+    const cfgLimited = makeCfg(agyOpts);
+    const limitedCatalog = {
+      ...fullAgyCatalog,
+      models: fullAgyCatalog.models.filter(m => (!agyOpts.allowed_models || agyOpts.allowed_models.includes(m.id)) && (!agyOpts.allowed_efforts || !m.embeddedEffort || agyOpts.allowed_efforts.includes(m.embeddedEffort))),
+    };
+    let c = await invokeWith(cfgLimited, limitedCatalog, thrId);
+    c = await invokeWith(cfgLimited, limitedCatalog, thrId, control(c, 'eng').custom_id, ['agy-claude']);
+    assert.match(c.embeds[0].description, /未选择（请先手选模型）.*默认推荐组合不可用，请先在下方手选可用的 AGY 模型/s);
+    assert.equal(control(c, 'mod').options.some(o => o.default), false);
+    assert.equal(control(c, 'apply')?.disabled, true);
+    assert.doesNotMatch(c.embeds[0].description, /・模型：.*Claude|・模型：.*Opus|・模型：.*XHigh/);
+    // User explicitly choosing an authorized option unlocks apply
+    const pickTarget = control(c, 'mod').options[0].value;
+    c = await invokeWith(cfgLimited, limitedCatalog, thrId, control(c, 'mod').custom_id, [pickTarget]);
+    const actionBtn = control(c, 'apply') || control(c, 'step2');
+    assert.equal(actionBtn.disabled, false);
+  }
+
+  // 3. Existing AGY clone preserves its own config; dedicated pool (system_prompt_file) preserves its own configured model
+  const existingCard = await invokeWith(cfgDefault, null, 'thr-agy');
+  assert.match(existingCard.embeds[0].description, /・引擎：AGY CLI.*・模型：Claude Sonnet 5\.5 \(Medium\)/s);
+
+  await store.upsertClone({ clone_id: 'main-lead/ded-src', owner: 'main-lead', runtime_agent: 'codex-astra', thread_id: 'thr-ded', channel_id: 'thr-ded', trust_domain: 'work', status: 'waiting' });
+  await store.writeListenerState('codex-astra', { thread_sessions: { ...(store.readListenerState('codex-astra')?.thread_sessions || {}), 'thr-ded': { session_id: 'sess-ded' } } });
+  const cfgDedicated = makeCfg({ model: 'claude-sonnet-5-5-medium' }, {
+    'agy-dedicated': {
+      runtime: 'agy-cli', switchable: true, trust_domain: 'work',
+      runtime_options: { system_prompt_file: '/tmp/rules.md', model: 'claude-sonnet-5-5-medium' },
+    },
+  });
+  let dedCard = await invokeWith(cfgDedicated, null, 'thr-ded');
+  dedCard = await invokeWith(cfgDedicated, null, 'thr-ded', control(dedCard, 'eng').custom_id, ['agy-dedicated']);
+  assert.match(dedCard.embeds[0].description, /・模型：GPT-6\.3-Astra（默认） → \*\*Claude Sonnet 5\.5 \(Medium\)\*\*/);
+});
+
+test('Orchestrator distinguishes neutral confirmation from known high-cost across planner levels and blocks stale confirmation reuse', async t => {
+  // 1. Unit classification matrix
+  for (const level of ['low', 'medium', 'high']) {
+    for (const model of ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator']) {
+      const planner = (model === 'gemini-pro-orchestrator-neon' ? 'gemini-4-neon-' : 'gemini-4-carbon-') + level;
+      const c = classifySwitchConfirmation({ model, orchestratorPlanner: planner });
+      assert.equal(c.requiresConfirm, true);
+      assert.equal(c.isHighCost, false);
+      assert.equal(c.level, 'confirm_orchestrator');
+      assert.match(c.reason, /确认编排配置/);
+      assert.doesNotMatch(c.reason, /显著更高|高耗|低耗/);
+      assert.equal(getHighCostWarning({ model, orchestratorPlanner: planner }), '');
+    }
+  }
+  const xh = classifySwitchConfirmation({ model: 'gemini-pro-orchestrator-neon', orchestratorPlanner: 'gemini-4-neon-xhigh' });
+  assert.equal(xh.requiresConfirm, true);
+  assert.equal(xh.isHighCost, true);
+  assert.match(xh.reason, /高强度推理.*xhigh/);
+
+  // Unknown / missing planner requires neutral confirmation without promising high or low cost
+  for (const unknownPlanner of ['', 'custom-planner']) {
+    const unk = classifySwitchConfirmation({ model: 'gemini-pro-orchestrator-neon', orchestratorPlanner: unknownPlanner });
+    assert.equal(unk.requiresConfirm, true);
+    assert.equal(unk.isHighCost, false);
+    assert.match(unk.reason, /确认编排配置/);
+    assert.doesNotMatch(unk.reason, /显著更高/);
+  }
+  assert.equal(classifySwitchConfirmation({ model: '__orchestrator__' }).isHighCost, false);
+  // Explicit high_cost_models policy still alerts even on low planner
+  const policyFlagged = classifySwitchConfirmation({
+    model: 'gemini-pro-orchestrator-neon',
+    orchestratorPlanner: 'gemini-4-neon-low',
+    agentCfg: { runtime_options: { high_cost_models: ['gemini-pro-orchestrator-neon'] } },
+  });
+  assert.equal(policyFlagged.isHighCost, true);
+  assert.match(policyFlagged.reason, /高耗额模型/);
+
+  // 2. End-to-end Discord toggle back & forth + forged apply + stale confirm rejection
+  const { store, invoke, initConfig, catalog } = switchFixture(t);
+  catalog.models.push({ id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (low)', efforts: [], defaultEffort: '', embeddedEffort: 'low', isDefault: false });
+  await store.upsertClone({ ...task, model: medium });
+  let card = await invoke();
+  const click = async (action, value) => card = await invoke(control(card, action).custom_id, value);
+
+  // Generic Orchestrator menu item has NO 高耗 tag
+  const modOpts = control(card, 'mod').options;
+  const orchOpt = modOpts.find(o => /Orchestrator/.test(o.label));
+  assert.ok(orchOpt);
+  assert.doesNotMatch(orchOpt.label, /高耗/);
+
+  await click('mod', '__orchestrator__');
+  // Planner effort menu marks ONLY xhigh as 高耗
+  const planeOpts = control(card, 'plane').options;
+  assert.equal(planeOpts.filter(o => /高耗/.test(o.label)).length, 1);
+  assert.match(planeOpts.find(o => /xhigh/.test(o.value)).label, /高耗/);
+  for (const lv of ['low', 'medium', 'high']) {
+    assert.doesNotMatch(planeOpts.find(o => o.value === lv).label, /高耗/);
+  }
+
+  // Default Neon medium/high/low -> neutral copy, no 显著更高/高耗额提醒
+  for (const lv of ['high', 'low', 'medium']) {
+    await click('plane', lv);
+    assert.match(card.embeds[0].description, /🧩 \*\*确认编排配置\*\*：/);
+    assert.doesNotMatch(card.embeds[0].description, /高耗额提醒|显著更高/);
+    assert.equal(control(card, 'step2').label, '下一步：确认编排配置');
+  }
+
+  // Back to low -> unconfirmed confirm returns neutral error; forged apply enters neutral Step 2 (cannot bypass)
+  await click('plane', 'low');
+  const unconfirmedNeutral = await invoke(control(card, 'step2').custom_id.replace(':step2:', ':confirm:'));
+  assert.equal(unconfirmedNeutral.flags, 64);
+  assert.match(unconfirmedNeutral.content, /确认编排配置.*二次确认/);
+  assert.doesNotMatch(unconfirmedNeutral.content, /高耗额/);
+
+  const neutralStep2FromApply = await invoke(control(card, 'step2').custom_id.replace(':step2:', ':apply:'));
+  assert.equal(neutralStep2FromApply.embeds[0].title, '🧩 确认编排配置');
+  assert.doesNotMatch(neutralStep2FromApply.embeds[0].description, /显著更高|高耗额/);
+  assert.equal(control(neutralStep2FromApply, 'confirm').label, '✅ 确认编排配置');
+  const staleConfirmLowId = control(neutralStep2FromApply, 'confirm').custom_id;
+
+  // Go back and switch to xhigh -> stale low confirm CANNOT be reused; xhigh restores high-cost warning
+  card = await invoke(control(neutralStep2FromApply, 'back').custom_id);
+  await click('plane', 'xhigh');
+  assert.match(card.embeds[0].description, /💸 \*\*高耗额提醒\*\*：.*显著更高/);
+  assert.equal(control(card, 'step2').label, '⚠️ 下一步：确认高耗额');
+  const staleReuseLow = await invoke(staleConfirmLowId);
+  assert.equal(staleReuseLow.flags, 64);
+  assert.match(staleReuseLow.content, /已更新|已过期/);
+
+  const unconfirmedHigh = await invoke(control(card, 'step2').custom_id.replace(':step2:', ':confirm:'));
+  assert.match(unconfirmedHigh.content, /高耗额二次确认/);
+
+  // Enter Step 2 on xhigh, capture confirm id, return and drop back to low -> stale xhigh confirm CANNOT be reused
+  const highStep2 = await invoke(control(card, 'step2').custom_id);
+  assert.equal(highStep2.embeds[0].title, '⚠️ 确认启用高耗额配置？');
+  const staleConfirmXhighId = control(highStep2, 'confirm').custom_id;
+  card = await invoke(control(highStep2, 'back').custom_id);
+  await click('plane', 'low');
+  const staleReuseHigh = await invoke(staleConfirmXhighId);
+  assert.equal(staleReuseHigh.flags, 64);
+  assert.match(staleReuseHigh.content, /已更新|已过期/);
+
+  // Fresh Step 2 -> Confirm on low persists Neon Low cleanly
+  const freshLowStep2 = await invoke(control(card, 'step2').custom_id);
+  assert.equal(freshLowStep2.embeds[0].title, '🧩 确认编排配置');
+  const appliedLow = await invoke(control(freshLowStep2, 'confirm').custom_id);
+  assert.match(appliedLow.embeds[0].title, /已更新任务配置/);
+  assert.equal(getClone(store, task.clone_id).model, neon);
+  assert.equal(getClone(store, task.clone_id).orchestrator_planner, 'gemini-4-neon-low');
+  assert.equal(initConfig.agents.worker.runtime, 'agy-cli');
 });

@@ -1,4 +1,4 @@
-import './helpers.mjs';
+import { pollUntil } from './helpers.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -112,10 +112,16 @@ test('only a leading directive selects a different pool before route lock', () =
   assert.equal(select({ config: { agents: { owner: config.agents.owner, worker: config.agents['agy-claude'] } } }).reason,
     'no_matching_headless_runtime');
   assert.equal(select({ existingRoute: select(), firstMessageText: '/use grok' }).engine_family, 'agy');
-  for (const opts of [{ explicitEngine: 'claude', explicitModel: 'claude-opus' }, { explicitEffort: 'xhigh' }, { explicitModel: 'orchestrator' }]) {
+  for (const opts of [{ explicitEngine: 'claude', explicitModel: 'claude-opus' }, { explicitEffort: 'xhigh' }]) {
     assert.equal(select(opts).action, 'confirm_high_cost');
     assert.equal(select({ ...opts, allowHighCost: true }).ok, true);
   }
+  assert.equal(select({ explicitModel: 'orchestrator' }).action, 'selected');
+  const gatedOrch = structuredClone(config);
+  gatedOrch.agents['agy-worker'].runtime_options.allowed_models = ['orchestrator', 'gemini-pro-orchestrator-neon'];
+  gatedOrch.agents['agy-worker'].runtime_options.orchestrator_planner = 'gemini-4-neon-xhigh';
+  assert.equal(select({ config: gatedOrch, explicitModel: 'gemini-pro-orchestrator-neon' }).action, 'confirm_high_cost');
+  assert.equal(select({ config: gatedOrch, explicitModel: 'gemini-pro-orchestrator-neon', allowHighCost: true }).ok, true);
 });
 
 test('domain, prompt, role, cwd and permission widening pause selection', () => {
@@ -177,8 +183,10 @@ test('inherited desktop threads pause safely, pin one worker and recheck changed
   assert.equal(store.readThreadRoute('34'), null);
   assert.equal(claim('/use codex').runtime_agent, 'codex-worker');
   assert.equal(claim('/use grok').runtime_agent, 'codex-worker');
-  live.agents['codex-worker'].runtime_options = { model: 'orchestrator' };
+  live.agents['codex-worker'].runtime_options = { reasoning_effort: 'xhigh' };
   assert.equal(claim('hello').action, 'confirm_high_cost');
+  live.agents['codex-worker'].runtime_options = { model: 'gpt-6.3-astra' };
+  assert.equal(claim('hello').reason, 'locked_route_changed');
   assert.equal(store.peekCount('owner'), 0);
   assert.deepEqual(store.readClones(), []);
 });
@@ -313,4 +321,112 @@ test('six desktop owners and eight mixed bindings keep scoped workers isolated',
       agents[domain].allowed_roles.pop();
     }
   }
+});
+
+test('dedicated personal codex-exec coordinator serializes main and same-domain peers without bleeding into threads or cross-domain peers', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-coord-codex-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const stateDir = path.join(tmp, 'state');
+  const store = new RelayStateStore({ stateDir, quietStdout: true });
+  const counterFile = path.join(tmp, 'counter.txt');
+  const startedFile = path.join(tmp, 'main.started');
+  const releaseFile = path.join(tmp, 'main.release');
+  const callsFile = path.join(tmp, 'calls.jsonl');
+  const scriptFile = path.join(tmp, 'fake-codex.mjs');
+  const wrapperFile = path.join(tmp, 'fake-codex.sh');
+
+  fs.writeFileSync(counterFile, '0');
+  fs.writeFileSync(scriptFile, `
+import fs from 'node:fs';
+const argv = process.argv.slice(2);
+const outIdx = argv.indexOf('-o');
+const outFile = outIdx >= 0 ? argv[outIdx + 1] : '';
+const resumeSid = argv.find(a => /^sid-\\d+$/.test(a)) || '';
+const prompt = fs.readFileSync(0, 'utf8');
+let sid = resumeSid;
+if (!sid) {
+  const next = Number(fs.readFileSync(${JSON.stringify(counterFile)}, 'utf8') || '0') + 1;
+  fs.writeFileSync(${JSON.stringify(counterFile)}, String(next));
+  sid = 'sid-' + next;
+}
+if (prompt.includes('HOLD_MAIN')) {
+  fs.writeFileSync(${JSON.stringify(startedFile)}, sid);
+  const deadline = Date.now() + 4500;
+  while (!fs.existsSync(${JSON.stringify(releaseFile)}) && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 15));
+  }
+}
+fs.appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ sid, resumed: resumeSid, prompt }) + '\\n');
+if (outFile) fs.writeFileSync(outFile, 'reply:' + sid);
+process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: sid }) + '\\n');
+`);
+  fs.writeFileSync(wrapperFile, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptFile)} "$@"\n`, { mode: 0o755 });
+
+  const cfg = {
+    agents: {
+      coord: {
+        name: 'Coord',
+        trust_domain: 'personal',
+        runtime: 'codex-exec',
+        runtime_options: { command: wrapperFile, cwd: tmp, debounce_ms: 0, max_concurrency: 3, timeout_sec: 10 },
+      },
+      peer: { name: 'Peer', trust_domain: 'personal', runtime: 'wait-queue' },
+      workpeer: { name: 'WorkPeer', trust_domain: 'work', runtime: 'wait-queue' },
+    },
+    channels: { discord: { bindings: [{ agent: 'coord', channel_id: 'chan-main', allowed_roles: ['owner'] }] } },
+  };
+  const runtime = getRuntimeAdapter('codex-exec');
+
+  await runtime.deliver('coord', cfg.agents.coord, {
+    id: '1001', channel: 'discord:chan-main', thread_id: 'discord:chan-main',
+    source_type: 'human', sender: { id: 'owner-u1', role: 'owner', name: 'Ray' }, content: 'HOLD_MAIN hello main',
+  }, store, { config: cfg });
+  await pollUntil(() => fs.existsSync(startedFile));
+
+  await runtime.deliver('coord', cfg.agents.coord, {
+    id: 'rel_p1', target: 'coord', channel: 'local-peer:peer', thread_id: 'rel_thread_p1',
+    source_type: 'agent', sender: { id: 'peer', name: 'Peer', role: 'agent' }, kind: 'request', content: 'from personal peer',
+  }, store, { config: cfg });
+
+  await runtime.deliver('coord', cfg.agents.coord, {
+    id: '2001', channel: 'discord:thread:777', thread_id: 'discord:thread:777',
+    source_type: 'human', sender: { id: 'owner-u1', role: 'owner', name: 'Ray' }, content: 'isolated thread msg',
+  }, store, { config: cfg });
+  await pollUntil(() => store.readListenerState('coord')?.runs_total === 1);
+
+  // While main human turn is still held, thread 777 completed independently and peer is still queued.
+  assert.equal(store.peekCount('coord'), 1);
+  const midCalls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(midCalls.length, 1);
+  assert.match(midCalls[0].prompt, /isolated thread msg/);
+  assert.equal(midCalls[0].resumed, '');
+
+  fs.writeFileSync(releaseFile, 'go');
+  await pollUntil(() => store.readListenerState('coord')?.runs_total === 3);
+
+  await runtime.deliver('coord', cfg.agents.coord, {
+    id: 'rel_w1', target: 'coord', channel: 'local-peer:workpeer', thread_id: 'rel_thread_w1',
+    source_type: 'agent', sender: { id: 'workpeer', name: 'WorkPeer', role: 'agent' }, kind: 'request', content: 'from work peer',
+  }, store, { config: cfg, awaitCompletion: true });
+
+  const calls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(calls.length, 4);
+  const mainCall = calls.find(c => c.prompt.includes('HOLD_MAIN'));
+  const peerCall = calls.find(c => c.prompt.includes('from personal peer'));
+  const threadCall = calls.find(c => c.prompt.includes('isolated thread msg'));
+  const workCall = calls.find(c => c.prompt.includes('from work peer'));
+  assert.equal(mainCall.resumed, '');
+  assert.equal(peerCall.resumed, mainCall.sid);
+  assert.notEqual(threadCall.sid, mainCall.sid);
+  assert.equal(threadCall.resumed, '');
+  assert.equal(workCall.resumed, '');
+  assert.notEqual(workCall.sid, mainCall.sid);
+
+  const st = store.readListenerState('coord');
+  assert.equal(st.main_session.session_id, mainCall.sid);
+  assert.equal(st.session_id, mainCall.sid);
+  assert.equal(st.thread_sessions['discord:thread:777'].session_id, threadCall.sid);
+  assert.equal(st.thread_sessions['rel_thread_w1'].session_id, workCall.sid);
+  assert.equal(st.thread_sessions['discord:chan-main'], undefined);
+  assert.equal(st.thread_sessions['rel_thread_p1'], undefined);
 });

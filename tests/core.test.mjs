@@ -111,7 +111,8 @@ test('local-peer send delivers to queue and enforces max_hops anti-loop guard', 
     const formatted = formatInboundBatch(drained);
     assert.match(formatted, /INBOUND_PEER/);
     assert.match(formatted, /from=Chief \(agent:chief\)/);
-    assert.match(formatted, /reply_cmd=agent-relay send --from ops --to chief --kind reply/);
+    assert.match(formatted, new RegExp(`req_id=${r1.id}`));
+    assert.match(formatted, new RegExp(`reply_cmd=agent-relay send --from ops --to chief --kind reply .*--reply-to ${r1.id}`));
 
     // Self-send blocked
     const selfRes = await sendPeerMessage({ config, store, fromAgent: 'chief', toAgent: 'chief', body: 'hi' });
@@ -360,9 +361,9 @@ test('formatInboundBatch keeps separate peer threads from the same agent indepen
   assert.match(formatted, /MULTI_SENDER_BATCH \| count=2/);
   const blocks = formatted.split('\n---\n');
   assert.equal(blocks.length, 2);
-  assert.match(blocks[0], /thread=t1 .*merged=2.*--thread t1 --hop 1/);
+  assert.match(blocks[0], new RegExp(`thread=t1 \\| req_id=${e1b.id} \\| .*merged=2.*--thread t1 --reply-to ${e1b.id} --hop 1`));
   assert.match(blocks[0], /Check DB\nAlso check slow queries/);
-  assert.match(blocks[1], /thread=t2 .*--thread t2 --hop 2/);
+  assert.match(blocks[1], new RegExp(`thread=t2 \\| req_id=${e2.id} \\| .*--thread t2 --reply-to ${e2.id} --hop 2`));
   assert.match(blocks[1], /Check Redis/);
 });
 
@@ -852,35 +853,58 @@ async function cloneSlaFixture(t) {
   return { store, clone, alerts, watchdog, send };
 }
 
-for (const kind of ['request', 'notify', 'reply']) {
-  test(`reverse ${kind} to a Discord clone stops alerts while preserving pending delivery`, async t => {
-    const { store, clone, alerts, watchdog, send } = await cloneSlaFixture(t);
-    const original = await send(clone.clone_id, 'chief', 'request', 1);
-    assert.match(original.thread_id, /^rel_/);
-    assert.deepEqual(store.readSlaRequests().map(e => e.id), [original.id]);
-    const response = await send('chief', clone.clone_id, kind, 60);
-    assert.equal(response.thread_id, 'discord:thread:123');
-    const [pending, ...active] = store.readSlaRequests();
-    assert.equal(pending.id, original.id);
-    assert.ok(pending.resolved_at && pending.unreported);
-    assert.deepEqual(active.map(e => e.id), kind === 'request' ? [response.id] : []);
-    const [incoming] = store.drain('worker');
-    assert.deepEqual(incoming.meta.surface_discord, kind === 'notify' ? undefined : {
-      channel_id: '123', bot_agent: 'chief', req_id: original.id,
-    });
-    await watchdog.tick(Date.now() + 2000);
-    assert.deepEqual(alerts, []);
-    assert.equal(store.drain('chief').concat(store.drain('worker')).some(e => e.channel === 'system:sla-watchdog'), false);
+test('reverse reply to a Discord clone stops alerts while unlinked notify/request stay pending unless --reply-to matches', async t => {
+  const { store, clone, alerts, watchdog, send } = await cloneSlaFixture(t);
+  const original = await send(clone.clone_id, 'chief', 'request', 1);
+  assert.match(original.thread_id, /^rel_/);
+  assert.deepEqual(store.readSlaRequests().map(e => e.id), [original.id]);
+
+  // Unlinked notify and reverse request on Discord thread must NOT resolve or claim original.
+  await send('chief', clone.clone_id, 'notify', 60);
+  const reverseReq = await send('chief', clone.clone_id, 'request', 60);
+  assert.equal(reverseReq.thread_id, 'discord:thread:123');
+  const afterUnlinked = store.readSlaRequests();
+  assert.ok(!afterUnlinked.find(e => e.id === original.id).resolved_at);
+  assert.ok(!afterUnlinked.find(e => e.id === reverseReq.id).resolved_at);
+  assert.deepEqual(store.drain('worker').map(item => item.meta?.surface_discord), [undefined, undefined]);
+
+  // Matching reply stops alerts and claims surface_discord once.
+  const response = await send('chief', clone.clone_id, 'reply', 60);
+  assert.equal(response.thread_id, 'discord:thread:123');
+  const rowsAfterReply = store.readSlaRequests();
+  const pending = rowsAfterReply.find(e => e.id === original.id);
+  assert.ok(pending.resolved_at && pending.unreported);
+  assert.deepEqual(rowsAfterReply.filter(e => !e.resolved_at).map(e => e.id), [reverseReq.id]);
+  const [incoming] = store.drain('worker');
+  assert.deepEqual(incoming.meta.surface_discord, {
+    channel_id: '123', bot_agent: 'chief', req_id: original.id,
   });
-}
+
+  // Explicit replyTo on request also resolves & claims exact target without leaving original open.
+  const { store: store2, clone: clone2, alerts: alerts2, watchdog: watchdog2 } = await cloneSlaFixture(t);
+  const orig2 = await sendPeerMessage({ config: { agents: { chief: { name: '协调员' }, worker: { name: '执行者' } }, watchdog: { notify_channel: 'discord', default_request_sla_sec: 5 }, defaults: { max_hops: 3 } }, store: store2, fromAgent: clone2.clone_id, toAgent: 'chief', kind: 'request', slaSec: 1, body: 'test' });
+  const linkedReq = await sendPeerMessage({ config: { agents: { chief: { name: '协调员' }, worker: { name: '执行者' } }, watchdog: { notify_channel: 'discord', default_request_sla_sec: 5 }, defaults: { max_hops: 3 } }, store: store2, fromAgent: 'chief', toAgent: clone2.clone_id, kind: 'request', slaSec: 60, replyTo: orig2.id, body: 'follow-up' });
+  const orig2Row = store2.readSlaRequests().find(e => e.id === orig2.id);
+  assert.ok(orig2Row.resolved_at && orig2Row.unreported);
+  assert.equal(store2.drain('worker')[0].meta.surface_discord.req_id, orig2.id);
+  assert.equal(store2.readSlaRequests().some(e => e.id === linkedReq.id && !e.resolved_at), true);
+  await watchdog2.tick(orig2Row.created_at + 2000);
+  assert.deepEqual(alerts2, []);
+  await watchdog.tick(Date.now() + 2000);
+  assert.deepEqual(alerts, []);
+  assert.equal(store.drain('chief').concat(store.drain('worker')).some(e => e.channel === 'system:sla-watchdog'), false);
+  await watchdog.tick(Date.now() + 62000);
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].body, /<#123>/);
+});
 
 test('Discord SLA alerts use Chinese names and durations and link only Discord threads', async t => {
   const { store, clone, alerts, watchdog, send } = await cloneSlaFixture(t);
   await send(clone.clone_id, 'chief', 'request', 5);
   const [first] = store.readSlaRequests();
   await watchdog.tick(first.created_at + 90000);
-  await send('chief', clone.clone_id, 'request', 60);
-  const second = store.readSlaRequests().find(e => !e.resolved_at);
+  const secondReq = await send('chief', clone.clone_id, 'request', 60);
+  const second = store.readSlaRequests().find(e => e.id === secondReq.id);
   await watchdog.tick(second.created_at + 60000);
   assert.equal(alerts.length, 2);
   for (const alert of alerts) assert.equal(alert.title, '⏰ 协作响应超时提醒');
@@ -893,7 +917,7 @@ test('ordinary owner requests cannot surface, thread resolution preserves the ca
   await send('chief', clone.clone_id, 'request', 60);
   assert.equal(store.drain('worker')[0].meta.surface_discord, undefined);
   const original = await send(clone.clone_id, 'chief', 'request', 60);
-  const [row] = store.resolveSlaByThread(original.thread_id);
+  const row = store.resolveSlaByThread(original.thread_id).find(e => e.id === original.id);
   assert.ok(row.resolved_at && row.unreported);
   await send('chief', clone.clone_id, 'reply', 0);
   assert.equal(store.drain('worker')[0].meta.surface_discord.req_id, original.id);
@@ -974,4 +998,57 @@ test('SLA activity probe extends silently when online pull agent is active, and 
   await watchdog.tick(capNow);
   assert.equal(slaAlerts.length, 3);
   assert.match(slaAlerts[2].body, /已达最长追踪上限/);
+});
+
+test('same-thread multi-request SLA correlates by exact req_id, rejects wrong-thread req_id, ignores ambiguous/notify/request, and never double-clears', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-sla-multi-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const store = new RelayStateStore({ stateDir, quietStdout: true });
+  const config = {
+    agents: { parent: { name: '协调员' }, child: { name: '执行者' } },
+    watchdog: { notify_channel: 'discord', default_request_sla_sec: 30 },
+    defaults: { max_hops: 3 },
+  };
+  const clone1 = await store.upsertClone({ owner: 'parent', slug: 'task-1', agent: 'child', channel_id: '1' });
+  const clone2 = await store.upsertClone({ owner: 'parent', slug: 'task-2', agent: 'child', channel_id: '2' });
+
+  const reqA = await sendPeerMessage({ config, store, fromAgent: clone1.clone_id, toAgent: 'parent', kind: 'request', threadId: 'discord:thread:1', body: 'A' });
+  const reqB = await sendPeerMessage({ config, store, fromAgent: clone1.clone_id, toAgent: 'parent', kind: 'request', threadId: 'discord:thread:1', body: 'B' });
+  const reqC = await sendPeerMessage({ config, store, fromAgent: clone2.clone_id, toAgent: 'parent', kind: 'request', threadId: 'discord:thread:2', body: 'C' });
+  store.drain('parent');
+
+  // Unlinked notify, reverse request, ambiguous reply, and wrong-thread replyTo must all fail safely.
+  const sentAttempts = [];
+  for (const attempt of [
+    { kind: 'notify' },
+    { kind: 'request' },
+    { kind: 'reply' },
+    { kind: 'reply', replyTo: reqC.id },
+  ]) {
+    sentAttempts.push(await sendPeerMessage({ config, store, fromAgent: 'parent', toAgent: clone1.clone_id, ...attempt, body: 'noop' }));
+  }
+  const reverseReqId = sentAttempts[1].id;
+  const drainedNoops = store.drain('child');
+  assert.deepEqual(drainedNoops.map(i => i.meta?.surface_discord), [undefined, undefined, undefined, undefined]);
+  assert.deepEqual(store.readSlaRequests().filter(e => !e.resolved_at).map(e => e.id), [reqA.id, reqB.id, reqC.id, reverseReqId]);
+
+  // Exact out-of-order reply B surfaces B only once, keeping A, C, and reverseReqId pending.
+  await sendPeerMessage({ config, store, fromAgent: 'parent', toAgent: clone1.clone_id, kind: 'reply', replyTo: reqB.id, body: 'reply B' });
+  const [itemB] = store.drain('child');
+  assert.deepEqual(itemB.meta.surface_discord, { channel_id: '1', bot_agent: 'parent', req_id: reqB.id });
+  assert.deepEqual(store.readSlaRequests().filter(e => !e.resolved_at).map(e => e.id), [reqA.id, reqC.id, reverseReqId]);
+
+  // Duplicate reply B must NOT re-claim surface_discord.
+  await sendPeerMessage({ config, store, fromAgent: 'parent', toAgent: clone1.clone_id, kind: 'reply', replyTo: reqB.id, body: 'dup B' });
+  assert.equal(store.drain('child')[0].meta.surface_discord, undefined);
+
+  // Exact reply A (and origin-rewrite test with rel_* -> discord:thread:1) both work cleanly.
+  await sendPeerMessage({ config, store, fromAgent: 'parent', toAgent: clone1.clone_id, kind: 'reply', replyTo: reqA.id, body: 'reply A' });
+  assert.deepEqual(store.drain('child')[0].meta.surface_discord, { channel_id: '1', bot_agent: 'parent', req_id: reqA.id });
+  assert.deepEqual(store.readSlaRequests().filter(e => !e.resolved_at).map(e => e.id), [reqC.id, reverseReqId]);
+
+  const relOrigin = await sendPeerMessage({ config, store, fromAgent: clone1.clone_id, toAgent: 'parent', kind: 'request', body: 'rel origin' });
+  assert.match(relOrigin.thread_id, /^rel_/);
+  await sendPeerMessage({ config, store, fromAgent: 'parent', toAgent: clone1.clone_id, kind: 'reply', replyTo: relOrigin.id, body: 'origin reply' });
+  assert.deepEqual(store.drain('child')[0].meta.surface_discord, { channel_id: '1', bot_agent: 'parent', req_id: relOrigin.id });
 });

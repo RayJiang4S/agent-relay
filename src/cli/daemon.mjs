@@ -97,6 +97,14 @@ async function cmdDaemonReload(flags) {
     return 1;
   };
   if (!alive || !isAgentRelayProcess(oldPid)) return fail('daemon_not_running', 'no running agent-relay daemon');
+  const parentDaemonPid = Number(process.env.AGENT_RELAY_DAEMON_PID || 0);
+  if (parentDaemonPid > 1 && parentDaemonPid === oldPid) {
+    return fail(
+      'daemon_self_reload_blocked',
+      'cannot synchronously reload the parent daemon from inside a daemon-managed worker turn; run daemon reload out-of-band from an external operator shell after this turn exits',
+      { old_pid: oldPid }
+    );
+  }
 
   const file = path.join(store.stateDir, 'daemon-reload.json');
   const tmp = `${file}.tmp.${process.pid}`;
@@ -278,12 +286,18 @@ export async function cmdDaemon(positionals = [], flags = {}) {
           continue;
         }
         if (event === 'PUSH_PEER_AUTOERROR' || replyThread !== it.thread_id || it.meta?.from_actor) {
-          store.resolveSlaByThread(it.thread_id);
+          store.resolveSla({
+            reqId: it.id,
+            threadId: it.thread_id,
+            fromActor: recipient,
+            toActor: sender,
+            kind: 'reply',
+          });
         }
         const hop = Number(it.hop || 0);
         const maxHops = Number(it.max_hops || 3);
         if (hop >= maxHops) continue;
-        const peerKey = `${recipient}\0${sender}\0${replyThread}`;
+        const peerKey = `${recipient}\0${sender}\0${replyThread}\0${it.id || ''}`;
         if (seenPeers.has(peerKey)) continue;
         seenPeers.add(peerKey);
 
@@ -299,6 +313,7 @@ export async function cmdDaemon(positionals = [], flags = {}) {
           kind: 'reply',
           body,
           threadId: replyThread,
+          replyTo: it.id,
           maxHops,
           hop: hop + 1,
         });

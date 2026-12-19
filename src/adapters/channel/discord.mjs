@@ -1,4 +1,4 @@
-import { checkSameEngineOverrideCompatibility, detectEmbeddedEffort, getHighCostWarning,
+import { checkSameEngineOverrideCompatibility, classifySwitchConfirmation, detectEmbeddedEffort,
   isAgyOrchestratorModel } from '../../core/switch-catalog.mjs';
 import { formatThreadPauseNotice, resolveThreadEngineSelection } from '../../core/thread-preselect.mjs';
 import { normalizeSlug } from '../../core/clones.mjs';
@@ -1274,7 +1274,9 @@ export class DiscordChannelAdapter extends ChannelAdapter {
             !checkSameEngineOverrideCompatibility(agentCfg.runtime, {
               model: selection.model, orchestratorPlanner: planner, catalog, agentCfg,
             }).ok) throw new Error('planner_disallowed');
-        if (!allowHighCost && getHighCostWarning({ model: planner, agentCfg })) throw new Error('confirm_high_cost');
+        if (!allowHighCost && classifySwitchConfirmation({
+          model: selection.model, orchestratorPlanner: planner, agentCfg,
+        }).requiresConfirm) throw new Error('confirm_high_cost');
       }
       overrides = {
         cwd: selection.cwd, trust_domain: selection.trust_domain, model: selection.model || '',

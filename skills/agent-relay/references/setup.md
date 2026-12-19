@@ -174,3 +174,26 @@ Omitting `--slug` generates one from the name and adds a numeric suffix on colli
 To bind a new Discord thread, run `agent-relay discord create-thread --agent coordinator --name Checks --bind worker --slug checks --owner coordinator --cwd /path/to/project --trust-domain lab`. The owner defaults to the parent agent, then the bound agent. Runtime path restrictions still apply. Local and Discord records share `discord-dynamic-bindings.json`. Archiving drops cached sessions and keeps up to 200 archived records. Use `discord archive-thread` to archive the remote thread as well.
 
 Set `trust_domain` on an agent or clone. Lookup checks the clone, owner and runtime in order, then uses `default`. Rules in `allow_peer_to` and `deny_peer_to` accept agent IDs, owner IDs, full clone IDs, `*` and `domain:<name>`. For example, an owner with `"deny_peer_to": ["domain:work"]` blocks every child from sending to that domain, even if the child allows `*`. Every nonempty outbound allowlist on the owner, runtime and clone must match. Receiver `allow_peer_from` and mesh settings still apply. These rules govern relay routing and assume trusted local CLI callers.
+
+## Headless Main-Channel Continuity, Request-ID Correlation & Out-of-Band Reload
+
+### 1. Dedicated Push Coordinator Continuity & Legacy Verification
+- Human Discord messages targeting a bound headless agent (e.g. `codex-exec`, `agy-cli`) run on the isolated `__main__` session (`main_session`), serialized by `session:__main__`. Same-domain (`trust_domain: "personal"`, non-restricted) peers share that `__main__` session lock while keeping separate reply origins; cross-domain (`work`, `family_restricted`) peers and `discord:thread:<id>` child threads stay isolated and never share or overwrite `main_session`.
+- Legacy listener states (`listeners/<id>.json`) are verified on first resume: entries backed only by peer/non-main records (`unverified_legacy_main_session`) or conflicting `cwd` / `trust_domain` / `sandbox` / `add_dirs` pause cleanly without overwriting history or leaking into an unintended session. To migrate or recover an unverified legacy entry, either pin an explicit verified `session_id` in `runtime_options` or archive/clear the stale listener file before resuming.
+- Child threads under `inherit_parent_threads: true` require at least one headless pool matching the owner's `trust_domain`, role, `cwd`, and `sandbox` constraints; if none matches, thread routing pauses explicitly rather than falling back to desktop `wait-queue` or crossing domains.
+
+### 2. Multi-Request Correlation (`--reply-to <req_id>`) & Single-Delivery SLA Surfacing
+- Every `[INBOUND_PEER | ...]` header includes `req_id=<id>`, and `reply_cmd` pre-fills `--reply-to <id>`. Daemon `auto_reply` also attaches `replyTo: <id>` automatically.
+- `claimSlaSurface` and `resolveSla` prioritize exact `req_id` matches so out-of-order replies on a shared Discord thread resolve and surface **only** the targeted request once (`surface_claimed_at`), never clearing or re-delivering sibling requests.
+- When `--reply-to` is omitted, thread/actor matching proceeds only if an unambiguous single candidate exists on that thread (or matching `discord:thread:<origin_channel_id>`); ambiguous multi-request or mismatched cross-thread replies leave open SLA entries untouched.
+
+### 3. Out-of-Band Reload, Doctor Check & Failure / Rollback Recovery
+- **Never call `agent-relay daemon reload` synchronously inside a daemon-managed worker turn**: daemon-spawned push workers receive `AGENT_RELAY_DAEMON_PID`, causing `daemon reload` to fail fast with `daemon_self_reload_blocked` instead of blocking the worker queue until drain timeout.
+- Trigger reloads from an **external operator shell** (LaunchAgent / `systemd --user` supervisor required for automatic respawn):
+  ```sh
+  agent-relay daemon reload --drain --timeout 300 --respawn-timeout 15 --json
+  agent-relay doctor --json
+  ```
+- **Failure recovery & rollback**:
+  - If `daemon reload` exits with `daemon_not_respawned` (missing supervisor) or `daemon_drain_timeout`, queued messages, `main_session`, `discord-dynamic-bindings.json`, `thread-routes.json`, and `switch-drafts.json` remain intact on disk; start the daemon cleanly (`agent-relay daemon`) or run `agent-relay doctor --json` to verify config health.
+  - To roll back a coordinator config change (e.g. reverting a push coordinator runtime back to `wait-queue`), restore the previous `config.json` entry and run an external `agent-relay daemon reload --drain` — persisted state files remain readable across reload without re-initializing existing clones or drafts.

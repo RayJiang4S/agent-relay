@@ -150,11 +150,11 @@ export function formatInboundBatch(rawItems) {
     if (last.source_type === 'agent') {
       const replyGuidance =
         last.kind === 'request' && last.hop < last.max_hops
-          ? ` | reply_cmd=agent-relay send --from ${last.meta?.to_actor || last.target} --to ${last.meta?.from_actor || last.sender.id} --kind reply --thread ${last.meta?.reply_thread_id || last.thread_id} --hop ${last.hop + 1}`
+          ? ` | reply_cmd=agent-relay send --from ${last.meta?.to_actor || last.target} --to ${last.meta?.from_actor || last.sender.id} --kind reply --thread ${last.meta?.reply_thread_id || last.thread_id} --reply-to ${last.id} --hop ${last.hop + 1}`
           : ' | no_reply_needed';
       const projTag = last.sender.project ? `, project=${last.sender.project}` : '';
       header =
-        `[INBOUND_PEER | channel=${last.channel} | from=${last.sender.name} (agent:${last.meta?.from_actor || last.sender.id}${projTag}) | kind=${last.kind} | thread=${last.thread_id} | hop=${last.hop}/${last.max_hops}${mergedTag}${replyGuidance}]`;
+        `[INBOUND_PEER | channel=${last.channel} | from=${last.sender.name} (agent:${last.meta?.from_actor || last.sender.id}${projTag}) | kind=${last.kind} | thread=${last.thread_id} | req_id=${last.id} | hop=${last.hop}/${last.max_hops}${mergedTag}${replyGuidance}]`;
     } else {
       header =
         `[INBOUND | channel=${last.channel} | from=${last.sender.name} (${last.sender.role}, uid=${last.sender.id}) | msg_id=${last.id} | reply_to=${replyTo}${replyCtxTag}${channelIdTag}${inputModeTag}${mergedTag}${hintTag}]`;

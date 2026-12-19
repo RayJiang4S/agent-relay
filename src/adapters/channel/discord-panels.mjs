@@ -134,9 +134,10 @@ export function paginateSelectOptions(items, page, pinned, selected) {
   return options.map(o => ({ ...o, default: o.value === selected }));
 }
 
-function menu(custom_id, placeholder, items, page, pinned, selected) {
+function menu(custom_id, placeholder, items, page, pinned, selected, disabled = false) {
   return row({ type: 3, custom_id, placeholder: short(placeholder),
-    options: paginateSelectOptions(items, page, pinned, selected) });
+    options: paginateSelectOptions(items, page, pinned, selected),
+    ...(disabled ? { disabled: true } : {}) });
 }
 
 const TASK_STATES = {
@@ -306,39 +307,50 @@ export function taskPanel(cfg, clones, scope, archived, team, group, channel, wa
   return { embeds: [buildTaskEmbed(visible, scope, cfg, archived, waitingPeers)], components };
 }
 
+function formatMainChannelStatusZh(runtime, status) {
+  if (!status || typeof status !== 'object') return '状态未知';
+  const mode = String(status.mode || '').trim();
+  if (runtime === 'wait-queue') {
+    if (mode === 'listening') return '在线';
+    if (mode === 'busy_grace') return '处理中';
+    if (mode === 'offline' || status.alive === false) return '离线';
+    return status.alive ? '在线' : '离线';
+  }
+  if (mode === 'running') return '执行中';
+  if (mode === 'ready') return '就绪';
+  if (mode.startsWith('degraded')) return '运行异常';
+  if (mode === 'offline' || status.alive === false) return '离线';
+  return status.alive ? '就绪' : '状态未知';
+}
+
 export function switchDesktopReadOnlyPanel(agentId, agent, status) {
-  const runtime = String(agent.runtime || 'wait-queue').trim() || 'wait-queue';
-  const ref = agent.link || agent.conversation_id || agent.runtime_options?.conversation_id;
+  const runtime = String(agent?.runtime || 'wait-queue').trim() || 'wait-queue';
+  const label = String(agent?.name || '').trim() || String(agentId || '主频道');
+  const statusText = formatMainChannelStatusZh(runtime, status);
+  const title = `${label} 主频道 · 只读`;
   if (runtime === 'wait-queue') {
     const lines = [
-      '本尊：' + (agent.name || agentId),
-      '运行方式：AGY Desktop · wait-queue',
-      '监听状态：' + (status?.alive ? '在线' : status ? '离线' : '未知')
-        + (status?.mode ? ' · ' + status.mode : '') + (status?.pid ? ' · PID ' + status.pid : ''),
-      ...(ref ? ['会话引用：' + ref] : []),
-      '安全域：' + (agent.trust_domain || 'default'),
+      `${label} · AGY 桌面版 · ${statusText}`,
+      '当前模型请在 AGY 桌面端查看或切换。',
       '',
-      '当前桌面端实际选用模型未知（不猜测），暂不开放桌面端与无头引擎互切。',
-      '如需多引擎独立调度，请在 Thread 任务分身内使用 /switch。',
+      '要单独调整分身，请在任务 Thread 中使用 /switch。',
     ];
-    return { embeds: [{ title: '🖥️ 当前主频道运行环境（只读）', description: lines.join('\n') }] };
+    return { embeds: [{ title, description: lines.join('\n') }] };
   }
-  const opts = agent.runtime_options || {};
-  const model = String(opts.model || agent.model || '').trim();
+  const opts = agent?.runtime_options || {};
+  const model = String(opts.model || agent?.model || '').trim();
   const effort = String(opts.reasoning_effort ?? opts.effort ?? '').trim();
+  const engineLabel = switchEngineBaseName(agent, agentId);
   const lines = [
-    '本尊：' + (agent.name || agentId),
-    '运行方式：' + switchEngineBaseName(agent, agentId) + ` · ${runtime}（主频道只读）`,
-    '默认配置模型：' + (model || '未固定（实际运行模型未知，不猜测）'),
-    ...(effort ? ['默认思考强度：' + (EFFORT_LABELS[effort.toLowerCase()] || effort)] : []),
-    '运行状态：' + (status?.alive ? '就绪' : status ? '离线' : '未知')
-      + (status?.mode ? ' · ' + status.mode : ''),
-    ...(ref ? ['会话引用：' + ref] : []),
-    '安全域：' + (agent.trust_domain || 'default'),
+    `${label} · ${engineLabel} · ${statusText}`,
+    model
+      ? `默认模型：${model}（仅配置默认值，非实际运行回执）`
+      : '默认模型：未固定（实际运行模型未单独回传，不猜测）',
+    ...(effort ? [`默认思考强度：${EFFORT_LABELS[effort.toLowerCase()] || effort}（仅配置默认值）`] : []),
     '',
-    '主频道仅提供只读环境说明，不允许从主频道修改配置或切换引擎；仅 Thread 任务分身内可执行 /switch。',
+    '要单独调整分身，请在任务 Thread 中使用 /switch。',
   ];
-  return { embeds: [{ title: '🖥️ 当前主频道运行环境（只读）', description: lines.join('\n') }] };
+  return { embeds: [{ title, description: lines.join('\n') }] };
 }
 
 function formatEngineModelLines(agentLabel, modelLabel, effortLabel) {
@@ -350,6 +362,14 @@ function formatEngineModelLines(agentLabel, modelLabel, effortLabel) {
 }
 
 function summarizeSwitchTarget(draft, catalog, cfg, labels) {
+  if (!draft.model && cfg?.agents?.[draft.engine]?.runtime === 'agy-cli') {
+    return {
+      engineText: labels(draft.engine),
+      modelText: '未选择（请先手选模型）',
+      effortText: '待选择模型',
+      entry: null,
+    };
+  }
   const entry = catalog?.models?.find(m => m.id === draft.model) || null;
   const modelText = entry?.label || draft.model || '默认模型';
   const effortText = draft.orchestratorPlanner ? EFFORT_LABELS[detectEmbeddedEffort(draft.orchestratorPlanner)]
@@ -376,7 +396,11 @@ export function switchDraftPanel({
   readiness,
   compat,
   highCostWarning = '',
+  confirmState = null,
 }) {
+  const confirm = confirmState || (highCostWarning
+    ? { requiresConfirm: true, isHighCost: true, level: 'high_cost', reason: highCostWarning }
+    : { requiresConfirm: false, isHighCost: false, level: 'none', reason: '' });
   const labels = resolveSwitchEngineLabels(cfg, [clone.runtime_agent, ...targets]);
   const target = summarizeSwitchTarget(draft, catalog, cfg, labels);
   const engineChanged = draft.engine !== clone.runtime_agent;
@@ -429,6 +453,9 @@ export function switchDraftPanel({
 
   if (dirty && !compat?.ok) {
     lines.push('', `🚫 **兼容拦截**：${compat.reason}`);
+    if (engineChanged && !readiness?.ready) {
+      lines.push('', `⛔ **暂不可跨引擎切换**：${readiness?.reason || '缺少有效交接上下文，拒绝静默空白切换。'}`);
+    }
   } else if (dirty && !engineChanged) {
     lines.push('', '🔒 **同引擎原地续接**：仅更新此分身持久偏好（重启保留），沿用现有会话上下文，不清空、不触发摘要。');
   } else if (dirty && engineChanged) {
@@ -444,17 +471,20 @@ export function switchDraftPanel({
   if (busy && dirty) {
     lines.push('', '⏳ **忙时保护**：不会中断当前轮次，应用后将记入本轮结束自动切换。');
   }
-  if (dirty && highCostWarning) {
-    lines.push('', `💸 **高耗额提醒**：${highCostWarning}（需下一步独立确认）`);
+  if (dirty && confirm.isHighCost) {
+    lines.push('', `💸 **高耗额提醒**：${confirm.reason}（需下一步独立确认）`);
+  } else if (dirty && confirm.requiresConfirm) {
+    lines.push('', `🧩 **确认编排配置**：${confirm.reason}`);
   }
 
+  const seq = Number(draft.seq || 1);
   const components = [];
   const engineItems = targets.map(id => option(
     `${labels(id)}${id === clone.runtime_agent ? '（当前）' : ''}`,
     id
   ));
   components.push(menu(
-    `relay:switch:eng:${draft.draftId}:${draft.engPage}`,
+    `relay:switch:eng:${draft.draftId}:${draft.engPage}:${seq}`,
     '选择执行引擎',
     engineItems,
     draft.engPage,
@@ -474,8 +504,8 @@ export function switchDraftPanel({
       return option(`${m.label || m.id}${suffix}`, m.id);
     });
     components.push(menu(
-      `relay:switch:mod:${draft.draftId}:${draft.modPage}`,
-      '选择模型',
+      `relay:switch:mod:${draft.draftId}:${draft.modPage}:${seq}`,
+      !draft.model && agy ? '请先选择目标模型（必选）' : '选择模型',
       modelItems,
       draft.modPage,
       null,
@@ -484,22 +514,29 @@ export function switchDraftPanel({
   }
 
   if (orchestrated && agy.planners.length) {
-    components.push(menu(`relay:switch:planm:${draft.draftId}`, 'Planner 主模型',
+    components.push(menu(`relay:switch:planm:${draft.draftId}:${seq}`, 'Planner 主模型',
       agy.planners.map(p => option(`${p.name}（Gemini ${p.name}）`, p.family)),
       1, null, planner ? tokenFor(planner.family) : ''));
   }
-  const efforts = orchestrated ? planner?.efforts || []
+  const efforts = (!draft.model && agy) ? []
+    : orchestrated ? planner?.efforts || []
     : group?.variants ? group.efforts
     : target.entry?.embeddedEffort ? [] : target.entry?.efforts || [];
   if (efforts.length > 0) {
     const effortItems = efforts.map(e => {
       const tags = [];
       if (e === target.entry?.defaultEffort) tags.push('默认');
-      if (getHighCostWarning({ effort: e })) tags.push('高耗');
+      const variantId = orchestrated ? planner?.variants?.find(v => v.effort === e)?.id : '';
+      if (getHighCostWarning({
+        model: orchestrated ? planner?.model || '' : '',
+        effort: orchestrated ? '' : e,
+        orchestratorPlanner: variantId,
+        agentCfg: cfg?.agents?.[draft.engine],
+      })) tags.push('高耗');
       return option(`${EFFORT_LABELS[e] || e}${tags.length ? `·${tags.join('/')}` : ''}`, e);
     });
     components.push(menu(
-      `relay:switch:${orchestrated ? 'plane' : 'eff'}:${draft.draftId}`,
+      `relay:switch:${orchestrated ? 'plane' : 'eff'}:${draft.draftId}:${seq}`,
       orchestrated ? 'Planner 思考强度' : '选择思考强度',
       effortItems,
       1,
@@ -509,10 +546,11 @@ export function switchDraftPanel({
   }
 
   const blocked = !dirty || !compat?.ok || (engineChanged && !readiness?.ready);
-  const seq = Number(draft.seq || 1);
   const actions = [];
-  if (highCostWarning) {
+  if (confirm.isHighCost) {
     actions.push(button(`relay:switch:step2:${draft.draftId}:${seq}`, '⚠️ 下一步：确认高耗额', 1, blocked));
+  } else if (confirm.requiresConfirm) {
+    actions.push(button(`relay:switch:step2:${draft.draftId}:${seq}`, '下一步：确认编排配置', 1, blocked));
   } else {
     actions.push(button(
       `relay:switch:apply:${draft.draftId}:${seq}`,
@@ -534,7 +572,7 @@ export function switchDraftPanel({
     embeds: [{
       title: '🎛️ 调整当前任务引擎与模型',
       description: lines.join('\n').slice(0, 3900),
-      color: blocked && dirty ? 0xe74c3c : highCostWarning ? 0xe67e22 : 0x3498db,
+      color: blocked && dirty ? 0xe74c3c : confirm.isHighCost ? 0xe67e22 : 0x3498db,
     }],
     components,
   };
@@ -546,9 +584,13 @@ export function switchHighCostConfirmPanel({
   clone,
   draft,
   catalog,
-  highCostWarning,
+  highCostWarning = '',
+  confirmState = null,
   readiness,
 }) {
+  const confirm = confirmState || (highCostWarning
+    ? { requiresConfirm: true, isHighCost: true, level: 'high_cost', reason: highCostWarning }
+    : { requiresConfirm: true, isHighCost: false, level: 'confirm_orchestrator', reason: '启用自动编排前需确认编排配置。' });
   const labels = resolveSwitchEngineLabels(cfg, [clone.runtime_agent, draft.engine]);
   const target = summarizeSwitchTarget(draft, catalog, cfg, labels);
   const crossEngine = draft.engine !== clone.runtime_agent;
@@ -558,7 +600,7 @@ export function switchHighCostConfirmPanel({
     '',
     `目标配置：**${target.engineText}** · **${target.modelText}** · **${target.effortText}**`,
     ...(draft.orchestratorPlanner ? ['Planner 主模型：' + draft.orchestratorPlanner + ' · Executor 自动'] : []),
-    `💸 ${highCostWarning}`,
+    `${confirm.isHighCost ? '💸' : '🧩'} ${confirm.reason}`,
   ];
   if (crossEngine) {
     lines.push(readiness?.requiresInference
@@ -570,14 +612,89 @@ export function switchHighCostConfirmPanel({
   }
   return {
     embeds: [{
-      title: '⚠️ 确认启用高耗额配置？',
+      title: confirm.isHighCost ? '⚠️ 确认启用高耗额配置？' : '🧩 确认编排配置',
       description: lines.join('\n').slice(0, 3900),
-      color: 0xe67e22,
+      color: confirm.isHighCost ? 0xe67e22 : 0x3498db,
     }],
     components: [row(
-      button(`relay:switch:confirm:${draft.draftId}:${Number(draft.seq || 1)}`, busy ? '⚠️ 确认预约高耗额' : '⚠️ 确认启用高耗额', 4),
-      button(`relay:switch:back:${draft.draftId}`, '⬅️ 返回调整', 2),
+      button(
+        `relay:switch:confirm:${draft.draftId}:${Number(draft.seq || 1)}`,
+        confirm.isHighCost
+          ? (busy ? '⚠️ 确认预约高耗额' : '⚠️ 确认启用高耗额')
+          : (busy ? '✅ 确认预约编排配置' : '✅ 确认编排配置'),
+        confirm.isHighCost ? 4 : 1
+      ),
+      button(`relay:switch:back:${draft.draftId}:${Number(draft.seq || 1)}`, '⬅️ 返回调整', 2),
       button(`relay:switch:cancel:${draft.draftId}`, '❌ 取消', 2),
+    )],
+  };
+}
+
+export function switchEngineLoadingPanel({ cfg, channel, clone, targets, draft, targetEngine }) {
+  const seq = Number(draft.seq || 1);
+  const labels = resolveSwitchEngineLabels(cfg, [clone.runtime_agent, ...targets]);
+  const engineItems = targets.map(id => option(
+    `${labels(id)}${id === clone.runtime_agent ? '（当前）' : ''}`,
+    id
+  ));
+  return {
+    embeds: [{
+      title: '🎛️ 调整当前任务引擎与模型',
+      description: [
+        `<#${channel}>`,
+        '',
+        `⏳ 正在切换至 **${labels(targetEngine)}** 并加载模型目录…`,
+        '旧引擎的模型、思考强度与应用按钮已临时禁用，请稍候。',
+      ].join('\n'),
+      color: 0x3498db,
+    }],
+    components: [
+      menu(
+        `relay:switch:eng:${draft.draftId}:${draft.engPage || 1}:${seq}`,
+        '选择执行引擎',
+        engineItems,
+        draft.engPage || 1,
+        null,
+        tokenFor(targetEngine)
+      ),
+      menu(
+        `relay:switch:mod:${draft.draftId}:1:${seq}`,
+        '⏳ 正在加载新引擎模型目录…',
+        [option('⏳ 正在加载新引擎模型目录…', '__loading__')],
+        1,
+        null,
+        '',
+        true
+      ),
+      menu(
+        `relay:switch:eff:${draft.draftId}:${seq}`,
+        '⏳ 等待模型目录加载…',
+        [option('⏳ 等待模型目录加载…', '__loading__')],
+        1,
+        null,
+        '',
+        true
+      ),
+      row(
+        button(`relay:switch:apply:${draft.draftId}:${seq}`, '⏳ 正在加载…', 3, true),
+        button(`relay:switch:cancel:${draft.draftId}`, '❌ 取消', 2)
+      ),
+    ],
+  };
+}
+
+export function switchErrorRecoveryPanel({ channel, draftId, seq, message, canReturn = false }) {
+  const desc = [
+    `<#${channel}>`,
+    String(message || '未知错误').slice(0, 500),
+    ...(canReturn ? ['', '已保留原预览配置，可返回继续调整或重新打开。'] : []),
+  ].join('\n');
+  return {
+    embeds: [{ title: '⚠️ 切换操作失败', description: desc, color: 0xe74c3c }],
+    components: [row(
+      ...(canReturn ? [button(`relay:switch:back:${draftId}:${seq}`, '⬅️ 返回当前预览', 1)] : []),
+      button('relay:switch:reopen', '🔄 重新打开切换面板', 2),
+      ...(canReturn ? [button(`relay:switch:cancel:${draftId}`, '❌ 取消', 2)] : []),
     )],
   };
 }

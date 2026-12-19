@@ -12,6 +12,7 @@ export async function sendPeerMessage({
   kind = 'request',
   body = '',
   threadId = '',
+  replyTo = '',
   hop = 0,
   maxHops = 0,
   attachments = [],
@@ -56,6 +57,9 @@ export async function sendPeerMessage({
   delete meta.session_key;
   delete meta.from_actor;
   delete meta.from_owner;
+  const replyToId = String(replyTo || meta.reply_to || '').trim();
+  if (replyToId) meta.reply_to = replyToId;
+  else delete meta.reply_to;
   const senderOwner = from.clone && config.agents[from.clone.owner];
   meta.from_trust_domain = from.clone?.trust_domain || senderOwner?.trust_domain || auth.fromCfg.trust_domain || '';
   if (from.clone && [from.clone, senderOwner, auth.fromCfg].some(cfg =>
@@ -104,13 +108,20 @@ export async function sendPeerMessage({
   const runtimeName = auth.toCfg.runtime || 'wait-queue';
   const runtime = getRuntimeAdapter(runtimeName);
   const callback = {
-    threadId: envelope.thread_id, fromActor: from.actor, toActor: to.actor, kind, now: Date.now(),
+    reqId: replyToId,
+    threadId: originalThread || envelope.thread_id,
+    fromActor: from.actor,
+    toActor: to.actor,
+    kind,
+    now: Date.now(),
   };
+  let surface = null;
   if (to.clone && kind !== 'notify') {
-    const surface = store.claimSlaSurface?.({ ...callback, threadId: originalThread || envelope.thread_id });
+    surface = store.claimSlaSurface?.(callback);
     if (surface) envelope.meta.surface_discord = surface;
   }
-  store.resolveSla?.(callback) ?? (kind === 'reply' && store.resolveSlaByThread?.(envelope.thread_id));
+  store.resolveSla?.({ ...callback, reqId: callback.reqId || surface?.req_id || '' })
+    ?? (kind === 'reply' && store.resolveSlaByThread?.(envelope.thread_id));
   const queued = runtime.mode === 'push' && !forceLocal && (queuePush || store.getDaemonStatus().alive);
   if (queued) await store.queueClone?.(envelope.thread_id, toAgent);
   const track = kind === 'request' && slaSec > 0 && Number.isSafeInteger(slaSec);

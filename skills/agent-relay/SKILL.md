@@ -48,8 +48,8 @@ Run it asynchronously (`WaitMsBeforeAsync: 500`, `IsDaemon: false`, no polling/h
   agent-relay send --from <my_agent_id> --to <target_agent_id> --kind request --body - <<'EOF'
   <context + concrete question>
   EOF
-  # When answering a peer request (use the thread & hop+1 shown in the envelope):
-  agent-relay send --from <my_agent_id> --to <sender_agent_id> --kind reply --thread <thread_id> --hop <hop+1> --body - <<'EOF'
+  # When answering a peer request (include --thread, --reply-to, and hop+1 shown in the envelope):
+  agent-relay send --from <my_agent_id> --to <sender_agent_id> --kind reply --thread <thread_id> --reply-to <req_id> --hop <hop+1> --body - <<'EOF'
   <concise result>
   EOF
   ```

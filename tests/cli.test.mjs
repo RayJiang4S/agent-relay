@@ -1172,7 +1172,7 @@ setTimeout(() => {
     assert.deepEqual(JSON.parse(fs.readFileSync(store.queuePath('worker'))), second);
     return start();
   });
-  return { first, start, store, second, starts, supervise, gate: path.join(tmp, 'reload-now') };
+  return { first, start, store, second, starts, supervise, cfg, gate: path.join(tmp, 'reload-now') };
 }
 
 test('SIGUSR1 finishes the active worker and preserves the next request on disk', async t => {
@@ -1260,23 +1260,34 @@ test('CLI request SLA validation, defaults, opt-out and Discord button outbox al
   assert.deepEqual(queue('discord', 'send', '--buttons-json', JSON.stringify(card.components)).components, card.components);
 });
 
-test('blocking reload inside a push turn times out during an ongoing drain and releases the queue', async t => {
-  const { first, store, supervise, gate } = await drainFixture(t, 100, true);
-  const replacementReady = supervise();
-  // A fresh drain would force exit after 1s. Start the outer drain first so it
-  // waits for this worker while the nested CLI waits for that same daemon.
-  first.kill('SIGUSR1');
-  await pollUntil(() => fs.readFileSync(store.logFile, 'utf8').includes('DAEMON_DRAIN_START'));
+test('daemon-managed worker blocks self-reload fast while external operator drain reload, doctor, and pending delivery succeed cleanly', async t => {
+  const { first, store, start, supervise, cfg, gate } = await drainFixture(t, 800, true);
   fs.writeFileSync(gate, '');
-  await pollUntil(() => fs.existsSync(gate + '.result'), 9500);
-  const result = JSON.parse(fs.readFileSync(gate + '.result'));
-  assert.equal(result.status, 1);
-  assert.equal(JSON.parse(result.output).error, 'daemon_drain_timeout');
+  await pollUntil(() => fs.existsSync(gate + '.result'), 5000);
+  const blocked = JSON.parse(fs.readFileSync(gate + '.result'));
+  assert.equal(blocked.status, 1);
+  const blockedJson = JSON.parse(blocked.output);
+  assert.equal(blockedJson.error, 'daemon_self_reload_blocked');
+  assert.equal(blockedJson.old_pid, first.pid);
+
+  const replacementReady = supervise();
+  const reload = start('reload', '--drain', '--respawn-timeout', '5', '--json');
   assert.equal(await first.exited, 0);
   const replacement = await replacementReady;
+  await pollUntil(() => reload.exitCode !== null && reload.output);
+  assert.equal(reload.exitCode, 0, reload.errors);
+  const reloaded = JSON.parse(reload.output);
+  assert.equal(reloaded.ok, true);
+  assert.equal(reloaded.old_pid, first.pid);
+  assert.equal(reloaded.new_pid, replacement.pid);
   await pollUntil(() => store.peekCount('chief') === 2);
   assert.equal(store.getDaemonStatus().pid, replacement.pid);
   assert.equal(store.peekCount('worker'), 0);
+
+  const doctorRaw = execFileSync(process.execPath,
+    [path.resolve('bin/agent-relay.mjs'), 'doctor', '--config', cfg, '--json'], { encoding: 'utf8', timeout: 5000 });
+  const doctor = JSON.parse(doctorRaw);
+  assert.equal(doctor.ok, true);
 });
 
 test('KeepAlive after SIGKILL preserves queued work, switch drafts, routes and bindings', async t => {
@@ -1297,4 +1308,52 @@ test('KeepAlive after SIGKILL preserves queued work, switch drafts, routes and b
   assert.ok(replies.some(reply => reply.thread_id === 'pending-turn' && reply.content === 'finished'));
   assert.ok(fs.readFileSync(starts, 'utf8').length >= 2);
   assert.deepEqual(files.map(file => fs.readFileSync(file, 'utf8')), snapshot);
+});
+
+test('send --reply-to and config rollback from codex-exec to wait-queue reload cleanly without losing queued work or state', async t => {
+  const { first, store, start, cfg } = await drainFixture(t, 300);
+  await store.upsertClone({ owner: 'chief', slug: 'rollback', agent: 'worker', channel_id: '456' });
+  store.updateSwitchDrafts(drafts => { drafts.rollback = { engine: 'worker', updatedAt: Date.now() }; });
+  store.claimThreadRoute('456', () => ({ ok: true, runtime_agent: 'worker' }));
+  store.writeListenerState('worker', {
+    ...store.readListenerState('worker'),
+    main_session: { session_id: 'sid-rollback', cwd: path.dirname(cfg), updated_at: Date.now() },
+  });
+
+  const cli = path.resolve('bin/agent-relay.mjs');
+  execFileSync(process.execPath, [
+    cli, 'send', '--from', 'chief', '--to', 'worker', '--kind', 'reply',
+    '--thread', 'thread-rollback', '--reply-to', 'rel_req_123', '--body', 'follow up', '--config', cfg,
+  ], { encoding: 'utf8', timeout: 5000 });
+
+  const cfgData = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+  cfgData.agents.worker = { name: 'Worker', runtime: 'wait-queue' };
+  fs.writeFileSync(cfg, JSON.stringify(cfgData));
+
+  const replacementReady = first.exited.then(() => {
+    const prequeued = fs.readFileSync(store.queuePath('worker'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(prequeued.length, 2);
+    return start();
+  });
+  const reload = start('reload', '--drain', '--respawn-timeout', '5', '--json');
+  assert.equal(await first.exited, 0);
+  await pollUntil(() => reload.exitCode !== null && reload.output);
+  assert.equal(reload.exitCode, 0, reload.errors);
+  const reloaded = JSON.parse(reload.output);
+  assert.equal(reloaded.ok, true);
+  const replacement = await replacementReady;
+  assert.equal(store.getDaemonStatus().pid, replacement.pid);
+
+  // Under wait-queue, queued items remain safely in worker's pull queue with meta.reply_to intact.
+  const queued = store.drain('worker');
+  const linked = queued.find(item => item.content === 'follow up');
+  assert.ok(linked);
+  assert.equal(linked.meta.reply_to, 'rel_req_123');
+  assert.equal(store.readListenerState('worker')?.main_session?.session_id, 'sid-rollback');
+  assert.equal(store.readClones().length, 1);
+  assert.ok(store.readSwitchDrafts().rollback);
+  assert.ok(store.readThreadRoute('456'));
+
+  const doctor = JSON.parse(execFileSync(process.execPath, [cli, 'doctor', '--config', cfg, '--json'], { encoding: 'utf8', timeout: 5000 }));
+  assert.equal(doctor.ok, true);
 });

@@ -2457,6 +2457,37 @@ test('same-channel human delivery covers duplicate callback items', () => {
   assert.deepEqual(cleared, ['r']);
 });
 
+test('out-of-order replies on same Discord thread surface each request once without clearing sibling requests', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-out-of-order-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const store = new RelayStateStore({ stateDir, quietStdout: true });
+  const config = { agents: { chief: { name: '协调员' }, worker: { name: '执行者' } }, watchdog: { default_request_sla_sec: 30 } };
+  const clone = await store.upsertClone({ owner: 'chief', slug: 'task', agent: 'worker', channel_id: '123' });
+  const reqA = await sendPeerMessage({ config, store, fromAgent: clone.clone_id, toAgent: 'chief', threadId: 'discord:thread:123', body: 'task A' });
+  const reqB = await sendPeerMessage({ config, store, fromAgent: clone.clone_id, toAgent: 'chief', threadId: 'discord:thread:123', body: 'task B' });
+  store.drain('chief');
+
+  await sendPeerMessage({ config, store, fromAgent: 'chief', toAgent: clone.clone_id, kind: 'reply', replyTo: reqB.id, body: 'done B' });
+  const [itemB] = store.drain('worker');
+  assert.equal(itemB.meta.surface_discord?.req_id, reqB.id);
+  assert.ok(!store.readSlaRequests().find(e => e.id === reqA.id)?.resolved_at);
+
+  let triggers = 0;
+  surfaceCallbacks({ store, items: [itemB], replyText: 'surface B', triggerOutbox: () => triggers++ });
+  assert.equal(store.hasSlaUnreported(reqB.id), false);
+  assert.equal(store.hasSlaUnreported(reqA.id), true);
+
+  await sendPeerMessage({ config, store, fromAgent: 'chief', toAgent: clone.clone_id, kind: 'reply', replyTo: reqA.id, body: 'done A' });
+  const [itemA] = store.drain('worker');
+  assert.equal(itemA.meta.surface_discord?.req_id, reqA.id);
+  surfaceCallbacks({ store, items: [itemA], replyText: 'surface A', triggerOutbox: () => triggers++ });
+  surfaceCallbacks({ store, items: [itemB, itemA], replyText: 'duplicate', triggerOutbox: () => triggers++ });
+  assert.equal(store.hasSlaUnreported(reqA.id), false);
+  assert.equal(triggers, 2);
+  const jobs = store.claimOutboxJobs();
+  assert.deepEqual(jobs.map(j => j.job.body), ['surface B', 'surface A']);
+});
+
 test('push runtime populates batchMsgIds across merged Discord human messages on run start', async t => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-batch-msgs-'));
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));

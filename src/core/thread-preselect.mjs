@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { canonicalPath } from './session-routing.mjs';
-import { detectEmbeddedEffort, getHighCostWarning, isEffortAllowed, isModelAllowed, isAgyOrchestratorModel } from './switch-catalog.mjs';
+import { classifySwitchConfirmation, detectEmbeddedEffort, isEffortAllowed, isModelAllowed, isAgyOrchestratorModel } from './switch-catalog.mjs';
 
 const pause = reason => ({ ok: false, action: 'pause', reason });
 const options = cfg => cfg?.runtime_options || {};
@@ -190,7 +190,13 @@ export function resolveThreadEngineSelection({
       failure = pause('effort_disallowed');
       continue;
     }
-    const warning = getHighCostWarning({ model, effort, agentCfg: cfg });
+    const confirm = classifySwitchConfirmation({
+      model,
+      effort,
+      orchestratorPlanner: opts.orchestrator_planner,
+      agentCfg: cfg,
+    });
+    const warning = confirm.requiresConfirm ? confirm.reason : '';
     const route = { ...(isAgyOrchestratorModel(model) && opts.orchestrator_planner &&
       { orchestrator_planner: opts.orchestrator_planner }), runtime_agent: id, engine_family: family, model, effort, cwd,
       trust_domain: cfg.trust_domain || '', directive_matched: directive.matched };

@@ -241,13 +241,7 @@ function buildCatalogFallback(opts) {
   }));
 }
 
-export async function getEngineCatalog(agentId, agentCfg, {
-  config = {},
-  env = process.env,
-  homeDir,
-  timeoutMs = 5000,
-  bypassCache = false,
-} = {}) {
+function resolveCatalogCacheKey(agentCfg, { config = {}, env = process.env, homeDir } = {}) {
   const runtime = String(agentCfg?.runtime || '').trim();
   const opts = agentCfg?.runtime_options || {};
   const quotaBins = resolveQuotaBins(config, { env, homeDir });
@@ -257,46 +251,12 @@ export async function getEngineCatalog(agentId, agentCfg, {
     : runtime === 'agy-cli' ? quotaBins.agyBin
     : runtime === 'grok-cli' ? quotaBins.grokBin
     : '';
+  return { runtime, opts, bin, cacheKey: `${runtime}:${bin}` };
+}
 
-  const cacheKey = `${runtime}:${bin}`;
-  let base = null;
-  if (!bypassCache) {
-    const cached = catalogCache.get(cacheKey);
-    if (cached && Date.now() - cached.at < CATALOG_TTL_MS) {
-      base = cached.value;
-    }
-  }
-
-  if (!base) {
-    base = await runSingleFlight(`catalog:${cacheKey}`, async () => {
-      let models = null;
-      let source = 'fallback';
-      if (runtime === 'codex-exec' && bin) {
-        models = await probeCodexModelList(bin, timeoutMs, env);
-        if (models?.length) source = 'cli:codex app-server';
-      } else if (runtime === 'agy-cli' && bin) {
-        const res = await runCommandText(bin, ['models'], timeoutMs, env);
-        const parsed = parseAgyModelsOutput(res.stdout);
-        if (parsed.length) {
-          models = parsed;
-          source = 'cli:agy models';
-        }
-      } else if (runtime === 'grok-cli' && bin) {
-        const res = await runCommandText(bin, ['models'], timeoutMs, env);
-        const parsed = parseGrokModelsOutput(res.stdout);
-        if (parsed.models.length) {
-          models = parsed.models;
-          source = 'cli:grok models';
-        }
-      }
-      const value = { source, models: models || [] };
-      if (source !== 'fallback') {
-        catalogCache.set(cacheKey, { at: Date.now(), value });
-      }
-      return value;
-    });
-  }
-
+function finalizeEngineCatalog(agentId, agentCfg, base) {
+  const runtime = String(agentCfg?.runtime || '').trim();
+  const opts = agentCfg?.runtime_options || {};
   const allowedModels = Array.isArray(opts.allowed_models) ? opts.allowed_models : null;
   const allowedEfforts = Array.isArray(opts.allowed_efforts) ? opts.allowed_efforts : null;
   let models = (base.models.length ? base.models : buildCatalogFallback(opts))
@@ -335,6 +295,63 @@ export async function getEngineCatalog(agentId, agentCfg, {
     defaultModel,
     models,
   };
+}
+
+export function peekCachedEngineCatalog(agentId, agentCfg, { config = {}, env = process.env, homeDir } = {}) {
+  const { cacheKey } = resolveCatalogCacheKey(agentCfg, { config, env, homeDir });
+  const cached = catalogCache.get(cacheKey);
+  if (!cached || Date.now() - cached.at >= CATALOG_TTL_MS) return null;
+  return finalizeEngineCatalog(agentId, agentCfg, cached.value);
+}
+
+export async function getEngineCatalog(agentId, agentCfg, {
+  config = {},
+  env = process.env,
+  homeDir,
+  timeoutMs = 5000,
+  bypassCache = false,
+} = {}) {
+  const { runtime, bin, cacheKey } = resolveCatalogCacheKey(agentCfg, { config, env, homeDir });
+
+  let base = null;
+  if (!bypassCache) {
+    const cached = catalogCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < CATALOG_TTL_MS) {
+      base = cached.value;
+    }
+  }
+
+  if (!base) {
+    base = await runSingleFlight(`catalog:${cacheKey}`, async () => {
+      let models = null;
+      let source = 'fallback';
+      if (runtime === 'codex-exec' && bin) {
+        models = await probeCodexModelList(bin, timeoutMs, env);
+        if (models?.length) source = 'cli:codex app-server';
+      } else if (runtime === 'agy-cli' && bin) {
+        const res = await runCommandText(bin, ['models'], timeoutMs, env);
+        const parsed = parseAgyModelsOutput(res.stdout);
+        if (parsed.length) {
+          models = parsed;
+          source = 'cli:agy models';
+        }
+      } else if (runtime === 'grok-cli' && bin) {
+        const res = await runCommandText(bin, ['models'], timeoutMs, env);
+        const parsed = parseGrokModelsOutput(res.stdout);
+        if (parsed.models.length) {
+          models = parsed.models;
+          source = 'cli:grok models';
+        }
+      }
+      const value = { source, models: models || [] };
+      if (source !== 'fallback') {
+        catalogCache.set(cacheKey, { at: Date.now(), value });
+      }
+      return value;
+    });
+  }
+
+  return finalizeEngineCatalog(agentId, agentCfg, base);
 }
 
 export function resolveEffectiveCloneSettings(clone, agentCfg, catalog) {
@@ -389,8 +406,13 @@ export function checkSameEngineOverrideCompatibility(runtimeName, { model = '', 
   }
   const embedded = detectEmbeddedEffort(model);
   if (runtimeName === 'agy-cli') {
-    if (!model && catalog && (opts.model || opts.allowed_models)) {
-      return { ok: false, reason: '未找到可用的 AGY 模型。' };
+    if (!model && catalog) {
+      return {
+        ok: false,
+        reason: catalog.models?.length
+          ? '默认推荐组合不可用，请先在下方手选可用的 AGY 模型。'
+          : '未找到可用的 AGY 模型。',
+      };
     }
     if (isAgyOrchestratorModel(model)) {
       const planner = catalog && buildAgySwitchPresentation(catalog, opts).planners.find(p => p.model === model);
@@ -420,25 +442,120 @@ export function checkSameEngineOverrideCompatibility(runtimeName, { model = '', 
   return { ok: true };
 }
 
-export function getHighCostWarning({ model = '', effort = '', agentCfg = null } = {}) {
-  const embedded = detectEmbeddedEffort(model);
-  const effectiveEffort = (embedded || String(effort || '').trim()).toLowerCase();
+export function classifySwitchConfirmation({
+  model = '',
+  effort = '',
+  orchestratorPlanner = '',
+  agentCfg = null,
+} = {}) {
+  const modelStr = String(model || '').trim();
+  const plannerStr = String(orchestratorPlanner || '').trim();
+  const orchestrated = isAgyOrchestratorModel(modelStr);
+  const isVirtualOrchestrator = modelStr === AGY_ORCHESTRATOR_VIRTUAL_ID;
   const extraHighModels = Array.isArray(agentCfg?.runtime_options?.high_cost_models)
     ? agentCfg.runtime_options.high_cost_models
     : [];
+  const effectiveEffort = (
+    orchestrated
+      ? (detectEmbeddedEffort(plannerStr) || String(effort || '').trim())
+      : (detectEmbeddedEffort(modelStr) || String(effort || '').trim())
+  ).toLowerCase();
+
   const reasons = [];
   if (HIGH_COST_EFFORTS.has(effectiveEffort)) {
     reasons.push(`高强度推理（${EFFORT_LABELS[effectiveEffort] || effectiveEffort}）`);
   }
-  if (/(?:^|[-_])(opus|orchestrator|ultra|max)(?:$|[-_])/i.test(String(model || ''))
-    || extraHighModels.some((pat) => matchesModelPattern(model, pat))) {
-    reasons.push(`高耗额模型（${model}）`);
+  const highCostNameRe = /(?:^|[-_])(opus|ultra|max)(?:$|[-_])/i;
+  if (!isVirtualOrchestrator) {
+    if ((!orchestrated && highCostNameRe.test(modelStr))
+      || (modelStr && extraHighModels.some((pat) => matchesModelPattern(modelStr, pat)))) {
+      reasons.push(`高耗额模型（${modelStr}）`);
+    }
+    if (orchestrated && plannerStr
+      && (highCostNameRe.test(plannerStr) || extraHighModels.some((pat) => matchesModelPattern(plannerStr, pat)))) {
+      reasons.push(`高耗额模型（${plannerStr}）`);
+    }
   }
-  if (!reasons.length) return '';
-  return `所选配置包含${reasons.join('、')}，额度消耗显著更高。`;
+  if (reasons.length > 0) {
+    return {
+      requiresConfirm: true,
+      isHighCost: true,
+      level: 'high_cost',
+      reason: `所选配置包含${reasons.join('、')}，额度消耗显著更高。`,
+    };
+  }
+  if (orchestrated) {
+    return {
+      requiresConfirm: true,
+      isHighCost: false,
+      level: 'confirm_orchestrator',
+      reason: '自动编排的 Executor 模型由系统自动路由且不单独回传，额度占用取决于实际路由与执行轮次；启用前请确认编排配置。',
+    };
+  }
+  return {
+    requiresConfirm: false,
+    isHighCost: false,
+    level: 'none',
+    reason: '',
+  };
+}
+
+export function getHighCostWarning({ model = '', effort = '', orchestratorPlanner = '', agentCfg = null } = {}) {
+  const res = classifySwitchConfirmation({ model, effort, orchestratorPlanner, agentCfg });
+  return res.isHighCost ? res.reason : '';
 }
 
 export const AGY_ORCHESTRATOR_VIRTUAL_ID = '__orchestrator__';
+export const DEFAULT_AGY_CROSS_MODEL = 'gemini-pro-orchestrator-neon';
+export const DEFAULT_AGY_CROSS_PLANNER = 'gemini-4-neon-high';
+
+export function pickCrossEngineDefaultSelection(agentCfg, catalog) {
+  const runtime = String(agentCfg?.runtime || '').trim();
+  const opts = agentCfg?.runtime_options || {};
+  const models = Array.isArray(catalog?.models) ? catalog.models : [];
+  if (runtime !== 'agy-cli') {
+    const m = models.find(x => x.id === catalog?.defaultModel) || models[0];
+    const cfgEff = String(opts.reasoning_effort ?? opts.effort ?? '').trim().toLowerCase();
+    const effort = m?.embeddedEffort ? '' : (cfgEff && m?.efforts?.includes(cfgEff) ? cfgEff : (m?.defaultEffort || ''));
+    return { model: m?.id || '', effort, orchestratorPlanner: '' };
+  }
+  const isDedicatedPool = Boolean(opts.system_prompt || opts.system_prompt_file);
+  if (isDedicatedPool && typeof opts.model === 'string' && opts.model.trim()) {
+    const cfgModel = opts.model.trim();
+    const cfgPlanner = isAgyOrchestratorModel(cfgModel) ? String(opts.orchestrator_planner || '').trim() : '';
+    const cfgEff = String(opts.reasoning_effort ?? opts.effort ?? '').trim().toLowerCase();
+    const m = models.find(x => x.id === cfgModel);
+    const eff = m?.embeddedEffort || isAgyOrchestratorModel(cfgModel)
+      ? ''
+      : (cfgEff && m?.efforts?.includes(cfgEff) ? cfgEff : (m?.defaultEffort || ''));
+    if (m && checkSameEngineOverrideCompatibility('agy-cli', {
+      model: cfgModel,
+      effort: eff,
+      orchestratorPlanner: cfgPlanner,
+      catalog,
+      agentCfg,
+    }).ok) {
+      return { model: cfgModel, effort: eff, orchestratorPlanner: cfgPlanner };
+    }
+  }
+  const agy = buildAgySwitchPresentation(catalog || { models: [] }, opts);
+  const neonPlanner = agy.planners.find(p => p.model === DEFAULT_AGY_CROSS_MODEL);
+  const neonHigh = neonPlanner?.variants?.find(v => v.id === DEFAULT_AGY_CROSS_PLANNER);
+  if (neonPlanner && neonHigh && checkSameEngineOverrideCompatibility('agy-cli', {
+    model: DEFAULT_AGY_CROSS_MODEL,
+    effort: '',
+    orchestratorPlanner: DEFAULT_AGY_CROSS_PLANNER,
+    catalog,
+    agentCfg,
+  }).ok) {
+    return {
+      model: DEFAULT_AGY_CROSS_MODEL,
+      effort: '',
+      orchestratorPlanner: DEFAULT_AGY_CROSS_PLANNER,
+    };
+  }
+  return { model: '', effort: '', orchestratorPlanner: '' };
+}
 
 export function resolveAgyPlannerFamily(model) {
   if (!isAgyOrchestratorModel(model)) return '';

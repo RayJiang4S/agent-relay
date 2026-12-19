@@ -144,9 +144,9 @@ For a Discord thread, use `agent-relay discord create-thread --agent coordinator
 - `agent-relay doctor [--json]` — Read-only diagnostics for config, runtime CLIs, voice toolchain, and Discord intents/permissions
 - `agent-relay quota [--json] [--engine agy,codex,grok]` — Unified quota & telemetry across Antigravity, Codex, and Grok Build (alias: `usage`). Set `quota.hint_file` to a local JSON file to prepend a fresh `hint_line` to normal `wait` deliveries only. `quota.hint_max_age_sec` defaults to 86400.
 - `agent-relay wait <agent_id>` — Arm standing background listener (`0% CPU` while idle)
-- `agent-relay send [--from <actor>] --to <actor> --body <text|-> [--kind request|reply|notify] [--thread <id>] [--hop <n>] [--max-hops <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]`
+- `agent-relay send [--from <actor>] --to <actor> --body <text|-> [--kind request|reply|notify] [--thread <id>] [--reply-to <req_id>] [--hop <n>] [--max-hops <n>] [--attach <path>] [--model <m>] [--reasoning-effort <e>] [--service-tier <t>] [--cwd <dir>] [--add-dir <dir>] [--sandbox <mode>] [--worktree] [--ephemeral] [--timeout-ms <ms>]`
 - `agent-relay daemon [--quiet]` / `agent-relay reply` — Optional IM & push-runtime daemon (`codex-exec`, `agy-cli`, `grok-cli`, peer auto-reply) & outbound reply (see [setup guide](skills/agent-relay/references/setup.md))
-- `agent-relay daemon reload --drain [--timeout 300] [--json]` — Pause new dispatch, wait up to 300 seconds for active workers and the current outbox send, then exit. A supervisor must restart the daemon. Queued messages stay on disk.
+- `agent-relay daemon reload --drain [--timeout 300] [--respawn-timeout 15] [--json]` — Out-of-band graceful reload: pause new dispatch, wait up to 300 seconds for active workers and the current outbox send, then exit for supervisor respawn while preserving queued messages and sessions on disk (blocked with `daemon_self_reload_blocked` when called synchronously inside a daemon-managed worker turn).
 
 ## Guides & Recipes
 

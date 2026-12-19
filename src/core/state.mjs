@@ -316,28 +316,82 @@ export class RelayStateStore {
     return this.resolveSla({ threadId, kind: 'reply', now });
   }
 
-  resolveSla({ threadId, fromActor, toActor, kind, now = Date.now() }) {
-    return this.updateSlaRequests(entries => entries.filter(e => {
-      const threadReply = kind === 'reply' && threadId && e.thread_id === threadId;
-      // Clone routing can replace the original peer thread with a Discord thread.
-      const reverse = fromActor && toActor && e.to_actor === fromActor && e.from_actor === toActor &&
-        (!e.created_at || now >= e.created_at);
-      if (!threadReply && !reverse) return true;
-      if (!e.unreported || !e.origin_channel_id) return false;
-      e.resolved_at ||= now;
-      return true;
-    }));
+  resolveSla({ reqId = '', threadId = '', fromActor = '', toActor = '', kind = '', now = Date.now() }) {
+    const targetReqId = String(reqId || '').trim();
+    const targetThread = String(threadId || '').trim();
+    const matchesEntryThread = entry => !targetThread || entry.thread_id === targetThread ||
+      (Boolean(entry.origin_channel_id) && targetThread === 'discord:thread:' + entry.origin_channel_id);
+    return this.updateSlaRequests(entries => {
+      if (!targetReqId && kind === 'notify') return entries;
+      let matchedId = '';
+      if (targetReqId) {
+        const hit = entries.find(e => e.id === targetReqId && matchesEntryThread(e) &&
+          (!fromActor || !toActor || (e.to_actor === fromActor && e.from_actor === toActor)));
+        matchedId = hit?.id || '';
+      } else if (kind === 'request') {
+        if (targetThread && !/^discord:thread:/.test(targetThread)) {
+          const exact = entries.filter(e => !e.resolved_at && e.thread_id === targetThread &&
+            (!fromActor || !toActor || (e.to_actor === fromActor && e.from_actor === toActor)));
+          if (exact.length === 1) matchedId = exact[0].id;
+        }
+      } else if (targetThread) {
+        const exact = entries.filter(e => !e.resolved_at && e.thread_id === targetThread &&
+          (fromActor && toActor ? (e.to_actor === fromActor && e.from_actor === toActor) : kind === 'reply'));
+        if (exact.length === 1) {
+          matchedId = exact[0].id;
+        } else if (exact.length === 0 && fromActor && toActor) {
+          const sameOrigin = entries.filter(e => !e.resolved_at && e.to_actor === fromActor && e.from_actor === toActor &&
+            (!e.created_at || now >= e.created_at) && e.origin_channel_id &&
+            targetThread === 'discord:thread:' + e.origin_channel_id);
+          if (sameOrigin.length === 1) matchedId = sameOrigin[0].id;
+        }
+      } else if (fromActor && toActor) {
+        const rev = entries.filter(e => !e.resolved_at && e.to_actor === fromActor && e.from_actor === toActor &&
+          (!e.created_at || now >= e.created_at));
+        if (rev.length === 1) matchedId = rev[0].id;
+      }
+      if (!matchedId) return entries;
+      return entries.filter(e => {
+        if (e.id !== matchedId) return true;
+        if (!e.unreported || !e.origin_channel_id) return false;
+        e.resolved_at ||= now;
+        return true;
+      });
+    });
   }
 
-  claimSlaSurface({ threadId, fromActor, toActor, kind, now = Date.now() }) {
+  claimSlaSurface({ reqId = '', threadId = '', fromActor = '', toActor = '', kind = '', now = Date.now() }) {
     if (kind === 'notify') return null;
+    const targetReqId = String(reqId || '').trim();
+    const targetThread = String(threadId || '').trim();
+    const matchesEntryThread = entry => !targetThread || entry.thread_id === targetThread ||
+      (Boolean(entry.origin_channel_id) && targetThread === 'discord:thread:' + entry.origin_channel_id);
     let surface = null;
     this.updateSlaRequests(entries => {
-      const matches = entries.filter(e => e.unreported && e.origin_channel_id &&
+      const matches = entries.filter(e => e.unreported && e.origin_channel_id && !e.surface_claimed_at &&
         e.to_actor === fromActor && e.from_actor === toActor && (!e.created_at || now >= e.created_at));
-      const entry = matches.find(e => e.thread_id === threadId) || matches[0];
+      let entry = null;
+      if (targetReqId) {
+        entry = matches.find(e => e.id === targetReqId && matchesEntryThread(e)) || null;
+      } else if (kind !== 'reply') {
+        if (targetThread && !/^discord:thread:/.test(targetThread)) {
+          const exact = matches.filter(e => e.thread_id === targetThread);
+          if (exact.length === 1) entry = exact[0];
+        }
+      } else if (targetThread) {
+        const exact = matches.filter(e => e.thread_id === targetThread);
+        if (exact.length === 1) {
+          entry = exact[0];
+        } else if (exact.length === 0) {
+          const sameOrigin = matches.filter(e => targetThread === 'discord:thread:' + e.origin_channel_id);
+          if (sameOrigin.length === 1) entry = sameOrigin[0];
+        }
+      } else if (matches.length === 1) {
+        entry = matches[0];
+      }
       if (!entry) return;
       entry.resolved_at ||= now;
+      entry.surface_claimed_at = now;
       surface = { channel_id: entry.origin_channel_id, bot_agent: entry.origin_bot_agent, req_id: entry.id };
     });
     return surface;

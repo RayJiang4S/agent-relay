@@ -458,6 +458,7 @@ export async function cmdSend(flags) {
     kind,
     body,
     threadId: flags.thread || '',
+    replyTo: flags['reply-to'] ? String(flags['reply-to']).trim() : '',
     hop: Math.max(Number(flags.hop || 0), envHop + 1),
     maxHops: flags['max-hops'] !== undefined ? Number(flags['max-hops']) : 0,
     slaSec,

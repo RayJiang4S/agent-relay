@@ -1415,8 +1415,9 @@ test('task scope, coordinator, owner archive, thread switch and busy rejection',
   assert.equal(controls(preview).find(c => c.label?.includes('应用更改')).disabled, true);
   const selected = patched(await invoke(controls(preview)[0].custom_id, { values: ['next'] }));
   assert.match(selected.data.embeds[0].description, /跨引擎智能交接.*AGY/s);
+  const chosen = patched(await invoke(controls(selected)[1].custom_id, { values: ['gemini-4-carbon'] }));
   assert.equal(store.findCloneByThread('room').runtime_agent, 'worker');
-  const ok = findId(selected, '应用更改');
+  const ok = findId(chosen, '应用更改');
   assert.equal((await invoke(ok, {}, 'reader')).data.flags, 64);
   assert.equal((await invoke(ok, {}, 'admin', 'local', 'other')).data.flags, 64);
   for (const legacy of ['relay:switch:mode:fresh:next', 'relay:switch:ok:next', 'relay:switch:rt:next', 'relay:switch:cancel']) {
@@ -2391,7 +2392,8 @@ test('switch, archive confirm and flow hide technical IDs and disambiguate dupli
 
   const picked = patched(await invoke(menu.custom_id, { values: [menu.options[1].value] }));
   assert.match(picked.data.embeds[0].description, /・引擎：Codex · ⚡ 极速助手 → \*\*AGY CLI\*\*/);
-  const ok = patched(await invoke(findId(picked, '应用更改')));
+  const chosen = patched(await invoke(controls(picked)[1].custom_id, { values: ['gemini-4-carbon'] }));
+  const ok = patched(await invoke(findId(chosen, '应用更改')));
   assert.match(ok.data.embeds[0].description, /Codex → \*\*AGY CLI\*\*/);
   assert.doesNotMatch(ok.data.embeds[0].description, /codex-main|agy-dup/);
 

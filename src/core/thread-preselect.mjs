@@ -1,6 +1,7 @@
-import path from 'node:path';
-import { canonicalPath } from './session-routing.mjs';
-import { classifySwitchConfirmation, detectEmbeddedEffort, isEffortAllowed, isModelAllowed, isAgyOrchestratorModel } from './switch-catalog.mjs';
+import {
+  classifySwitchConfirmation, detectEmbeddedEffort, isEffortAllowed, isModelAllowed, isAgyOrchestratorModel,
+  rootsOfAgent, sandboxLevel, withinRoots,
+} from './switch-catalog.mjs';
 
 const pause = reason => ({ ok: false, action: 'pause', reason });
 const options = cfg => cfg?.runtime_options || {};
@@ -92,23 +93,11 @@ export function resolveOwnerEngineFamily(cfg = {}) {
   }
 }
 
-function within(dir, roots) {
-  return roots.some(root => !/^\.\.(?:\/|$)/.test(path.relative(canonicalPath(root), canonicalPath(dir))));
-}
-const rootsOf = cfg => [options(cfg).cwd || options(cfg).cd, cfg.cwd,
-  ...[options(cfg).allowed_cwds || cfg.allowed_cwds].flat()].filter(Boolean);
-
-function sandboxLevel(value) {
-  if (['read-only', 'readonly', 'ro'].includes(value)) return 2;
-  if (['workspace-write', 'sandboxed', 'enabled', 'on', true, 'true'].includes(value)) return 1;
-  if (['danger-full-access', 'full-access', 'off', 'disabled', 'none', false, 'false'].includes(value)) return 0;
-  return null;
-}
-
 export function checkLeastPrivilegeInheritance({
   parentId, parentCfg: p, parentBinding: binding, candidateId, candidateCfg: c, requestedCwd,
 }) {
   if (!p || !c || String(p.trust_domain || '').trim() !== String(c.trust_domain || '').trim()) return pause('trust_domain_mismatch');
+  if (c.allowed_owners?.length && !c.allowed_owners.includes('*') && !c.allowed_owners.includes(parentId)) return pause('owner_restricted');
   const po = options(p), co = options(c);
   const denied = p.deny_peer_to || [];
   if (parentId !== candidateId && (denied.includes('*') || denied.includes(candidateId) ||
@@ -130,12 +119,12 @@ export function checkLeastPrivilegeInheritance({
   if (co.extra_args?.includes('--dangerously-skip-permissions') && !po.extra_args?.includes('--dangerously-skip-permissions')) {
     return pause('permission_escalation');
   }
-  const parentRoots = rootsOf(p), childRoots = rootsOf(c);
-  if (parentRoots.length && (!childRoots.length || childRoots.some(dir => !within(dir, parentRoots)))) return pause('cwd_escalation');
+  const parentRoots = rootsOfAgent(p), childRoots = rootsOfAgent(c);
+  if (parentRoots.length && (!childRoots.length || childRoots.some(dir => !withinRoots(dir, parentRoots)))) return pause('cwd_escalation');
   if (parentRoots.length && [co.add_dirs || []].flat().some(dir =>
-    !within(dir, parentRoots) && ![po.add_dirs || []].flat().includes(dir))) return pause('cwd_escalation');
-  if (requestedCwd && ((parentRoots.length && !within(requestedCwd, parentRoots)) ||
-      !childRoots.length || !within(requestedCwd, childRoots))) return pause('cwd_restricted');
+    !withinRoots(dir, parentRoots) && ![po.add_dirs || []].flat().includes(dir))) return pause('cwd_escalation');
+  if (requestedCwd && ((parentRoots.length && !withinRoots(requestedCwd, parentRoots)) ||
+      !childRoots.length || !withinRoots(requestedCwd, childRoots))) return pause('cwd_restricted');
   return { ok: true };
 }
 
@@ -205,7 +194,7 @@ export function resolveThreadEngineSelection({
     const guard = checkLeastPrivilegeInheritance({ parentId: ownerId, parentCfg, parentBinding,
       candidateId: id, candidateCfg: cfg, requestedCwd: cwd });
     if (!guard.ok) {
-      if (guard.reason === 'trust_domain_mismatch') domainFailure ||= guard;
+      if (guard.reason === 'trust_domain_mismatch' || guard.reason === 'owner_restricted') domainFailure ||= guard;
       else failure ||= guard;
       continue;
     }
@@ -283,6 +272,7 @@ const pauseGuidance = {
   effort_disallowed: '指定强度与模型或授权范围不匹配，请重新选择。',
   no_matching_headless_runtime: '找不到可用的后台引擎。请配置同一信任域、权限受限的后台执行器，或指定可用引擎。',
   trust_domain_mismatch: '执行器的信任域缺失或不一致。请选择与父频道同域的执行器。',
+  owner_restricted: '执行器仅授权给特定主账号，请改用所属主账号授权的后台执行器。',
   static_owner_forbidden: '该执行器已绑定其他业务频道。请选择专用的后台执行器。',
   prompt_restricted: '执行器未继承父频道的提示词限制。请先对齐系统提示词。',
   roles_restricted: '执行器允许的角色范围过大。请收紧角色权限。',

@@ -1,3 +1,4 @@
+import { coordinatorConfig } from './helpers.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -770,6 +771,14 @@ test('switch draft recovers across daemon reload, renews sliding 15m TTL, invali
   assert.match(cfgInvalid.body.content, /配置已在重载后变更/);
   assert.equal(cfgInvalid.body.components[0].components[0].custom_id, 'relay:switch:reopen');
 
+  // A privilege change also invalidates the draft when the target list stays identical.
+  const card = await runOnProcess({ store: storeC, switchDrafts: new Map(), cfg: cfg1, name: 'relay:switch:reopen' });
+  const scoped = makeConfig();
+  scoped.agents['grok-worker'].allowed_owners = ['codex-astra'];
+  const invalid = await runOnProcess({ store: storeC, switchDrafts: new Map(), cfg: scoped,
+    name: card.body.components[0].components[0].custom_id, values: ['grok-worker'] });
+  assert.match(invalid.body.content, /配置已在重载后变更/);
+
   // 6. Slow engine switch immediately disables stale controls with loading panel, rejects stale clicks, and fast click on latest card supersedes cleanly
   const pRace = await runOnProcess({ store: storeC, switchDrafts: new Map(), cfg: cfg1, name: 'switch' });
   const engRace = pRace.body.components[0].components[0].custom_id;
@@ -1520,4 +1529,49 @@ test('scoped domain pools isolate /switch lists without polluting unscoped legac
   // Prompt-locked clones remain locked to themselves even in personal or family_restricted.
   assert.deepEqual(listSwitchableAgents(cfg, { clone_id: 'doc-spec/t3', owner: 'doc-spec', runtime_agent: 'doc-spec', trust_domain: 'personal' }, 'owner1', { isOwner: true }), ['doc-spec']);
   assert.deepEqual(listSwitchableAgents(cfg, { clone_id: 'fam-spec/t4', owner: 'fam-spec', runtime_agent: 'fam-spec', trust_domain: 'family_restricted' }, 'owner1', { isOwner: true }), ['fam-spec']);
+});
+
+test('/switch isolates coordinator main and threads and permits returning to their static owner', () => {
+  const cfg = coordinatorConfig();
+  const scoped = ['coord-repo', 'agy-coord-repo', 'grok-coord-repo'];
+  const shared = ['shared-codex', 'shared-agy', 'shared-grok', 'shared-claude'];
+  const check = (owner, runtime_agent, channel_id, expected) => {
+    const clone = { owner, runtime_agent, channel_id, cwd: '/tmp/coord-repo' };
+    const ids = listSwitchableAgents(cfg, clone, 'tester', { isOwner: true });
+    assert.deepEqual(ids, [runtime_agent, ...expected.filter(id => id !== runtime_agent).sort()]);
+  };
+  check('coord-repo', 'coord-repo', 'main', scoped);
+  for (const id of scoped) check('coord-repo', id, 'thread', scoped);
+  // Even without its own allowlist, the static coordinator stays private.
+  delete cfg.agents['coord-repo'].allowed_owners;
+  for (const owner of ['queue', 'shared-codex']) {
+    for (const id of shared) check(owner, id, 'thread', shared);
+  }
+});
+
+test('/switch enforces owner, current runtime and binding restrictions independently', () => {
+  const clone = { owner: 'parent', runtime_agent: 'current', cwd: '/tmp/repo/task' };
+  const base = { runtime: 'codex-exec', allowed_roles: ['owner'], deny_peer_to: ['blocked'], allow_peer_to: ['helper'],
+    runtime_options: { cwd: '/tmp/repo', sandbox: 'workspace-write', system_prompt: 'locked' } };
+  const bare = { runtime: 'codex-exec' };
+  for (const source of ['parent', 'current']) {
+    const agents = { parent: { runtime: 'wait-queue' }, current: bare };
+    agents[source] = { ...base, runtime: agents[source].runtime };
+    const allowed = (fields, options) => {
+      agents.target = { ...base, switchable: true, ...fields, runtime_options: { ...base.runtime_options, ...options } };
+      return listSwitchableAgents({ agents }, clone, 'tester', { isOwner: true }).includes('target');
+    };
+    assert.ok(allowed());
+    for (const fields of [{ allowed_roles: ['owner', 'user'] }, { deny_peer_to: [] }, { allow_peer_to: ['*'] }]) {
+      assert.equal(allowed(fields), false, JSON.stringify(fields));
+    }
+    for (const options of [{ sandbox: 'danger-full-access' }, { cwd: '/tmp' }, { allowed_cwds: ['/tmp/repo-other'] },
+      { cwd: '/tmp/repo/other' }, { add_dirs: ['/tmp'] }, { system_prompt: '' },
+      { extra_args: ['--dangerously-skip-permissions'] }]) {
+      assert.equal(allowed({}, options), false, JSON.stringify(options));
+    }
+  }
+  const cfg = { agents: { current: bare, target: bare, restricted: { ...bare, allowed_roles: ['owner'] } },
+    channels: { discord: { bindings: [{ agent: 'parent', allowed_roles: ['owner'] }] } } };
+  assert.deepEqual(listSwitchableAgents(cfg, clone, 'tester', { isOwner: true }), ['current', 'restricted']);
 });

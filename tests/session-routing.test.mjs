@@ -1,4 +1,4 @@
-import { pollUntil } from './helpers.mjs';
+import { coordinatorConfig, pollUntil } from './helpers.mjs';
 import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,7 +10,7 @@ import { Worker } from 'node:worker_threads';
 import { once } from 'node:events';
 import { RelayStateStore } from '../src/core/state.mjs';
 import { MAIN_SESSION_KEY, resolveSessionKey, resolveMainSessionDecision, resolveMainSessionEntry } from '../src/core/session-routing.mjs';
-import { parseFirstMessageEngineDirective, resolveThreadEngineSelection, checkLeastPrivilegeInheritance } from '../src/core/thread-preselect.mjs';
+import { listAuthorizedThreadCandidates, parseFirstMessageEngineDirective, resolveThreadEngineSelection, checkLeastPrivilegeInheritance } from '../src/core/thread-preselect.mjs';
 import { taskPanel } from '../src/adapters/channel/discord-panels.mjs';
 import { threadOverrides, materializeManualThreadClone, claimInheritedThreadRoute, cleanupThreadState } from '../src/adapters/channel/discord-bindings.mjs';
 import { sessionLockKey, batchGroupKey } from '../src/adapters/runtime/push-runner.mjs';
@@ -436,7 +436,6 @@ process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: sid }) 
 });
 
 test('desktop owners default to same-domain AGY Neon High skipping Claude pool, map legacy --bind same-family only, and restrict locked owners', async t => {
-  const { listAuthorizedThreadCandidates, resolveThreadEngineSelection } = await import('../src/core/thread-preselect.mjs');
   const { DiscordChannelAdapter } = await import('../src/adapters/channel/discord.mjs');
   const store = fixture(t);
   const pRoot = path.join(store.stateDir, 'p-threads');
@@ -584,9 +583,32 @@ test('cross-engine sandbox inheritance allows equivalent or stricter known level
 test('same-domain role failure takes priority over an earlier unscoped pool', () => {
   const agents = {
     owner: { runtime: 'wait-queue', trust_domain: 'personal', allowed_roles: ['owner'] },
+    restricted: { runtime: 'codex-exec', trust_domain: 'personal', allowed_owners: ['other'] },
     legacy: { runtime: 'codex-exec' },
     scoped: { runtime: 'codex-exec', trust_domain: 'personal', allowed_roles: ['owner', 'user'] },
   };
   assert.equal(resolveThreadEngineSelection({ config: { agents }, ownerId: 'owner', explicitEngine: 'codex' }).reason,
     'roles_restricted');
+});
+
+test('thread choices isolate scoped helpers from shared personal engines', () => {
+  const config = coordinatorConfig();
+  const shared = ['shared-codex', 'shared-agy', 'shared-grok', 'shared-claude'];
+  for (const parentBinding of config.channels.discord.bindings) {
+    const ownerId = parentBinding.agent;
+    const ctx = { config, parentBinding, ownerId };
+    const expected = ownerId === 'coord-repo' ? ['coord-repo', 'agy-coord-repo', 'grok-coord-repo'] : shared;
+    const choices = [ownerId === 'queue' ? 'shared-agy' : ownerId, ...expected];
+    for (const [i, explicitEngine] of ['', 'codex', 'agy', 'grok', 'claude'].entries()) {
+      const route = resolveThreadEngineSelection({ ...ctx, explicitEngine });
+      assert.equal(route.ok, Boolean(choices[i]), ownerId + '/' + explicitEngine);
+      assert.equal(route.runtime_agent, choices[i]);
+    }
+    assert.deepEqual(listAuthorizedThreadCandidates(ctx).map(c => c.runtime_agent).sort(), [...expected].sort());
+  }
+  const ctx = { config, ownerId: 'coord-repo', explicitEngine: 'coord-repo' };
+  config.agents['coord-repo'].allowed_owners = ['other'];
+  assert.equal(resolveThreadEngineSelection(ctx).reason, 'owner_restricted');
+  config.agents['coord-repo'].allowed_owners = ['*'];
+  assert.ok(resolveThreadEngineSelection(ctx).ok);
 });

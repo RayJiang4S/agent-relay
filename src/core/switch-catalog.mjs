@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { canonicalPath } from './session-routing.mjs';
 import { execFile, spawn } from 'node:child_process';
 import {
   detectEmbeddedEffort,
@@ -39,6 +41,53 @@ export function isPushRuntime(agentCfg) {
   }
 }
 
+export function sandboxLevel(value) {
+  if (['read-only', 'readonly', 'ro'].includes(value)) return 2;
+  if (['workspace-write', 'sandboxed', 'enabled', 'on', true, 'true'].includes(value)) return 1;
+  if (['danger-full-access', 'full-access', 'off', 'disabled', 'none', false, 'false'].includes(value)) return 0;
+  return null;
+}
+
+export function rootsOfAgent(cfg) {
+  const opts = cfg?.runtime_options || {};
+  return [opts.cwd || opts.cd, cfg?.cwd, ...[opts.allowed_cwds || cfg?.allowed_cwds].flat()].filter(Boolean);
+}
+
+export function withinRoots(dir, roots) {
+  const target = canonicalPath(dir);
+  return roots.some(root => {
+    const rel = path.relative(canonicalPath(root), target);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  });
+}
+
+function inheritsPrivileges(source, candidate, childRoots) {
+  const so = source.runtime_options || {};
+  const co = candidate.runtime_options || {};
+  for (const key of ['system_prompt', 'system_prompt_file']) {
+    if (so[key] && so[key] !== co[key]) return false;
+  }
+  const peers = source.allow_peer_to;
+  if (peers?.length && !peers.includes('*') && (!Array.isArray(candidate.allow_peer_to) ||
+      !candidate.allow_peer_to.length || !candidate.allow_peer_to.every(rule => peers.includes(rule)))) return false;
+  if (source.deny_peer_to?.some(rule => !candidate.deny_peer_to?.includes(rule))) return false;
+
+  const sourceLevel = sandboxLevel(so.sandbox);
+  const candidateLevel = sandboxLevel(co.sandbox);
+  if (sourceLevel !== null ? candidateLevel === null || candidateLevel < sourceLevel :
+      so.sandbox && so.sandbox !== co.sandbox) return false;
+  if (co.extra_args?.includes('--dangerously-skip-permissions') &&
+      !so.extra_args?.includes('--dangerously-skip-permissions')) return false;
+
+  const sourceRoots = rootsOfAgent(source);
+  if (sourceRoots.length) {
+    if (!childRoots.length || !childRoots.every(dir => withinRoots(dir, sourceRoots))) return false;
+    if ([co.add_dirs || []].flat().some(dir =>
+      !withinRoots(dir, sourceRoots) && ![so.add_dirs || []].flat().includes(dir))) return false;
+  }
+  return true;
+}
+
 export function listSwitchableAgents(cfg, clone, userId, { isOwner = false } = {}) {
   const agents = cfg?.agents || {};
   const bindings = Array.isArray(cfg?.channels?.discord?.bindings) ? cfg.channels.discord.bindings : [];
@@ -51,8 +100,13 @@ export function listSwitchableAgents(cfg, clone, userId, { isOwner = false } = {
 
   const currentAgent = agents?.[clone?.runtime_agent];
   const currentDomain = String(currentAgent?.trust_domain || '').trim();
-  const currentPrompt = String(currentAgent?.runtime_options?.system_prompt || '');
-  const currentPromptFile = String(currentAgent?.runtime_options?.system_prompt_file || '');
+  const ownerCfg = agents[clone?.owner];
+  const sources = [...new Set([ownerCfg, currentAgent].filter(Boolean))];
+  const ownerBinding = bindings.find(b => b && b.enabled !== false &&
+    ((clone?.channel_id && String(b.channel_id) === String(clone.channel_id)) || b.agent === clone?.owner));
+  const roleLimits = [...sources.map(s => s.allowed_roles), ownerBinding?.allowed_roles]
+    .filter(roles => Array.isArray(roles) && roles.length && !roles.includes('*'));
+  const promptLocked = sources.some(s => s.runtime_options?.system_prompt || s.runtime_options?.system_prompt_file);
 
   const isTargetPermitted = (id, agentCfg) => {
     if (!isPushRuntime(agentCfg)) return false;
@@ -60,15 +114,15 @@ export function listSwitchableAgents(cfg, clone, userId, { isOwner = false } = {
     if (id === clone?.runtime_agent) return true;
     if (agentCfg?.switchable === false) return false;
     const opts = agentCfg?.runtime_options || {};
-    if (currentPrompt || currentPromptFile) {
-      if (String(opts.system_prompt || '') !== currentPrompt ||
-          String(opts.system_prompt_file || '') !== currentPromptFile) {
-        return false;
-      }
+    const owners = agentCfg.allowed_owners;
+    if (Array.isArray(owners) && owners.length && !owners.includes('*') && !owners.includes(clone?.owner)) return false;
+    if (agentCfg.switchable !== true) {
+      if (id !== clone?.owner && staticBound.has(id)) return false;
+      if (!promptLocked && (opts.system_prompt || opts.system_prompt_file)) return false;
     }
-    if (agentCfg?.switchable !== true) {
-      if (staticBound.has(id)) return false;
-      if (!currentPrompt && !currentPromptFile && (opts.system_prompt || opts.system_prompt_file)) return false;
+    for (const roles of roleLimits) {
+      if (!Array.isArray(agentCfg.allowed_roles) || !agentCfg.allowed_roles.length ||
+          !agentCfg.allowed_roles.every(role => roles.includes(role))) return false;
     }
     const targetDomain = String(agentCfg?.trust_domain || '').trim();
     if (currentDomain) {
@@ -85,7 +139,9 @@ export function listSwitchableAgents(cfg, clone, userId, { isOwner = false } = {
     if (cloneDeny.includes(id) || (targetDomain && cloneDeny.includes(`domain:${targetDomain}`))) {
       return false;
     }
-    return true;
+    const childRoots = rootsOfAgent(agentCfg);
+    if (clone?.cwd && childRoots.length && !withinRoots(clone.cwd, childRoots)) return false;
+    return sources.every(source => inheritsPrivileges(source, agentCfg, childRoots));
   };
 
   const eligible = Object.keys(agents).filter((id) => isTargetPermitted(id, agents[id])).sort();

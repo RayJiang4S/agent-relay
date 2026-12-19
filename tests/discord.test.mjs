@@ -688,7 +688,10 @@ test('Discord Thread lifecycle and hot dynamic bindings route replies without da
 
     const createReq = requests.find((r) => r.method === 'POST' && r.url === '/channels/1001/threads');
     assert.equal(createReq.body.type, 11);
-    assert.equal(createReq.body.auto_archive_duration, 1440);
+    assert.equal(createReq.body.auto_archive_duration, 10080);
+    await runCli(['discord', 'create-thread', '--config', cfgPath, '--agent', 'parent', '--name', 'daily',
+      '--auto-archive-minutes', '1440', '--api-base', apiBase]);
+    assert.equal(requests.findLast(r => r.url === '/channels/1001/threads').body.auto_archive_duration, 1440);
     const starterReq = requests.find((r) => r.method === 'POST' && r.url === '/channels/9001/messages');
     assert.equal(starterReq.body.content, 'Thread starter message');
 
@@ -2514,6 +2517,7 @@ test('voice locks the inherited worker and parent bot while formal clones surviv
   const { store, config, delivered, jobs, update, send } = threadGateway(t);
   const worker = { runtime: 'agy-cli', trust_domain: 'personal', runtime_options: { cwd: process.cwd() } };
   config.agents.worker = worker;
+  config.channels.discord.bindings[0].voice_first_turn = 'inherit_default';
   config.agents.other = { ...worker, runtime: 'codex-exec' };
   await update('20');
   await send('20', '21', '', [{ filename: 'voice.ogg', content_type: 'audio/ogg', duration_secs: 2 }]);
@@ -2551,4 +2555,85 @@ test('voice locks the inherited worker and parent bot while formal clones surviv
   const spec = await getRuntimeAdapter('agy-cli').buildCommand({ agentCfg: worker, items: [item], prompt: 'hello',
     sessionKey: item.meta.session_key, prevState: store.readListenerState('worker') });
   assert.deepEqual(spec.args.slice(spec.args.indexOf('-r'), spec.args.indexOf('-r') + 2), ['-r', 'preserved']);
+  delete config.channels.discord.bindings[0].voice_first_turn;
+  await send('30', '32', '', voiceClip);
+  assert.equal(delivered[3].target, 'worker');
+  assert.equal(delivered[3].meta.input_mode, 'voice');
+  assert.equal(store.readPendingThreadTurn('30'), null);
+  assert.equal(store.readThreadRoute('30'), null);
+});
+
+async function pickVoice(gateway, tid, choice, user = 'user') {
+  const { handleDiscordInteraction } = await import('../src/adapters/channel/discord-interactions.mjs');
+  const { config, store, delivered, jobs } = gateway;
+  const responses = [];
+  const result = await handleDiscordInteraction({
+    interaction: { id: '1', token: 'mock', type: 3, channel_id: tid, user: { id: user },
+      data: { custom_id: 'relay:thread:pick:' + tid + ':' + choice },
+      message: { components: jobs.at(-1).components, message_reference: { message_id: jobs.at(-1).replyTo } } },
+    initConfig: { ...config, configPath: '' }, store, botBindings: config.channels.discord.bindings,
+    rest: async (...args) => { responses.push(args[3]); return { ok: true }; },
+    deliver: async item => delivered.push(item),
+  });
+  return { result, response: responses[0] };
+}
+
+const voiceClip = [{ filename: 'voice.ogg', content_type: 'audio/ogg', duration_secs: 2, url: 'data:audio/ogg;base64,dGVzdA==' }];
+
+test('manual voice waits for an authorized choice and delivers concurrent clips once in order', async t => {
+  const gateway = threadGateway(t);
+  const { store, config, delivered, jobs, update, send } = gateway;
+  const worker = { trust_domain: 'personal', runtime_options: { cwd: process.cwd() } };
+  config.agents.primary = { ...worker, runtime: 'agy-cli' };
+  config.agents.secondary = { ...worker, runtime: 'codex-exec',
+    runtime_options: { cwd: process.cwd(), model: 'gpt-6.3-astra', reasoning_effort: 'high' } };
+  config.agents.blocked = { ...worker, runtime: 'grok-cli', trust_domain: 'work' };
+  await update('40');
+  await Promise.all(['41', '42'].map(id => send('40', id, '', voiceClip)));
+  assert.equal(delivered.length, 0);
+  assert.equal(store.peekCount('owner'), 0);
+  assert.equal(store.readThreadRoute('40'), null);
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].replyTo, '41');
+  assert.deepEqual(jobs[0].components.flatMap(row => row.components.map(b => b.custom_id)),
+    ['default', 'codex', 'agy', 'cancel'].map(choice => 'relay:thread:pick:40:' + choice));
+  assert.equal((await pickVoice(gateway, '40', 'codex', 'stranger')).result.authorized, false);
+  assert.equal(store.readThreadRoute('40'), null);
+  config.agents.secondary.runtime_options.reasoning_effort = 'xhigh';
+  assert.match((await pickVoice(gateway, '40', 'codex')).response.data.content, /高耗额/);
+  assert.equal(store.readPendingThreadTurn('40').msgId, '41');
+  config.agents.secondary.runtime_options.reasoning_effort = 'high';
+  assert.match((await pickVoice(gateway, '40', 'codex')).response.data.content, /已锁定/);
+  assert.equal(store.readPendingThreadTurn('40'), null);
+  await pickVoice(gateway, '40', 'agy');
+  assert.deepEqual(delivered.map(item => item.id), ['41', '42']);
+  for (const item of delivered) {
+    assert.equal(item.meta.input_mode, 'voice');
+    assert.equal(fs.readFileSync(item.attachments[0], 'utf8'), 'test');
+    assert.equal(item.meta.discord_reply_agent, 'owner');
+    assert.equal(item.meta.session_key, 'discord:thread:40');
+    assert.equal(item.meta.runtime_overrides.model, 'gpt-6.3-astra');
+    assert.equal(item.meta.runtime_overrides.reasoning_effort, 'high');
+  }
+  await send('40', '43', '/use grok');
+  await send('40', '44', '', voiceClip);
+  assert.deepEqual(delivered.map(item => item.target), Array(4).fill('secondary'));
+  assert.equal(jobs.length, 1);
+});
+
+test('voice without a scoped worker pauses until cancellation or thread cleanup', async t => {
+  const { cleanupThreadState } = await import('../src/adapters/channel/discord-bindings.mjs');
+  const gateway = threadGateway(t);
+  const { store, delivered, jobs, update, send } = gateway;
+  await update('50');
+  await send('50', '51', '', voiceClip);
+  assert.match(jobs[0].body, /暂停.*已保留/);
+  assert.equal(jobs[0].components[0].components.length, 1);
+  assert.match((await pickVoice(gateway, '50', 'cancel')).response.data.content, /已取消/);
+  assert.equal(store.readPendingThreadTurn('50'), null);
+  await send('50', '52', '', voiceClip);
+  assert.equal(store.readPendingThreadTurn('50').msgId, '52');
+  await cleanupThreadState({ store, threadId: '50' });
+  assert.equal(store.readPendingThreadTurn('50'), null);
+  assert.equal(delivered.length, 0);
 });

@@ -1,26 +1,70 @@
 import path from 'node:path';
 import { canonicalPath } from './session-routing.mjs';
-import { getHighCostWarning } from './switch-catalog.mjs';
+import { detectEmbeddedEffort, getHighCostWarning, isEffortAllowed, isModelAllowed, isAgyOrchestratorModel } from './switch-catalog.mjs';
 
 const pause = reason => ({ ok: false, action: 'pause', reason });
 const options = cfg => cfg?.runtime_options || {};
 const modelOf = cfg => options(cfg).model || cfg?.model || '';
 const families = ['agy', 'claude', 'codex', 'grok'];
 
+const effortNames = { 无: 'none', 低: 'low', 中: 'medium', 高: 'high', 极高: 'xhigh', 最大: 'max' };
+const normalizeEffort = value => Object.hasOwn(effortNames, value) ? effortNames[value] : String(value).toLowerCase();
+
 export function parseFirstMessageEngineDirective(text) {
-  const input = String(text || '').trimStart();
-  const match = input.match(/^(?:\/use\s+|用\s*|引擎[:：]\s*)(codex|agy|claude|grok)(?=\s|$|[：:,，])/i)
-    || input.match(/^\[(?:engine|引擎)[:：]\s*(codex|agy|claude|grok)\s*\]/i);
-  if (!match) return { matched: false };
+  const input = String(text || '').trim();
+  const miss = { matched: false };
+  if (/[?？]|讨论|对比|比较|觉得|怎么样|是否|要不要|能不能|可不可以|能否|为什么|为何|之前|昨天|上次|刚才|哪个|跑过|失败了|吗[。！!]?$/u.test(input)) return miss;
+  const bracket = input.match(/^\[(?:engine|引擎)[:：]\s*(codex|agy|claude|grok)(?=\s|\])\s*([^\]\n]*)\]/i);
+  const match = bracket || input.match(/^(?:\/?use\s+|引擎[:：]\s*|(?:这个|当前|此|本)?(?:分身|线程|子区|thread|频道)?\s*(?:请|先|默认|固定|切换成|改为|改用|使用|用)\s+)(codex|agy|claude|grok)(?=\s|$|[：:,，。；;])/i);
+  if (!match) return miss;
   const result = { matched: true, family: match[1].toLowerCase(), model: '', effort: '' };
-  let tail = input.slice(match[0].length);
+  const after = input.slice(match[0].length).replace(/^[ \t]+/, '');
+  let tail = bracket ? bracket[2] : after;
+  const model = tail.match(/^([a-z0-9][\w.-]*)(?=$|\s|[,，。；;:：]|(?:思考)?强度)/i);
+  if (model) {
+    result.model = model[1].toLowerCase();
+    tail = tail.slice(model[0].length);
+  }
+  if (bracket && /^(?:--|[,，]?(?:思考)?强度)/.test(after)) tail += ' ' + after;
   for (;;) {
-    const flag = tail.match(/^[ \t]+--(model|effort)(?:=|[ \t]+)([\w.-]+)/i);
+    const flag = tail.match(/^[ \t,，;；]*(?:--(model|effort)(?:=|[ \t]+)|(?:思考)?强度[:：= \t]*)([\w.-]+|极高|最大|无|低|中|高)(?=$|\s|[,，。；;:：])/i);
     if (!flag) break;
-    result[flag[1].toLowerCase()] = flag[2];
+    const key = flag[1]?.toLowerCase() || 'effort';
+    if (result[key]) return { ...result, invalid: key };
+    result[key] = key === 'effort' ? normalizeEffort(flag[2]) : flag[2].toLowerCase();
     tail = tail.slice(flag[0].length);
   }
+  const incomplete = tail.match(/^[ \t,，;；]*(--model|--effort|(?:思考)?强度)/i);
+  if (incomplete) result.invalid = incomplete[1].toLowerCase() === '--model' ? 'model' : 'effort';
   return result;
+}
+
+const aliasFamilies = new Map(Object.entries({
+  astra: 'codex', neon: 'agy', carbon: 'agy', sonnet: 'claude', opus: 'claude',
+}));
+
+function resolveModel(cfg, family, requested, effort) {
+  const opts = options(cfg);
+  const configured = modelOf(cfg);
+  if (!requested) return configured;
+  const alias = requested.toLowerCase();
+  const allowed = Array.isArray(opts.allowed_models) ? opts.allowed_models : [];
+  const pool = [configured, ...allowed].filter(id => id && !id.includes('*') && isModelAllowed(id, opts.allowed_models));
+  if (!aliasFamilies.has(alias)) {
+    return pool.find(id => id.toLowerCase() === alias) ||
+      (allowed.length && isModelAllowed(requested, allowed) ? requested : '');
+  }
+  if (aliasFamilies.get(alias) !== family) return '';
+  if (family === 'agy' && effort) {
+    const variant = 'gemini-4-' + alias + '-' + effort;
+    if (allowed.length && isModelAllowed(variant, allowed)) return variant;
+  }
+  return pool.find(id => {
+    const name = id.toLowerCase();
+    if (family === 'agy') return name.startsWith('gemini-4-' + alias + '-') &&
+      (!effort || name.endsWith('-' + effort));
+    return name.includes(alias) && (family !== 'claude' || name.startsWith('claude-'));
+  }) || '';
 }
 
 export function isClaudePoolAgent(cfg) {
@@ -96,6 +140,9 @@ export function resolveThreadEngineSelection({
   const parentCfg = Object.hasOwn(agents, ownerId) && agents[ownerId];
   if (!parentCfg) return pause('unknown_owner');
   const directive = parseFirstMessageEngineDirective(firstMessageText);
+  if (directive.invalid) return pause(directive.invalid === 'model' ? 'model_mismatch' : 'effort_disallowed');
+  const wanted = explicitModel || directive.model || '';
+  const intensity = normalizeEffort(explicitEffort || directive.effort || '');
   const fallback = parentBinding?.thread_fallback_runtime || options(parentCfg).thread_fallback_runtime;
   const request = explicitEngine || directive.family || fallback || resolveOwnerEngineFamily(parentCfg);
   const byId = (explicitEngine || fallback) && !families.includes(request) && Object.hasOwn(agents, request);
@@ -120,11 +167,24 @@ export function resolveThreadEngineSelection({
       candidateId: id, candidateCfg: cfg, requestedCwd: cwd });
     if (!guard.ok) { failure ||= guard; continue; }
     if (['single', 'none'].includes(opts.session_mode)) { failure ||= pause('thread_isolation_required'); continue; }
-    const model = explicitModel || directive.model || modelOf(cfg);
+    const model = resolveModel(cfg, family, wanted, intensity);
+    if ((wanted && !model) || !isModelAllowed(model, opts.allowed_models) ||
+        (family === 'claude' && !/^claude-/i.test(model))) {
+      failure = pause('model_mismatch');
+      continue;
+    }
     if (family === 'agy' && /^claude-/i.test(model) && !byId) return pause('model_family_mismatch');
-    const effort = explicitEffort || directive.effort || opts.reasoning_effort || opts.effort || '';
+    const embedded = detectEmbeddedEffort(model);
+    const effort = intensity || embedded || (isAgyOrchestratorModel(model) ? '' : opts.reasoning_effort || opts.effort || '');
+    if ((embedded && effort !== embedded) || !isEffortAllowed(effort, opts.allowed_efforts) ||
+        (intensity && (!/^(none|low|medium|high|xhigh|max|ultra|persistent)$/.test(intensity) ||
+          (family === 'codex' && intensity === 'none') || isAgyOrchestratorModel(model)))) {
+      failure = pause('effort_disallowed');
+      continue;
+    }
     const warning = getHighCostWarning({ model, effort, agentCfg: cfg });
-    const route = { runtime_agent: id, engine_family: family, model, effort, cwd,
+    const route = { ...(isAgyOrchestratorModel(model) && opts.orchestrator_planner &&
+      { orchestrator_planner: opts.orchestrator_planner }), runtime_agent: id, engine_family: family, model, effort, cwd,
       trust_domain: cfg.trust_domain || '', directive_matched: directive.matched };
     if (warning && !allowHighCost) return { ...route, ok: false, action: 'confirm_high_cost', warning };
     return { ...route, ok: true, action: 'selected', warning: '' };
@@ -133,6 +193,8 @@ export function resolveThreadEngineSelection({
 }
 
 const pauseGuidance = {
+  model_mismatch: '指定模型不可用或未获授权，请检查模型名称和白名单。',
+  effort_disallowed: '指定强度与模型或授权范围不匹配，请重新选择。',
   no_matching_headless_runtime: '找不到可用的后台引擎。请配置同一信任域、权限受限的后台执行器，或指定可用引擎。',
   trust_domain_mismatch: '执行器的信任域缺失或不一致。请选择与父频道同域的执行器。',
   static_owner_forbidden: '该执行器已绑定其他业务频道。请选择专用的后台执行器。',

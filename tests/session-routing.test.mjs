@@ -25,8 +25,8 @@ function fixture(t) {
 const personal = { trust_domain: 'personal' };
 const config = { agents: {
   owner: { ...personal, runtime: 'wait-queue' },
-  'agy-claude': { ...personal, runtime: 'agy-cli', runtime_options: { model: 'claude-sonnet' } },
-  'agy-worker': { ...personal, runtime: 'agy-cli' },
+  'agy-claude': { ...personal, runtime: 'agy-cli', runtime_options: { model: 'claude-sonnet', allowed_models: ['claude-sonnet', 'claude-opus'] } },
+  'agy-worker': { ...personal, runtime: 'agy-cli', runtime_options: { allowed_models: ['orchestrator'] } },
   'codex-worker': { ...personal, runtime: 'codex-exec' },
   'grok-worker': { ...personal, runtime: 'grok-cli' },
 } };
@@ -240,6 +240,70 @@ test('static business owners require opt-in and scoped pools stay in their domai
       const route = choose({ firstMessageText: '用 ' + runtime.split('-')[0] });
       if (trust_domain === 'personal') assert.equal(route.runtime_agent, runtime);
       else assert.equal(route.reason, 'trust_domain_mismatch');
+    }
+  }
+});
+
+test('first-turn directives distinguish requests from questions, reports and comparisons', () => {
+  for (const [text, family, model, effort] of [
+    ['这个分身用 Codex Astra', 'codex', 'astra', ''],
+    ['用 Codex Astra，强度 High', 'codex', 'astra', 'high'],
+    ['用 Codex Astra，思考强度 high', 'codex', 'astra', 'high'],
+    ['这个分身用 AGY Neon，强度 High', 'agy', 'neon', 'high'],
+    ['用 Codex --model gpt-6.3-astra --effort high', 'codex', 'gpt-6.3-astra', 'high'],
+    ['[engine:grok] 帮我查资料', 'grok', '', ''],
+    ['当前线程改用 AGY Carbon 强度：极高', 'agy', 'carbon', 'xhigh'],
+  ]) assert.deepEqual(parseFirstMessageEngineDirective(text), { matched: true, family, model, effort });
+  for (const text of ['讨论一下 Codex Astra 和 Gemini Neon 哪个更稳', '之前用 Codex Astra 跑过',
+    '昨天用 Codex Astra，强度 High 失败了', '要不要用 Codex Astra，强度 High？', '能否用 Codex',
+    '可以不用 Codex 吗', '为什么用 Codex Astra 会慢？', '对比 Codex Astra 和 Grok',
+    '帮我看看这个报错，Codex Astra 怎么样', '用 Codex Astra 怎么样', '用 Codex Astra？', '用 Codex 之前跑过']) {
+    assert.deepEqual(parseFirstMessageEngineDirective(text), { matched: false });
+  }
+});
+
+test('alias selection honors model, embedded effort, cost and effort policy', () => {
+  const live = structuredClone(config);
+  live.agents['codex-worker'].runtime_options = { model: 'gpt-6.3-astra', allowed_efforts: ['high'] };
+  live.agents['agy-worker'].runtime_options = { model: 'gemini-4-neon-low',
+    allowed_models: ['gemini-4-neon-*', 'gemini-4-carbon-medium'], allowed_efforts: ['low', 'medium', 'high'] };
+  const choose = firstMessageText => select({ config: live, firstMessageText });
+  assert.equal(choose('这个分身用 Codex Astra').model, 'gpt-6.3-astra');
+  const route = choose('用 Codex Astra，强度 High');
+  assert.equal(route.model, 'gpt-6.3-astra');
+  assert.equal(route.effort, 'high');
+  assert.equal(choose('用 AGY Neon，强度 High').model, 'gemini-4-neon-high');
+  assert.equal(choose('用 AGY Carbon，强度 中').model, 'gemini-4-carbon-medium');
+  assert.equal(choose('用 Claude Sonnet').model, 'claude-sonnet');
+  assert.equal(choose('用 Claude Opus').action, 'confirm_high_cost');
+  for (const text of ['用 Codex Neon', '用 Codex Missing', '用 Codex --model', '用 AGY Carbon 强度 高']) {
+    assert.equal(choose(text).reason, 'model_mismatch');
+  }
+  for (const text of ['用 Codex Astra，强度 低', '用 Codex Astra --effort', '用 AGY Neon 强度 最大',
+    '用 AGY gemini-4-neon-low --effort high']) assert.equal(choose(text).reason, 'effort_disallowed');
+  live.agents['codex-worker'].runtime_options.allowed_models = ['other'];
+  assert.equal(choose('用 Codex Astra').reason, 'model_mismatch');
+});
+
+test('six desktop owners and eight mixed bindings keep scoped workers isolated', () => {
+  for (const count of [6, 8]) {
+    const agents = {}, bindings = [];
+    const domains = ['personal', 'work', 'family_restricted'];
+    for (let i = 0; i < count; i++) {
+      const agent = 'owner' + i;
+      agents[agent] = { runtime: i < 6 ? 'wait-queue' : 'agy-cli', trust_domain: domains[i % 3], allowed_roles: ['member'] };
+      bindings.push({ agent, allowed_roles: ['member'] });
+    }
+    const live = { agents, channels: { discord: { bindings } } };
+    for (const domain of domains) agents[domain] = { runtime: 'agy-cli', trust_domain: domain, allowed_roles: ['member'] };
+    for (const parentBinding of bindings.slice(0, 6)) {
+      const ownerId = parentBinding.agent;
+      const choose = () => resolveThreadEngineSelection({ config: live, ownerId, parentBinding });
+      const domain = agents[ownerId].trust_domain;
+      assert.equal(choose().runtime_agent, domain);
+      agents[domain].allowed_roles.push('extra');
+      assert.equal(choose().ok, false);
+      agents[domain].allowed_roles.pop();
     }
   }
 });

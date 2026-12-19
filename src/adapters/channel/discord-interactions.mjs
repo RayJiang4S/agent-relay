@@ -1,3 +1,6 @@
+import { authorizeHumanSender } from '../../core/policy.mjs';
+import { formatThreadPauseNotice } from '../../core/thread-preselect.mjs';
+import { claimInheritedThreadRoute, resolveAllDiscordBindings, threadOverrides } from './discord-bindings.mjs';
 import crypto from 'node:crypto';
 import { getRuntimeAdapter } from '../runtime/registry.mjs';
 import { createEnvelope } from '../../core/envelope.mjs';
@@ -532,6 +535,64 @@ export async function handleDiscordInteraction({
     return { handled: true, authorized: !denied, error: content };
   };
   const bindings = [...new Set(botBindings.map(b => b.parent_agent || b.agent).filter(Boolean))];
+  const pick = component && /^relay:thread:pick:(\d{1,20}):(default|codex|agy|grok|claude|cancel)$/.exec(customId);
+  if (pick) {
+    const [, tid, choice] = pick;
+    const pending = store?.readPendingThreadTurn(tid);
+    if (!pending || tid !== channelId || interaction.message?.message_reference?.message_id &&
+        String(interaction.message.message_reference.message_id) !== pending.msgId) return problem('本次选择已失效。');
+    const { ownerId, parentBinding } = pending;
+    const all = resolveAllDiscordBindings(liveCfg, store);
+    const binding = all.find(b => b.enabled !== false && b.agent === ownerId && b.inherit_parent_threads &&
+      String(b.channel_id) === String(parentBinding.channel_id) && b.bot_token_ref === parentBinding.bot_token_ref);
+    if (!binding || (bindings.length && !bindings.includes(ownerId)) ||
+        !authorizeHumanSender(liveCfg, userId, ownerId, binding).ok) return problem('⛔ 无权选择此子区的引擎。', true);
+    const update = (content, components = []) => respondCallback({ type: INTERACTION_CALLBACK_UPDATE_MESSAGE,
+      data: { content, components, allowed_mentions: { parse: [] } } });
+    if (choice === 'cancel') {
+      store.clearPendingThreadTurn(tid);
+      await update('已取消');
+      return { handled: true, authorized: true };
+    }
+    if (store.findCloneByThread(tid) || all.some(b => b.enabled !== false && String(b.channel_id) === tid) ||
+        typeof deliver !== 'function') return problem('子区绑定已变化，语音已保留。');
+    if ([pending, ...(pending.more || [])].some(item =>
+      !authorizeHumanSender(liveCfg, item.envelope.sender.id, ownerId, binding).ok)) {
+      return problem('原发送者权限已变化，语音已保留。', true);
+    }
+    const route = claimInheritedThreadRoute({ store, config: liveCfg, ownerId, parentBinding: binding,
+      threadId: tid, explicitEngine: choice === 'default' ? '' : choice });
+    if (!route.ok) {
+      await update(formatThreadPauseNotice(route, { ownerId }) + ' 已保留语音。', interaction.message?.components);
+      return { handled: true, authorized: true };
+    }
+    const retained = store.takePendingThreadTurn(tid);
+    if (!retained) return problem('本次选择已处理。');
+    const { more = [], ...first } = retained;
+    const turns = [first, ...more];
+    try {
+      await update('✅ 已锁定引擎并开始处理首条语音');
+    } catch (err) {
+      store.log('DISCORD_THREAD_PICK_CALLBACK_ERR ' + err.message);
+    }
+    for (const [index, { envelope }] of turns.entries()) {
+      envelope.target = route.runtime_agent;
+      Object.assign(envelope.meta, { discord_reply_agent: ownerId, session_key: 'discord:thread:' + tid,
+        runtime_overrides: threadOverrides(route) });
+      try {
+        await deliver(envelope, liveCfg);
+      } catch (err) {
+        for (const item of turns.slice(index)) store.savePendingThreadTurn(tid, item);
+        store.enqueueOutbox({ channel: 'discord', agent: ownerId, channelId: tid, replyTo: envelope.id,
+          plain: true, body: '投递失败，未处理的消息已保留。请重试或取消。', components: [{ type: 1, components: [
+            { type: 2, style: 1, label: '重试', custom_id: 'relay:thread:pick:' + tid + ':default' },
+            { type: 2, style: 4, label: '取消', custom_id: 'relay:thread:pick:' + tid + ':cancel' },
+          ] }] });
+        throw err;
+      }
+    }
+    return { handled: true, authorized: true };
+  }
   const coordinator = liveCfg.watchdog?.notify_agent;
   if (cmdName === 'flow' && (!coordinator || !bindings.includes(coordinator))) {
     return problem('⛔ 请使用协调员 Bot 查看协作流水。', true);

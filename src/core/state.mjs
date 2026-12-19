@@ -38,6 +38,7 @@ export class RelayStateStore {
     this.attachmentDir = attachmentDir;
     this.attachmentRetentionMs = attachmentRetentionDays * 24 * 60 * 60 * 1000;
     this.quietStdout = Boolean(quietStdout);
+    this.pendingThreadTurnsFile = path.join(stateDir, 'pending-thread-turns.json');
     this.threadRoutesFile = path.join(stateDir, 'thread-routes.json');
     if (!readOnly) this.ensureDirs();
   }
@@ -876,9 +877,9 @@ export class RelayStateStore {
     });
   }
 
-  _threadRoutes() {
+  _threadRecords(file) {
     try {
-      const routes = JSON.parse(fs.readFileSync(this.threadRoutesFile, 'utf8'));
+      const routes = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (!routes || typeof routes !== 'object' || Array.isArray(routes)) throw new Error('invalid_thread_routes');
       return routes;
     } catch (err) {
@@ -888,7 +889,7 @@ export class RelayStateStore {
   }
 
   readThreadRoute(threadId) {
-    const routes = this._threadRoutes();
+    const routes = this._threadRecords(this.threadRoutesFile);
     const key = String(threadId).replace(/^discord:thread:/, '');
     return Object.hasOwn(routes, key) ? routes[key] : null;
   }
@@ -902,25 +903,49 @@ export class RelayStateStore {
     return this._updateThreadRoute(threadId, buildRouteFn);
   }
 
+  readPendingThreadTurn(threadId) {
+    const records = this._threadRecords(this.pendingThreadTurnsFile);
+    const key = String(threadId).replace(/^discord:thread:/, '');
+    return Object.hasOwn(records, key) ? records[key] : null;
+  }
+
+  savePendingThreadTurn(threadId, entry) {
+    return this._updateThreadRecord(this.pendingThreadTurnsFile, threadId, current => {
+      if (!current) return entry;
+      if (current.ownerId !== entry.ownerId) throw new Error('pending_thread_owner_changed');
+      if ([current, ...(current.more || [])].some(item => item.msgId === entry.msgId)) return current;
+      return { ...current, more: [...(current.more || []), entry] };
+    });
+  }
+
+  takePendingThreadTurn(threadId) {
+    return this._updateThreadRecord(this.pendingThreadTurnsFile, threadId, () => null, true);
+  }
+
+  clearPendingThreadTurn(threadId) {
+    this.takePendingThreadTurn(threadId);
+  }
+
   _updateThreadRoute(threadId, buildRouteFn) {
+    return this._updateThreadRecord(this.threadRoutesFile, threadId,
+      current => buildRouteFn ? current || buildRouteFn() : null);
+  }
+
+  _updateThreadRecord(file, threadId, update, returnPrevious = false) {
     const key = String(threadId || '').replace(/^discord:thread:/, '');
     if (!key) throw new Error('missing_thread_id');
-    return this._withStateLock(this.threadRoutesFile, () => {
-      const routes = this._threadRoutes();
-      if (buildRouteFn && Object.hasOwn(routes, key)) return routes[key];
-      if (buildRouteFn) {
-        const route = buildRouteFn();
-        if (route?.then) throw new Error('thread_route_builder_must_be_synchronous');
-        if (!route || route.ok === false) return route;
-        Object.defineProperty(routes, key, { value: route, enumerable: true });
-      } else {
-        if (!Object.hasOwn(routes, key)) return null;
-        delete routes[key];
-      }
-      const tmp = this.threadRoutesFile + '.tmp.' + process.pid;
-      fs.writeFileSync(tmp, JSON.stringify(routes) + '\n', { mode: 0o600 });
-      fs.renameSync(tmp, this.threadRoutesFile);
-      return routes[key] || null;
+    return this._withStateLock(file, () => {
+      const records = this._threadRecords(file);
+      const previous = Object.hasOwn(records, key) ? records[key] : null;
+      const next = update(previous);
+      if (next?.then) throw new Error('thread_route_builder_must_be_synchronous');
+      if (next === previous || next?.ok === false) return next;
+      if (next) Object.defineProperty(records, key, { value: next, enumerable: true });
+      else delete records[key];
+      const tmp = file + '.tmp.' + process.pid;
+      fs.writeFileSync(tmp, JSON.stringify(records) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, file);
+      return returnPrevious ? previous : next;
     });
   }
 

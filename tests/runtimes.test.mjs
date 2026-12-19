@@ -2519,6 +2519,10 @@ test('legacy main messages prove AGY ownership while peer-only state pauses befo
     assert.equal(spec.pauseReason, 'unverified_legacy_main_session');
     assert.equal(spec.args.some(a => ['-r', '-c', 'resume'].includes(a)), false);
   }
+  for (const key of ['session_id', 'conversation_id']) {
+    const pinned = await agy.buildCommand({ ...ctx, agentCfg: { ...cfg, runtime_options: { [key]: 'history' } } });
+    assert.deepEqual(pinned.args.slice(0, 2), ['-r', 'history']);
+  }
   const noContinue = await agy.buildCommand({ ...ctx, agentCfg: { ...cfg, runtime_options: { continue: false } } });
   assert.equal(noContinue.pauseReason, 'unverified_legacy_main_session');
   store.writeListenerState('worker', prevState);

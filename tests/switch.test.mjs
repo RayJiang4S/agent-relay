@@ -884,6 +884,7 @@ test('planner-only edits survive draft reload, require fresh confirmation, queue
   await store.upsertClone({ ...task, model: neon, orchestrator_planner: medium, status: 'running' });
   await store.upsertClone({ ...task, clone_id: 'worker/b', thread_id: 'other', channel_id: 'other', model: 'standalone' });
   const sibling = getClone(store, 'worker/b');
+  await store.setThreadDormancy({ threadId: task.channel_id, archived: true });
   let card = await invoke();
   const click = async (action, value) => card = await invoke(control(card, action).custom_id, value);
   assert.ok(control(card, 'step2').disabled);
@@ -900,6 +901,9 @@ test('planner-only edits survive draft reload, require fresh confirmation, queue
   await click('confirm');
   const clone = () => getClone(store, task.clone_id);
   assert.equal(clone().pending_switch.orchestrator_planner, high);
+  assert.equal(clone().dormant, true);
+  await store.setThreadDormancy({ threadId: task.channel_id });
+  assert.equal(clone().dormant, false);
   card = await invoke();
   await click('unqueue');
   assert.equal(clone().pending_switch, null);

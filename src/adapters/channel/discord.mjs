@@ -1,4 +1,4 @@
-import { formatThreadPauseNotice } from '../../core/thread-preselect.mjs';
+import { formatThreadPauseNotice, resolveThreadEngineSelection } from '../../core/thread-preselect.mjs';
 import { normalizeSlug } from '../../core/clones.mjs';
 import fs from 'node:fs';
 import { loadConfig } from '../../core/config.mjs';
@@ -10,6 +10,7 @@ import { ChannelAdapter } from '../interfaces.mjs';
 import { DualTierVoiceRouter } from '../voice/router.mjs';
 import {
   claimInheritedThreadRoute,
+  threadOverrides,
   cleanupThreadState,
   groupBindingsByToken,
   matchDiscordInboundBindings,
@@ -192,6 +193,25 @@ export async function handleDiscordReactionAdd({
   }, 'confirm_stop');
 }
 
+function voiceChoiceCard(config, ownerId, parentBinding, threadId) {
+  const select = explicitEngine => resolveThreadEngineSelection({ config, ownerId, parentBinding, explicitEngine });
+  const fallback = select('');
+  const buttons = [];
+  const add = (choice, label, style) => buttons.push({
+    type: 2, style, label: label.slice(0, 80), custom_id: 'relay:thread:pick:' + threadId + ':' + choice,
+  });
+  if (fallback.ok) add('default', '✅ 继承默认（' + (config.agents[ownerId].name || fallback.engine_family) + '）', 3);
+  for (const family of ['codex', 'agy', 'grok', 'claude']) {
+    if (select(family).ok) add(family, family, 1);
+  }
+  const body = buttons.length ? '已保留语音，请选择本子区的引擎。' :
+    formatThreadPauseNotice(fallback, { ownerId }) + ' 已保留语音。';
+  add('cancel', '❌ 取消本次语音', 4);
+  const components = [];
+  while (buttons.length) components.push({ type: 1, components: buttons.splice(0, 5) });
+  return { body, components };
+}
+
 export class DiscordChannelAdapter extends ChannelAdapter {
   constructor() {
     super('discord');
@@ -268,6 +288,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
   _startTokenGroup(group, initConfig, store, deliver, { triggerOutbox, rest = discordRest } = {}) {
     const pauses = new Map();
+    const inbound = new Map();
     const { token, tokenRefs, bindings } = group;
     const groupTags = bindings.map((b) => `${b.agent}:${b.channel_id}`).join(',');
     const channelLabels = bindings.map((b) => `${b.label || `discord:#${b.agent}`}(${b.channel_id})`);
@@ -315,6 +336,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
       ws = new WebSocket(wsUrl);
 
       ws.addEventListener('message', async (event) => {
+        let release;
         try {
           let payload;
           try { payload = JSON.parse(String(event.data)); } catch { return; }
@@ -429,6 +451,16 @@ export class DiscordChannelAdapter extends ChannelAdapter {
             if (!msg || !msg.author || msg.author.bot) return;
             const channelId = String(msg.channel_id);
 
+            // Keep attachment downloads in arrival order within each channel.
+            const previous = inbound.get(channelId);
+            const pending = Promise.withResolvers();
+            inbound.set(channelId, pending.promise);
+            release = () => {
+              if (inbound.get(channelId) === pending.promise) inbound.delete(channelId);
+              pending.resolve();
+            };
+            await previous;
+
             // Hot-reload config & dynamic Thread bindings on each inbound message without daemon restart
             let liveCfg = initConfig;
             try { liveCfg = loadConfig(initConfig.configPath); } catch {}
@@ -503,39 +535,8 @@ export class DiscordChannelAdapter extends ChannelAdapter {
               const opts = parentCfg?.runtime_options || {};
               const shared = liveBinding.thread_isolation === 'shared' || opts.thread_isolation === 'shared';
               let overrides = liveBinding.cwd ? { cwd: liveBinding.cwd } : {};
-              if (inheritedFromParent && !shared) {
-                const ownerId = targetAgent;
-                const route = claimInheritedThreadRoute({
-                  store, config: liveCfg, ownerId, parentBinding: liveBinding, threadId: channelId,
-                  firstMessageText: msg.content,
-                });
-                if (!route.ok) {
-                  store.log('DISCORD_THREAD_PAUSE ' + JSON.stringify({ ownerId, channelId,
-                    reason: route.reason || route.action, action: route.action, code: 'wait_queue_thread_isolation_required' }));
-                  const key = JSON.stringify([ownerId, channelId, route.reason || route.action]);
-                  const now = Date.now();
-                  for (const [k, until] of pauses) if (until <= now) pauses.delete(k);
-                  if (!pauses.has(key)) {
-                    pauses.set(key, now + 60_000);
-                    const body = formatThreadPauseNotice(route, { ownerId, ownerName: parentCfg?.name,
-                      trustDomain: parentCfg?.trust_domain });
-                    const replyTo = String(msg.id);
-                    if (typeof store.enqueueOutbox === 'function') {
-                      store.enqueueOutbox({ channel: 'discord', agent: ownerId, channelId, replyTo, body, plain: true });
-                      triggerOutbox?.();
-                    } else if (token) {
-                      await trackedRest(store, rest, 'POST', `/channels/${channelId}/messages`, token, {
-                        content: body, message_reference: { message_id: replyTo }, allowed_mentions: { parse: [] },
-                      });
-                    }
-                  }
-                  continue;
-                }
-                targetAgent = route.runtime_agent;
-                overrides = { ...overrides, ...(route.cwd && { cwd: route.cwd }),
-                  ...(route.model && { model: route.model }), ...(route.effort && { reasoning_effort: route.effort }) };
-              }
-
+              const voiceInput = isVoiceMessage(msg);
+              const transcript = String(msg.meta?.voice_transcript || '').trim();
               const savedAttachments = await downloadAttachments(
                 liveCfg.attachment_dir,
                 channelId,
@@ -560,7 +561,47 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                   quote.reply_to_author = author;
                 }
               }
-              const voiceInput = isVoiceMessage(msg);
+
+              const isolated = inheritedFromParent && !shared;
+              const clone = isolated && store.findCloneByThread?.(channelId);
+              const retain = isolated && !clone && (store.readPendingThreadTurn?.(channelId) ||
+                (!store.readThreadRoute?.(channelId) && voiceInput && !String(msg.content || '').trim() &&
+                  !transcript && liveBinding.voice_first_turn !== 'inherit_default' && opts.voice_first_turn !== 'inherit_default'));
+              if (clone) {
+                if (clone.owner !== liveBinding.agent) continue;
+                targetAgent = clone.runtime_agent;
+              } else if (isolated && !retain) {
+                const ownerId = targetAgent;
+                const route = claimInheritedThreadRoute({
+                  store, config: liveCfg, ownerId, parentBinding: liveBinding, threadId: channelId,
+                  firstMessageText: String(msg.content || '').trim() || transcript,
+                });
+                if (!route.ok) {
+                  store.log('DISCORD_THREAD_PAUSE ' + JSON.stringify({ ownerId, channelId,
+                    reason: route.reason || route.action, action: route.action, code: 'wait_queue_thread_isolation_required' }));
+                  const key = JSON.stringify([ownerId, channelId, route.reason || route.action]);
+                  const now = Date.now();
+                  for (const [k, until] of pauses) if (until <= now) pauses.delete(k);
+                  if (!pauses.has(key)) {
+                    pauses.set(key, now + 60_000);
+                    const body = formatThreadPauseNotice(route, { ownerId, ownerName: parentCfg?.name,
+                      trustDomain: parentCfg?.trust_domain });
+                    const replyTo = String(msg.id);
+                    if (typeof store.enqueueOutbox === 'function') {
+                      store.enqueueOutbox({ channel: 'discord', agent: ownerId, channelId, replyTo, body, plain: true });
+                      triggerOutbox?.();
+                    } else if (token) {
+                      await trackedRest(store, rest, 'POST', `/channels/${channelId}/messages`, token, {
+                        content: body, message_reference: { message_id: replyTo }, allowed_mentions: { parse: [] },
+                      });
+                    }
+                  }
+                  continue;
+                }
+                targetAgent = route.runtime_agent;
+                overrides = { ...overrides, ...threadOverrides(route) };
+              }
+
               const audioAtt = Array.isArray(msg.attachments) ? msg.attachments.find(isAudioAttachment) : null;
               const voiceDurationSecs =
                 audioAtt && Number.isFinite(Number(audioAtt.duration_secs))
@@ -591,12 +632,30 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                   ...(inheritedFromParent ? { inherited_from_parent: true } : {}),
                   ...(inheritedFromParent && targetAgent !== String(liveBinding.agent)
                     ? { discord_reply_agent: String(liveBinding.agent) } : {}),
+                  ...(transcript && { voice_transcript: transcript }),
                   input_mode: voiceInput ? 'voice' : 'text',
                   ...quote,
                   ...(voiceDurationSecs !== undefined ? { voice_duration_secs: voiceDurationSecs } : {}),
                 },
               });
 
+              if (retain) {
+                const ownerId = String(liveBinding.agent);
+                const saved = store.savePendingThreadTurn(channelId, {
+                  envelope, ownerId, channelId, parentBinding: liveBinding, msgId: String(msg.id),
+                });
+                const key = JSON.stringify([ownerId, channelId, saved.msgId]);
+                const now = Date.now();
+                for (const [k, until] of pauses) if (until <= now) pauses.delete(k);
+                if (!pauses.has(key)) {
+                  const { body, components } = voiceChoiceCard(liveCfg, ownerId, liveBinding, channelId);
+                  store.enqueueOutbox({ channel: 'discord', agent: ownerId, channelId, replyTo: saved.msgId,
+                    body, components, plain: true });
+                  pauses.set(key, now + 60_000);
+                  triggerOutbox?.();
+                }
+                continue;
+              }
               const res = await deliver(envelope, liveCfg);
               store.recordMetric?.('discord_in', 1, { agent: targetAgent });
               store.log(
@@ -637,7 +696,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
           const cause = err?.cause ? ` (${err.cause.code || err.cause.message || err.cause})` : '';
           store.recordMetric?.('discord_error', 1);
           store.log(`DISCORD_MSG_ERROR bindings=[${groupTags}] ${err?.message || err}${cause}`);
-        }
+        } finally { release?.(); }
       });
 
       ws.addEventListener('close', (ev) => {
@@ -1130,7 +1189,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     bindAgent = '',
     slug, owner, cwd, trustDomain,
     isPrivate = false,
-    autoArchiveMinutes = 1440,
+    autoArchiveMinutes = 10080,
     starter = '',
     fromMessageId = '',
     apiBase = DISCORD_API,
@@ -1138,7 +1197,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
     const cleanName = String(name || '').trim().slice(0, 100);
     if (!cleanName) throw new Error('createThread requires a non-empty --name');
     const validArchives = new Set([60, 1440, 4320, 10080]);
-    const archiveMins = Number(autoArchiveMinutes ?? 1440);
+    const archiveMins = Number(autoArchiveMinutes ?? 10080);
     if (!validArchives.has(archiveMins)) {
       throw new Error(`Invalid --auto-archive-minutes "${autoArchiveMinutes}" (expected 60, 1440, 4320, or 10080)`);
     }

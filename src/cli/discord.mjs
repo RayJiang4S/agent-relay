@@ -149,7 +149,7 @@ export async function cmdDiscord(positionals, flags) {
       bindAgent: flags.bind || '',
       slug: flags.slug, owner: flags.owner, cwd: flags.cwd, trustDomain: flags['trust-domain'],
       isPrivate: Boolean(flags.private),
-      autoArchiveMinutes: flags['auto-archive-minutes'] !== undefined ? Number(flags['auto-archive-minutes']) : 1440,
+      autoArchiveMinutes: flags['auto-archive-minutes'] !== undefined ? Number(flags['auto-archive-minutes']) : 10080,
       starter: flags.starter || '',
       fromMessageId: flags['from-message'] || '',
     });

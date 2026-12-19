@@ -1,18 +1,27 @@
 import { resolveThreadEngineSelection } from '../../core/thread-preselect.mjs';
 import { resolveSecret } from '../../core/secrets.mjs';
 
+export function threadOverrides(route) {
+  return {
+    ...(route.cwd && { cwd: route.cwd }),
+    ...(route.model && { model: route.model }),
+    ...(route.effort && { reasoning_effort: route.effort }),
+    ...(route.orchestrator_planner && { orchestrator_planner: route.orchestrator_planner }),
+  };
+}
+
 // Called only after the parent binding has authorized the sender.
-export function claimInheritedThreadRoute({ store, config, ownerId, parentBinding, threadId, firstMessageText }) {
+export function claimInheritedThreadRoute({ store, config, ownerId, parentBinding, threadId, firstMessageText, explicitEngine }) {
   const ctx = { config, ownerId, parentBinding };
   const route = store.claimThreadRoute(threadId, () => ({
-    ownerId, ...resolveThreadEngineSelection({ ...ctx, firstMessageText }),
+    ownerId, ...resolveThreadEngineSelection({ ...ctx, firstMessageText, explicitEngine }),
   }));
   if (!route.ok) return route;
   // Revalidate the locked target against live policy, without parsing a later message.
   const current = resolveThreadEngineSelection({ ...ctx, explicitEngine: route.runtime_agent,
     explicitModel: route.model, explicitEffort: route.effort, requestedCwd: route.cwd });
   if (!current.ok) return current;
-  if (route.ownerId !== ownerId || ['runtime_agent', 'engine_family', 'trust_domain', 'cwd', 'model', 'effort']
+  if (route.ownerId !== ownerId || ['runtime_agent', 'engine_family', 'trust_domain', 'cwd', 'model', 'effort', 'orchestrator_planner']
     .some(key => route[key] !== current[key])) {
     return { ok: false, action: 'pause', reason: 'locked_route_changed' };
   }
@@ -22,6 +31,7 @@ export function claimInheritedThreadRoute({ store, config, ownerId, parentBindin
 export async function cleanupThreadState({ store, threadId, reason = 'thread_closed' } = {}) {
   const tid = String(threadId || '').trim();
   if (!tid || !store) return { unboundAgents: [], prunedSessions: [] };
+  store.clearPendingThreadTurn?.(tid);
   store.clearThreadRoute?.(tid);
   const unbound =
     typeof store.removeDynamicBindings === 'function'

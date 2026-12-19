@@ -849,6 +849,79 @@ test('desktop switch is private, read-only and scoped to the active bot', async 
   assert.match((await invoke('switch', null, 'main')).content, /未绑定/);
 });
 
+test('coordinator bot /switch reads peer desktop and CLI main channels safely without mutations or cross-guild leaks', async t => {
+  const { store, initConfig } = switchFixture(t);
+  let catalogCalls = 0;
+  initConfig.watchdog = { notify_agent: 'coord' };
+  initConfig.users.restricted = { role: 'owner', allowed_agents: ['coord', 'desktop', 'cli-fixed'] };
+  initConfig.channels.discord.slash_commands.owner_users = ['admin', 'restricted'];
+  const coordBinding = { agent: 'coord', channel_id: 'ch-coord', bot_token_ref: 'tok-coord', enabled: true };
+  const bulmaLikeBinding = { agent: 'desktop-b', channel_id: 'ch-b', bot_token_ref: 'tok-b', enabled: true, allowed_roles: ['Owner'] };
+  const cliFixedBinding = { agent: 'cli-fixed', channel_id: 'ch-cli-fixed', bot_token_ref: 'tok-c', enabled: true };
+  const cliUnfixedBinding = { agent: 'cli-unfixed', channel_id: 'ch-cli-unfixed', bot_token_ref: 'tok-d', enabled: true };
+  const ambigA = { agent: 'desktop', channel_id: 'ch-ambig', bot_token_ref: 'tok-x', enabled: true };
+  const ambigB = { agent: 'desktop-b', channel_id: 'ch-ambig', bot_token_ref: 'tok-y', enabled: true };
+  const disabledBinding = { agent: 'desktop-b', channel_id: 'ch-disabled', bot_token_ref: 'tok-z', enabled: false };
+  initConfig.channels.discord.bindings = [
+    coordBinding, bulmaLikeBinding, cliFixedBinding, cliUnfixedBinding, ambigA, ambigB, disabledBinding,
+  ];
+  initConfig.agents = {
+    coord: { runtime: 'wait-queue', name: '协调员', trust_domain: 'personal' },
+    'desktop-b': { runtime: 'wait-queue', name: '桌面成员B', trust_domain: 'personal' },
+    desktop: { runtime: 'wait-queue', name: '桌面成员A', trust_domain: 'personal' },
+    'cli-fixed': { runtime: 'agy-cli', name: 'CLI固定', trust_domain: 'personal', runtime_options: { model: 'gemini-4-neon-high', reasoning_effort: 'high' } },
+    'cli-unfixed': { runtime: 'agy-cli', name: 'CLI未固定', trust_domain: 'family_restricted' },
+    worker: { runtime: 'agy-cli' },
+  };
+  const channelGuilds = new Map([
+    ['ch-coord', 'g1'], ['ch-b', 'g1'], ['ch-cli-fixed', 'g1'], ['ch-cli-unfixed', 'g1'],
+    ['ch-ambig', 'g1'], ['ch-disabled', 'g1'], ['ch-other-guild', 'g2'],
+  ]);
+  const call = async ({ channel_id, guild_id = 'g1', user = 'admin', botBindings = [coordBinding], custom_id = '', map = channelGuilds } = {}) => {
+    const calls = [];
+    const component = Boolean(custom_id);
+    const res = await handleDiscordInteraction({
+      initConfig, store, botBindings, channelGuilds: map, switchDrafts: new Map(),
+      getCatalogFn: async () => { catalogCalls++; throw new Error('catalog must not run'); },
+      interaction: {
+        id: 'ix', application_id: 'app', token: 'tok', user: { id: user }, channel_id,
+        ...(guild_id ? { guild_id } : {}),
+        type: component ? 3 : 2,
+        data: component ? { custom_id } : { name: 'switch' },
+        ...(component ? { message: { flags: 64, channel_id, components: [[{ type: 1, components: [{ type: 2, custom_id }] }][0]] } } : {}),
+      },
+      rest: async (_m, _r, _t, body) => { calls.push(body); return { ok: true }; },
+    });
+    return { res, body: calls.at(-1)?.data || calls.at(-1) };
+  };
+
+  for (const ch of ['ch-coord', 'ch-b', 'ch-cli-fixed', 'ch-cli-unfixed']) {
+    const out = await call({ channel_id: ch });
+    assert.equal(out.res.handled, true);
+    assert.equal(out.body.flags, 64);
+    assert.equal(out.body.components, undefined);
+    assert.match(out.body.embeds[0].title, /只读/);
+  }
+  const bCard = await call({ channel_id: 'ch-b' });
+  assert.match(bCard.body.embeds[0].description, /桌面成员B.*AGY Desktop · wait-queue.*模型未知.*不猜测/s);
+  const fixedCard = await call({ channel_id: 'ch-cli-fixed' });
+  assert.match(fixedCard.body.embeds[0].description, /CLI固定.*gemini-4-neon-high.*不允许从主频道修改配置或切换引擎/s);
+  const unfixedCard = await call({ channel_id: 'ch-cli-unfixed' });
+  assert.match(unfixedCard.body.embeds[0].description, /CLI未固定.*未固定（实际运行模型未知，不猜测）.*仅 Thread 任务分身内可执行 \/switch/s);
+
+  // Rejections: non-coordinator bot, non-owner, DM, cross-guild, unmapped channel, ambiguous, disabled, denied target, forged button
+  assert.match((await call({ channel_id: 'ch-b', botBindings: [cliFixedBinding] })).body.content, /未绑定/);
+  assert.match((await call({ channel_id: 'ch-b', user: 'reader' })).body.content, /仅 Owner/);
+  assert.match((await call({ channel_id: 'ch-b', guild_id: '' })).body.content, /未绑定/);
+  assert.match((await call({ channel_id: 'ch-b', guild_id: 'g2' })).body.content, /未绑定/);
+  assert.match((await call({ channel_id: 'ch-other-guild', guild_id: 'g2' })).body.content, /未绑定/);
+  assert.match((await call({ channel_id: 'ch-ambig' })).body.content, /未绑定/);
+  assert.match((await call({ channel_id: 'ch-disabled' })).body.content, /未绑定/);
+  assert.match((await call({ channel_id: 'ch-cli-unfixed', user: 'restricted' })).body.content, /未绑定/);
+  assert.match((await call({ channel_id: 'ch-b', custom_id: 'relay:switch:apply:123456789012:1' })).body.content, /已失效|参数无效/);
+  assert.equal(catalogCalls, 0);
+});
+
 test('AGY menus group exact variants, filter planners, and cancel without mutation', async t => {
   const { store, invoke, initConfig, catalog } = switchFixture(t);
   await store.upsertClone({ ...task, model: medium });

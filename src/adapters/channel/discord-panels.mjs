@@ -307,17 +307,36 @@ export function taskPanel(cfg, clones, scope, archived, team, group, channel, wa
 }
 
 export function switchDesktopReadOnlyPanel(agentId, agent, status) {
+  const runtime = String(agent.runtime || 'wait-queue').trim() || 'wait-queue';
   const ref = agent.link || agent.conversation_id || agent.runtime_options?.conversation_id;
+  if (runtime === 'wait-queue') {
+    const lines = [
+      '本尊：' + (agent.name || agentId),
+      '运行方式：AGY Desktop · wait-queue',
+      '监听状态：' + (status?.alive ? '在线' : status ? '离线' : '未知')
+        + (status?.mode ? ' · ' + status.mode : '') + (status?.pid ? ' · PID ' + status.pid : ''),
+      ...(ref ? ['会话引用：' + ref] : []),
+      '安全域：' + (agent.trust_domain || 'default'),
+      '',
+      '当前桌面端实际选用模型未知（不猜测），暂不开放桌面端与无头引擎互切。',
+      '如需多引擎独立调度，请在 Thread 任务分身内使用 /switch。',
+    ];
+    return { embeds: [{ title: '🖥️ 当前主频道运行环境（只读）', description: lines.join('\n') }] };
+  }
+  const opts = agent.runtime_options || {};
+  const model = String(opts.model || agent.model || '').trim();
+  const effort = String(opts.reasoning_effort ?? opts.effort ?? '').trim();
   const lines = [
     '本尊：' + (agent.name || agentId),
-    '运行方式：AGY Desktop · wait-queue',
-    '监听状态：' + (status?.alive ? '在线' : status ? '离线' : '未知')
-      + (status?.mode ? ' · ' + status.mode : '') + (status?.pid ? ' · PID ' + status.pid : ''),
+    '运行方式：' + switchEngineBaseName(agent, agentId) + ` · ${runtime}（主频道只读）`,
+    '默认配置模型：' + (model || '未固定（实际运行模型未知，不猜测）'),
+    ...(effort ? ['默认思考强度：' + (EFFORT_LABELS[effort.toLowerCase()] || effort)] : []),
+    '运行状态：' + (status?.alive ? '就绪' : status ? '离线' : '未知')
+      + (status?.mode ? ' · ' + status.mode : ''),
     ...(ref ? ['会话引用：' + ref] : []),
     '安全域：' + (agent.trust_domain || 'default'),
     '',
-    '当前桌面端实际选用模型未知（不猜测），暂不开放桌面端与无头引擎互切。',
-    '如需多引擎独立调度，请在 Thread 任务分身内使用 /switch。',
+    '主频道仅提供只读环境说明，不允许从主频道修改配置或切换引擎；仅 Thread 任务分身内可执行 /switch。',
   ];
   return { embeds: [{ title: '🖥️ 当前主频道运行环境（只读）', description: lines.join('\n') }] };
 }

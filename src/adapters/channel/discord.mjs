@@ -2,11 +2,13 @@ import { normalizeSlug } from '../../core/clones.mjs';
 import fs from 'node:fs';
 import { loadConfig } from '../../core/config.mjs';
 import { createEnvelope } from '../../core/envelope.mjs';
+import { MAIN_SESSION_KEY } from '../../core/session-routing.mjs';
 import { authorizeHumanSender, isAudioAttachment, isVoiceMessage, shouldAcceptChannelMessage } from '../../core/policy.mjs';
 import { resolveSecret } from '../../core/secrets.mjs';
 import { ChannelAdapter } from '../interfaces.mjs';
 import { DualTierVoiceRouter } from '../voice/router.mjs';
 import {
+  claimInheritedThreadRoute,
   cleanupThreadState,
   groupBindingsByToken,
   matchDiscordInboundBindings,
@@ -411,8 +413,9 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                   archived: Boolean(th.thread_metadata?.archived),
                 });
               }
-              if (th.thread_metadata?.archived === true && store) {
-                await cleanupThreadState({ store, threadId: tid, reason: 'THREAD_UPDATE(archived)' });
+              if (th.thread_metadata && store) {
+                const { archived, locked } = th.thread_metadata;
+                await store.setThreadDormancy?.({ threadId: tid, archived, locked });
               }
             }
           } else if (payload.op === 0 && payload.t === 'MESSAGE_REACTION_ADD') {
@@ -479,7 +482,7 @@ export class DiscordChannelAdapter extends ChannelAdapter {
 
             let replyDetail;
             for (const { binding: liveBinding, inheritedFromParent, parentChannelId } of matchedEntries) {
-              const targetAgent = String(liveBinding.agent);
+              let targetAgent = String(liveBinding.agent);
               const baseLabel = liveBinding.label || `discord:#${targetAgent}`;
               const isThreadMsg =
                 Boolean(liveBinding.clone_id || liveBinding.parent_channel_id) ||
@@ -492,6 +495,27 @@ export class DiscordChannelAdapter extends ChannelAdapter {
               if (!auth.ok) continue;
 
               if (!shouldAcceptChannelMessage(msg, liveBinding, botUserId, auth.user)) continue;
+
+              if (isThreadMsg) await store.setThreadDormancy?.({ threadId: channelId });
+              const parentCfg = liveCfg.agents[targetAgent];
+              const opts = parentCfg?.runtime_options || {};
+              const shared = liveBinding.thread_isolation === 'shared' || opts.thread_isolation === 'shared';
+              let overrides = liveBinding.cwd ? { cwd: liveBinding.cwd } : {};
+              if (inheritedFromParent && !shared) {
+                const ownerId = targetAgent;
+                const route = claimInheritedThreadRoute({
+                  store, config: liveCfg, ownerId, parentBinding: liveBinding, threadId: channelId,
+                  firstMessageText: msg.content,
+                });
+                if (!route.ok) {
+                  store.log('DISCORD_THREAD_PAUSE ' + JSON.stringify({ ownerId, channelId,
+                    reason: route.reason || route.action, action: route.action, code: 'wait_queue_thread_isolation_required' }));
+                  continue;
+                }
+                targetAgent = route.runtime_agent;
+                overrides = { ...overrides, ...(route.cwd && { cwd: route.cwd }),
+                  ...(route.model && { model: route.model }), ...(route.effort && { reasoning_effort: route.effort }) };
+              }
 
               const savedAttachments = await downloadAttachments(
                 liveCfg.attachment_dir,
@@ -542,7 +566,8 @@ export class DiscordChannelAdapter extends ChannelAdapter {
                 attachments: savedAttachments,
                 meta: {
                   discord_channel_id: channelId,
-                  ...(liveBinding.cwd ? { runtime_overrides: { cwd: liveBinding.cwd } } : {}),
+                  session_key: isThreadMsg ? liveBinding.thread_id || `discord:thread:${channelId}` : MAIN_SESSION_KEY,
+                  ...(Object.keys(overrides).length ? { runtime_overrides: overrides } : {}),
                   ...(parentChannelId ? { discord_parent_channel_id: parentChannelId } : {}),
                   ...(inheritedFromParent ? { inherited_from_parent: true } : {}),
                   input_mode: voiceInput ? 'voice' : 'text',

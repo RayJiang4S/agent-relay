@@ -1006,7 +1006,7 @@ test('Discord 0-token slash commands sync cleanly, enforce authorization & defer
   }
 });
 
-test('Discord Threads isolate push runtime thread_sessions, inherit_parent_threads covers sub-threads & Forum posts, and archival cleans up sessions', async () => {
+test('Discord Threads isolate push runtime thread_sessions, inherit_parent_threads covers sub-threads & Forum posts, and deletion cleans up sessions', async () => {
   const http = await import('node:http');
   const { DiscordChannelAdapter, cleanupThreadState, matchDiscordInboundBindings } = await import(
     '../src/adapters/channel/discord.mjs'
@@ -1181,8 +1181,8 @@ console.log(JSON.stringify({ session_id: outSid, result: 'Reply for ' + cid }));
     assert.ok(stBefore.thread_sessions['discord:thread:9001']);
     assert.ok(stBefore.thread_sessions['discord:thread:9005']);
 
-    // Capability C: THREAD_UPDATE(archived=true) / cleanupThreadState prunes binding + thread_sessions for 9001 only
-    const cleaned = await cleanupThreadState({ store, threadId: '9001', reason: 'THREAD_UPDATE(archived)' });
+    // Capability C: THREAD_DELETE / cleanupThreadState prunes binding + thread_sessions for 9001 only
+    const cleaned = await cleanupThreadState({ store, threadId: '9001', reason: 'THREAD_DELETE' });
     assert.deepEqual(cleaned.unboundAgents, ['agy-worker']);
     assert.deepEqual(cleaned.prunedSessions, ['agy-worker']);
 

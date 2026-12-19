@@ -260,6 +260,7 @@ fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: process.
           runtime_options: {
             command: mockBin,
             cwd: workDir,
+            session_mode: 'single',
             conversation_id: 'conv-123',
             sandbox: true,
             mode: 'accept-edits',
@@ -440,6 +441,42 @@ function pushFixture(t, max_concurrency) {
   };
   return { adapter, store, cfg, message, runs };
 }
+
+test('main turns serialize across origins while two manual threads run independently', async t => {
+  const { adapter, store, cfg, message } = pushFixture(t, 3);
+  cfg.trust_domain = 'personal';
+  const config = { agents: { caller: { trust_domain: 'personal' } } };
+  const gate = Promise.withResolvers();
+  const starts = [];
+  adapter.buildCommand = async ({ sessionKey, prevState, items }) => {
+    starts.push([sessionKey, prevState.main_session?.session_id]);
+    return { turn: items[0].content };
+  };
+  adapter._execCommand = async ({ turn }) => {
+    if (turn === 'first') await gate.promise;
+    return { code: 0, stdout: JSON.stringify({ session_id: turn, result: turn }) };
+  };
+  const send = item => adapter.deliver('worker', cfg, item, store, { config });
+  const state = () => store.readListenerState('worker');
+  try {
+    await send({ ...message('msg', 'first'), channel: 'discord:room' });
+    await pollUntil(() => starts.length === 1);
+    await send(message('request', 'next', true));
+    await send(message('discord:thread:12', 'a'));
+    await send(message('discord:thread:13', 'b'));
+    await pollUntil(() => state()?.runs_total === 2);
+    assert.equal(starts.length, 3);
+    assert.equal(state().session_id, undefined);
+    assert.equal(state().main_session, undefined);
+  } finally { gate.resolve(); }
+  await pollUntil(() => state()?.runs_total === 4);
+  assert.deepEqual(starts.at(-1), ['__main__', 'first']);
+  assert.equal(state().main_session.session_id, 'next');
+  assert.equal(state().session_id, 'next');
+  assert.equal(state().thread_sessions['discord:thread:12'].session_id, 'a');
+  assert.equal(state().thread_sessions['discord:thread:13'].session_id, 'b');
+  assert.deepEqual(store.readClones(), []);
+});
 
 test('push isolates peer and Discord batches and routes each reply to its own origin at concurrency 1', async t => {
   const { adapter, store, cfg, message, runs } = pushFixture(t, 1);
@@ -2179,7 +2216,10 @@ console.log(JSON.stringify({ session_id: 'agy-sess-new', result: 'agy review com
     const captured = JSON.parse(fs.readFileSync(captureLog, 'utf8').trim());
     assert.equal(fs.realpathSync(captured.cwd), fs.realpathSync(rootB));
     assert.equal(captured.argv[captured.argv.indexOf('--add-dir') + 1], path.join(fs.realpathSync(tmp), 'scratch', 'out'));
-    assert.equal(store.readListenerState('agy-worker').session_cwd, fs.realpathSync(rootB));
+    const state = store.readListenerState('agy-worker');
+    assert.equal(state.thread_sessions['agy-ovr-th'].cwd, fs.realpathSync(rootB));
+    assert.equal(state.session_cwd, undefined);
+    assert.equal(state.session_id, undefined);
   } finally {
     if (daemonChild && daemonChild.exitCode === null) {
       daemonChild.kill('SIGTERM');

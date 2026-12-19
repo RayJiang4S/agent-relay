@@ -5,12 +5,10 @@ import path from 'node:path';
 import { expandPath } from '../../core/config.mjs';
 import {
   asList,
-  canonicalPath,
   isEffortAllowed,
   isModelAllowed,
-  latestThreadId,
   PushRuntimeAdapter,
-  resumeThread,
+  resolveResume,
   sessionMetadata,
   resolveAddDirs,
   resolveAllowedPath,
@@ -168,39 +166,13 @@ export class CodexExecRuntimeAdapter extends PushRuntimeAdapter {
     super('codex-exec');
   }
 
-  async buildCommand({ agentCfg, prompt, items = [], prevState = {} }) {
+  async buildCommand({ sessionKey, agentCfg, prompt, items = [], prevState = {} }) {
     const opts = agentCfg?.runtime_options || {};
     const effective = resolveCodexExecOverrides(agentCfg, items);
     const bin = opts.command ? expandPath(String(opts.command)) : 'codex';
 
-    const sessionMode = String(opts.session_mode || 'thread').trim();
-    const lastThreadId = latestThreadId(items);
-
-    let resumeSessionId = '';
-    if (!effective.ephemeral && opts.resume !== false) {
-      if (sessionMode === 'thread') {
-        const entry = lastThreadId ? prevState?.thread_sessions?.[lastThreadId] : null;
-        resumeSessionId = resumeThread(entry, effective, opts, 'codex-exec', resolveSandbox);
-      } else if (sessionMode === 'single') {
-        const candidate = opts.session_id
-          ? String(opts.session_id).trim()
-          : prevState?.session_id
-            ? String(prevState.session_id).trim()
-            : '';
-        if (candidate) {
-          const baseCwdCanon = canonicalPath(effective.baseCwd || process.cwd());
-          const nextCwdCanon = canonicalPath(effective.cwd || process.cwd());
-          const baseAddSet = new Set(asList(opts.add_dirs).map(canonicalPath));
-          const cwdChanged = effective.overrides.cwd !== undefined && baseCwdCanon !== nextCwdCanon;
-          const sandboxChanged = effective.overrides.sandbox !== undefined && effective.baseSandbox !== effective.sandbox;
-          const addDirsAdded = effective.overrides.add_dirs !== undefined && effective.add_dirs.map(canonicalPath).some((d) => !baseAddSet.has(d));
-          if (!cwdChanged && !sandboxChanged && !addDirsAdded) {
-            resumeSessionId = candidate;
-          }
-        }
-      }
-    }
-
+    const { resumeSessionId } = resolveResume(
+      'codex-exec', agentCfg, items, prevState, effective, sessionKey, resolveSandbox);
     const outputFile = path.join(
       os.tmpdir(),
       `agent-relay-codex-out-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.txt`

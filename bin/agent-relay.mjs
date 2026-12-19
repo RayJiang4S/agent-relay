@@ -2,6 +2,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import {
+  cmdPreselect,
   cmdDirectory,
   cmdDoctor,
   cmdInit,
@@ -103,6 +104,7 @@ async function main() {
   if (sub === 'unregister') return cmdUnregister(flags);
   if (sub === 'daemon') return cmdDaemon(positionals, flags);
   if (sub === 'wait') return cmdWait(positionals, flags);
+  if (sub === 'clones' && positionals[0] === 'preselect') return cmdPreselect(flags);
   if (sub === 'clones') return cmdClones(positionals, flags);
   if (sub === 'send') return cmdSend(flags);
   if (sub === 'reply') return cmdReply(flags);

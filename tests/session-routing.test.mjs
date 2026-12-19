@@ -1,0 +1,199 @@
+import './helpers.mjs';
+import { sendPeerMessage } from '../src/adapters/channel/local-peer.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
+import { once } from 'node:events';
+import { RelayStateStore } from '../src/core/state.mjs';
+import { MAIN_SESSION_KEY, resolveSessionKey, resolveMainSessionEntry } from '../src/core/session-routing.mjs';
+import { parseFirstMessageEngineDirective, resolveThreadEngineSelection, checkLeastPrivilegeInheritance } from '../src/core/thread-preselect.mjs';
+import { taskPanel } from '../src/adapters/channel/discord-panels.mjs';
+import { claimInheritedThreadRoute, cleanupThreadState } from '../src/adapters/channel/discord-bindings.mjs';
+import { sessionLockKey, batchGroupKey } from '../src/adapters/runtime/push-runner.mjs';
+import { getRuntimeAdapter } from '../src/adapters/runtime/registry.mjs';
+
+function fixture(t) {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'routes-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  return new RelayStateStore({ stateDir, quietStdout: true });
+}
+
+const personal = { trust_domain: 'personal' };
+const config = { agents: {
+  owner: { ...personal, runtime: 'wait-queue' },
+  'agy-claude': { ...personal, runtime: 'agy-cli', runtime_options: { model: 'claude-sonnet' } },
+  'agy-worker': { ...personal, runtime: 'agy-cli' },
+  'codex-worker': { ...personal, runtime: 'codex-exec' },
+  'grok-worker': { ...personal, runtime: 'grok-cli' },
+} };
+const select = opts => resolveThreadEngineSelection({ config, ownerId: 'owner', ...opts });
+
+test('personal peers share the main lock with humans but keep independent reply origins', () => {
+  const ctx = { agentCfg: personal, config };
+  const human = { source_type: 'human', channel: 'discord:room', thread_id: 'msg' };
+  const peer = { source_type: 'agent', sender: { id: 'owner' }, thread_id: 'request' };
+  assert.equal(sessionLockKey(peer, ctx), 'session:__main__');
+  assert.equal(sessionLockKey(peer, ctx), sessionLockKey(human, ctx));
+  assert.notEqual(batchGroupKey(peer, ctx), batchGroupKey(human, ctx));
+  for (const trust_domain of ['work', 'family_restricted', '']) {
+    assert.equal(resolveSessionKey(peer, { config, agentCfg: { trust_domain } }), 'request');
+    assert.equal(resolveSessionKey(peer, { agentCfg: personal, config: { agents: { owner: { trust_domain } } } }), 'request');
+  }
+  assert.equal(resolveSessionKey({ ...peer, meta: { isolate_session: true } }, ctx), 'request');
+  assert.equal(resolveSessionKey(peer, { ...ctx, clone: { thread_id: 'clone:task' } }), 'clone:task');
+  assert.equal(resolveSessionKey({ ...human, meta: { inherited_from_parent: true, discord_channel_id: '12' } }), 'discord:thread:12');
+  assert.equal(resolveSessionKey({ ...human, meta: { session_key: ' custom ' } }), 'custom');
+});
+
+test('legacy adoption rejects mixed, polluted, moved or foreign histories', () => {
+  const old = { session_id: 'old', session_cwd: process.cwd() };
+  const resume = state => resolveMainSessionEntry(state, { agentCfg: personal });
+  assert.equal(resume(old), 'old');
+  assert.equal(resume({ ...old, thread_sessions: { task: old } }), '');
+  assert.equal(resume({ ...old, session_cwd: '', thread_sessions: { task: {} } }), '');
+  assert.equal(resume({ ...old, session_cwd: '..' }), '');
+  assert.equal(resume({ ...old, session_trust_domain: 'work' }), '');
+  assert.equal(resume({ ...old, main_session: { ...old, trust_domain: 'work' } }), '');
+  assert.equal(resolveMainSessionEntry({}, { opts: { conversation_id: 'pin' } }), 'pin');
+});
+
+for (const runtime of ['agy-cli', 'grok-cli', 'codex-exec']) {
+  test(runtime + ' never resumes a thread as main or uses blind continue in mixed history', async () => {
+    const adapter = getRuntimeAdapter(runtime);
+    const thread = 'discord:thread:12';
+    const state = { runs_total: 2, last_exit_code: 0, session_id: 'child', thread_sessions: { [thread]: { session_id: 'child' } } };
+    for (const sessionKey of [MAIN_SESSION_KEY, thread, 'other']) {
+      const spec = await adapter.buildCommand({ sessionKey, memoryOnly: true, prompt: 'test', prevState: state,
+        agentCfg: { runtime, runtime_options: { continue: true } } });
+      assert.equal(spec.args.includes('-c') && runtime !== 'codex-exec', false);
+      assert.equal(spec.args.includes('child'), sessionKey === thread);
+    }
+  });
+}
+
+test('dormant clones retain sessions and task links until formal cleanup', async t => {
+  const store = fixture(t);
+  const entry = { session_id: 'child' };
+  await store.upsertClone({ owner: 'owner', slug: 'task', runtime_agent: 'agy-worker', channel_id: '12' });
+  store.writeListenerState('agy-worker', { thread_sessions: { 'discord:thread:12': entry } });
+  for (const flags of [{ archived: true }, { locked: true }]) {
+    await store.setThreadDormancy({ threadId: '12', ...flags });
+    const clones = store.readClones();
+    assert.equal(clones.length, 1);
+    assert.equal(clones[0].dormant, true);
+    assert.match(taskPanel(config, clones, '*', false).embeds[0].description, /💤 <#12>.*\n.*休眠/);
+    await store.setThreadDormancy({ threadId: '12' });
+    assert.equal(store.readClones()[0].dormant, false);
+    assert.deepEqual(store.readListenerState('agy-worker').thread_sessions['discord:thread:12'], entry);
+  }
+  store.claimThreadRoute('12', () => select());
+  await cleanupThreadState({ store, threadId: '12', reason: 'THREAD_DELETE' });
+  assert.equal(store.readThreadRoute('12'), null);
+  assert.equal(store.readClones().length, 0);
+  assert.equal(store.readListenerState('agy-worker').thread_sessions?.['discord:thread:12'], undefined);
+});
+
+test('only a leading directive selects a different pool before route lock', () => {
+  for (const text of ['我昨天用 codex 写过类似功能，你看看这个问题', '要不要试试 grok 或 claude？', '用codex处理']) {
+    assert.deepEqual(parseFirstMessageEngineDirective(text), { matched: false });
+  }
+  for (const text of ['/use grok', '[engine:grok]', '[引擎:Grok]', '用 grok，', '引擎：grok ']) {
+    assert.equal(select({ firstMessageText: text }).runtime_agent, 'grok-worker');
+  }
+  assert.equal(select().runtime_agent, 'agy-worker');
+  assert.equal(select({ explicitEngine: 'claude' }).runtime_agent, 'agy-claude');
+  for (const family of ['codex', 'grok']) {
+    assert.equal(select({ ownerId: family + '-worker' }).engine_family, family);
+  }
+  assert.equal(select({ config: { agents: { owner: config.agents.owner, worker: config.agents['agy-claude'] } } }).reason,
+    'no_matching_headless_runtime');
+  assert.equal(select({ existingRoute: select(), firstMessageText: '/use grok' }).engine_family, 'agy');
+  for (const opts of [{ explicitEngine: 'claude', explicitModel: 'claude-opus' }, { explicitEffort: 'xhigh' }, { explicitModel: 'orchestrator' }]) {
+    assert.equal(select(opts).action, 'confirm_high_cost');
+    assert.equal(select({ ...opts, allowHighCost: true }).ok, true);
+  }
+});
+
+test('domain, prompt, role, cwd and permission widening pause selection', () => {
+  const check = (parentCfg, candidateCfg, requestedCwd) =>
+    checkLeastPrivilegeInheritance({ parentCfg, candidateCfg, requestedCwd });
+  for (const trust_domain of ['work', 'family_restricted']) assert.equal(check({ trust_domain }, personal).ok, false);
+  assert.equal(check({ allowed_roles: ['owner'] }, {}).ok, false);
+  assert.equal(check({ runtime_options: { system_prompt_file: 'policy' } }, {}).ok, false);
+  assert.equal(check({}, { runtime_options: { extra_args: ['--dangerously-skip-permissions'] } }).ok, false);
+  const scoped = { runtime_options: { cwd: process.cwd() } };
+  assert.equal(check(scoped, scoped, '..').ok, false);
+  assert.equal(check(scoped, scoped, '.').ok, true);
+});
+
+test('concurrent first turns build a single route across independent workers', async t => {
+  const store = fixture(t);
+  const source = new URL('../src/core/state.mjs', import.meta.url).href;
+  const workers = ['agy-worker', 'grok-worker', 'codex-worker'].map(id => new Worker(new URL('data:text/javascript,' +
+    encodeURIComponent(`
+      import { RelayStateStore } from '${source}';
+      import { parentPort, workerData } from 'node:worker_threads';
+      const store = new RelayStateStore(workerData);
+      let built = false;
+      const route = store.claimThreadRoute('12', () => {
+        built = true;
+        return { ok: true, runtime_agent: workerData.id };
+      });
+      parentPort.postMessage({ built, route });
+    `)), { workerData: { stateDir: store.stateDir, id } }));
+  const results = (await Promise.all(workers.map(w => once(w, 'message')))).flat();
+  assert.equal(results.filter(r => r.built).length, 1);
+  for (const r of results) assert.deepEqual(r.route, store.readThreadRoute('discord:thread:12'));
+  assert.deepEqual(store.readClones(), []);
+});
+
+test('clones preselect previews JSON without creating state', t => {
+  const tmp = fixture(t).stateDir;
+  const file = path.join(tmp, 'config.json');
+  const state_dir = path.join(tmp, 'preview');
+  fs.writeFileSync(file, JSON.stringify({ ...config, state_dir }));
+  const result = execFileSync(process.execPath, ['bin/agent-relay.mjs', 'clones', 'preselect', '--owner', 'owner',
+    '--config', file, '--text', '/use codex', '--effort', 'xhigh', '--allow-high-cost', '--json']);
+  assert.equal(JSON.parse(result).runtime_agent, 'codex-worker');
+  assert.equal(fs.existsSync(state_dir), false);
+});
+
+test('inherited desktop threads pause safely, pin one worker and recheck changed permissions', t => {
+  const store = fixture(t);
+  const live = structuredClone(config);
+  const claim = firstMessageText => claimInheritedThreadRoute({
+    store, config: live, ownerId: 'owner', threadId: '34', firstMessageText,
+    parentBinding: { inherit_parent_threads: true, thread_fallback_runtime: 'agy-worker' },
+  });
+  live.agents['agy-worker'].trust_domain = 'work';
+  assert.equal(claim('hello').action, 'pause');
+  assert.equal(store.readThreadRoute('34'), null);
+  live.agents['agy-worker'].trust_domain = 'personal';
+  assert.equal(claim('/use grok --effort xhigh').action, 'confirm_high_cost');
+  assert.equal(store.readThreadRoute('34'), null);
+  assert.equal(claim('/use codex').runtime_agent, 'codex-worker');
+  assert.equal(claim('/use grok').runtime_agent, 'codex-worker');
+  live.agents['codex-worker'].runtime_options = { model: 'orchestrator' };
+  assert.equal(claim('hello').action, 'confirm_high_cost');
+  assert.equal(store.peekCount('owner'), 0);
+  assert.deepEqual(store.readClones(), []);
+});
+
+test('a peer cannot address the reserved main key or inject sender identity', async t => {
+  const store = fixture(t);
+  const request = { store, config, fromAgent: 'owner', toAgent: 'agy-worker', queuePush: true,
+    body: 'test', slaSec: 0, meta: { session_key: MAIN_SESSION_KEY, from_actor: 'worker', from_trust_domain: 'work' } };
+  const refused = await sendPeerMessage({ ...request, threadId: MAIN_SESSION_KEY });
+  assert.equal(refused.error, 'reserved_thread_id');
+  const sent = await sendPeerMessage({ ...request, threadId: 'request' });
+  assert.equal(sent.ok, true);
+  const [item] = store.drain('agy-worker');
+  assert.equal(item.thread_id, 'request');
+  assert.equal(item.meta.session_key, undefined);
+  assert.equal(item.meta.from_actor, undefined);
+  assert.equal(item.meta.from_trust_domain, 'personal');
+});

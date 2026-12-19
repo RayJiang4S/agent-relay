@@ -1,12 +1,10 @@
 import { expandPath } from '../../core/config.mjs';
 import {
-  canonicalPath,
   detectEmbeddedEffort,
   isEffortAllowed,
   isModelAllowed,
-  latestThreadId,
   PushRuntimeAdapter,
-  resumeThread,
+  resolveResume,
   sessionMetadata,
   resolveAddDirs,
   resolveAllowedPath,
@@ -136,39 +134,16 @@ export class AgyCliRuntimeAdapter extends PushRuntimeAdapter {
     super('agy-cli');
   }
 
-  async buildCommand({ agentCfg, prompt, items = [], prevState = {} }) {
+  async buildCommand({ sessionKey, agentCfg, prompt, items = [], prevState = {} }) {
     const opts = agentCfg?.runtime_options || {};
     const effective = resolveAgyCliOverrides(agentCfg, items);
     const bin = opts.command ? expandPath(String(opts.command)) : 'agy';
     const args = [];
 
-    const lastThreadId = latestThreadId(items);
-    const sessionMode = String(
-      opts.session_mode || (lastThreadId.startsWith('discord:thread:') ? 'thread' : 'single')
-    ).trim();
-
-    const nextCwdCanon = canonicalPath(effective.cwd || process.cwd());
-    if (!effective.ephemeral && sessionMode !== 'none') {
-      if (opts.conversation_id) {
-        const prevCwdCanon = canonicalPath(prevState?.session_cwd || effective.baseCwd || process.cwd());
-        const cwdChanged = effective.overrides.cwd !== undefined && prevCwdCanon !== nextCwdCanon;
-        if (!cwdChanged) args.push('-r', String(opts.conversation_id));
-      } else if (sessionMode === 'thread') {
-        const entry = lastThreadId ? prevState?.thread_sessions?.[lastThreadId] : null;
-        const resumeSessionId = resumeThread(entry, effective, opts, 'agy-cli', resolveSandbox);
-        if (resumeSessionId) args.push('-r', resumeSessionId);
-      } else if (opts.continue !== false) {
-        const prevCwdCanon = canonicalPath(prevState?.session_cwd || effective.baseCwd || process.cwd());
-        const cwdChanged = effective.overrides.cwd !== undefined && prevCwdCanon !== nextCwdCanon;
-        if (!cwdChanged) {
-          if (prevState?.session_id) {
-            args.push('-r', String(prevState.session_id));
-          } else if (Number(prevState?.runs_total || 0) > 0 && prevState?.last_exit_code === 0) {
-            args.push('-c');
-          }
-        }
-      }
-    }
+    const { resumeSessionId, canContinue } = resolveResume(
+      'agy-cli', agentCfg, items, prevState, effective, sessionKey, resolveSandbox);
+    if (resumeSessionId) args.push('-r', resumeSessionId);
+    else if (canContinue && Number(prevState.runs_total) > 0 && prevState.last_exit_code === 0) args.push('-c');
     if (opts.output_format) {
       args.push('--output-format', String(opts.output_format));
     }

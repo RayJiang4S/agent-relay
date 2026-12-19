@@ -1,3 +1,4 @@
+import { MAIN_SESSION_KEY } from '../../core/session-routing.mjs';
 import { resolveActor } from '../../core/clones.mjs';
 import { createEnvelope } from '../../core/envelope.mjs';
 import { authorizePeerSend } from '../../core/policy.mjs';
@@ -41,6 +42,7 @@ export async function sendPeerMessage({
     config, store, callerActor: from.actor, callerOwner: inContext ? env.AGENT_RELAY_OWNER : '',
   });
   if (!to.ok) return reject(to.reason);
+  if (!to.clone && String(threadId).trim() === MAIN_SESSION_KEY) return reject('reserved_thread_id');
   if (!to.clone && threadId && store.findCloneByThread?.(threadId, { runtimeAgent: to.agentId })) {
     return reject('clone_requires_owner_prefix:' + threadId);
   }
@@ -51,10 +53,18 @@ export async function sendPeerMessage({
   toAgent = to.agentId;
   meta = { ...meta };
   delete meta.surface_discord;
+  delete meta.session_key;
+  delete meta.from_actor;
+  delete meta.from_owner;
+  const senderOwner = from.clone && config.agents[from.clone.owner];
+  meta.from_trust_domain = from.clone?.trust_domain || senderOwner?.trust_domain || auth.fromCfg.trust_domain || '';
+  if (from.clone && [from.clone, senderOwner, auth.fromCfg].some(cfg =>
+    cfg?.trust_domain && cfg.trust_domain !== 'personal')) meta.isolate_session = true;
   const originalThread = threadId;
   if (to.clone) {
     if (!from.clone && threadId) meta.reply_thread_id = threadId;
     threadId = to.clone.thread_id;
+    meta.session_key = threadId;
     meta.to_actor = to.actor;
     meta.to_owner = to.clone.owner;
     if (to.clone.cwd && meta.runtime_overrides?.cwd === undefined) {
@@ -125,7 +135,7 @@ export async function sendPeerMessage({
       store.enqueue(toAgent, envelope);
       result = { delivered: 'queued_daemon', status: runtime.getStatus(toAgent, auth.toCfg, store) };
     } else {
-      result = await runtime.deliver(toAgent, auth.toCfg, envelope, store, { awaitCompletion: true });
+      result = await runtime.deliver(toAgent, auth.toCfg, envelope, store, { awaitCompletion: true, config });
     }
   } catch (err) {
     recordFlow('error:' + String(err?.message || err), to.actor, envelope.thread_id);

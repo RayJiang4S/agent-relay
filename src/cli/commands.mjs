@@ -1,3 +1,5 @@
+import { RelayStateStore } from '../core/state.mjs';
+import { resolveThreadEngineSelection } from '../core/thread-preselect.mjs';
 import { resolveActor } from '../core/clones.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,6 +18,18 @@ import { isAgentRelayProcess, isAgentRelayWaitProcess, terminateAndWait } from '
 import { collectQuota, formatQuotaHuman, resolveQuotaBins } from '../core/quota.mjs';
 import { collectStatusSummary, safeRuntimeStatus } from '../core/status.mjs';
 import { collectListFlag, makeStore, resolveBodyInput } from './flags.mjs';
+
+export function cmdPreselect(flags) {
+  const config = loadConfig(flags.config);
+  const store = new RelayStateStore({ stateDir: config.state_dir, readOnly: true });
+  const result = resolveThreadEngineSelection({
+    config, store, ownerId: flags.owner, threadId: flags['thread-id'], explicitEngine: flags.engine,
+    explicitModel: flags.model, explicitEffort: flags.effort, firstMessageText: flags.text,
+    requestedCwd: flags.cwd, allowHighCost: flags['allow-high-cost'] === true,
+  });
+  console.log(JSON.stringify(result, null, 2));
+  return result.ok ? 0 : 1;
+}
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
